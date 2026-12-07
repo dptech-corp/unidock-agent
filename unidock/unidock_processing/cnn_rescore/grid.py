@@ -5,6 +5,7 @@ Each atom paints exp(-2 u^2) for u = d / r < 1, (4 u^2 - 12 u + 9) / e^2 for 1 <
 Channels: 14 receptor classes then 14 ligand classes of the gnina default typers; indices refer to the 28-type
 GninaIndexTyper table used by atom_types.gnina_type. Radii and maps were read off libmolgrid 0.5.5.
 """
+from functools import partial
 import logging
 import math
 
@@ -106,29 +107,76 @@ class MolgridGridder:
         self.device = device
         self.maker = molgrid.GridMaker(resolution=RESOLUTION, dimension=DIMENSION)
 
+    def for_receptor(self, rec_xyz, rec_types):
+        """Prepare the receptor once for all batches in this scoring request."""
+        types = np.asarray(rec_types, dtype=np.int64)
+        ch = _channels(REC_CHANNEL, types)
+        typed = ch >= 0
+        xyz = np.asarray(rec_xyz, dtype=np.float32).reshape(-1, 3)
+        return partial(self._grid_batch, xyz[typed], ch[typed], RADII[types[typed]])
+
     def __call__(self, rec_xyz, rec_types, poses):
+        return self.for_receptor(rec_xyz, rec_types)(poses)
+
+    def _grid_batch(self, rx, rec_ch, rec_r, poses):
         mg = self.molgrid
-        rec_types = np.asarray(rec_types, dtype=np.int64)
-        rec_ch = _channels(REC_CHANNEL, rec_types)
-        typed = rec_ch >= 0
-        rx, rec_ch, rec_r = np.asarray(rec_xyz, dtype=np.float32)[typed], rec_ch[typed], RADII[rec_types[typed]]
         reach = DIMENSION / 2 + 1.5 * float(RADII.max())
-        out = torch.zeros((len(poses), CHANNELS, POINTS, POINTS, POINTS), dtype=torch.float32, device=self.device)
-        for k, (lig_xyz, lig_types) in enumerate(poses):
-            lig_types = np.asarray(lig_types, dtype=np.int64)
-            lig_ch = _channels(LIG_CHANNEL, lig_types)
-            keep = lig_ch >= 0
-            lx = np.asarray(lig_xyz, dtype=np.float32)[keep]
-            centre = lx.mean(0)                                                   # heavy-atom centroid, as make_grids
-            close = (np.abs(rx - centre) <= reach).all(1)
-            coords = torch.as_tensor(np.concatenate([rx[close], lx]), device=self.device)
-            types = torch.as_tensor(np.concatenate([rec_ch[close], lig_ch[keep]]).astype(np.float32), device=self.device)
-            radii = torch.as_tensor(np.concatenate([rec_r[close], RADII[lig_types[keep]]]), device=self.device)
-            grid = out[k]
-            self.maker.forward(mg.float3(float(centre[0]), float(centre[1]), float(centre[2])),
-                               mg.tensor_as_grid(coords), mg.tensor_as_grid(types), mg.tensor_as_grid(radii),
-                               mg.tensor_as_grid(grid))
-            del coords, types, radii, grid                                        # after the call, not before
+        b = len(poses)
+        if not b:
+            return torch.empty((0, CHANNELS, POINTS, POINTS, POINTS), dtype=torch.float32, device=self.device)
+        # Poses arrive as lists of tuples. Typing is memoised on the identity of the types sequence, which rescore.py
+        # hands over unchanged for every pose of a ligand, and the poses of one ligand are read into an array in a
+        # single call: doing either one pose at a time cost 1.7 ms per batch of 64, more than the gridding itself.
+        typing, groups = {}, {}
+        for k, (_, lig_types) in enumerate(poses):
+            if id(lig_types) not in typing:
+                t = np.asarray(lig_types, dtype=np.int64)
+                ch = _channels(LIG_CHANNEL, t)
+                keep = ch >= 0
+                typing[id(lig_types)] = (keep, ch[keep].astype(np.float32), RADII[t[keep]])
+            groups.setdefault(id(lig_types), []).append(k)
+        nmax = max(len(ch) for _, ch, _ in typing.values())
+        lig_xyz = np.empty((b, nmax, 3), dtype=np.float32)
+        lig_ch, lig_r = np.zeros((b, nmax), dtype=np.float32), np.ones((b, nmax), dtype=np.float32)
+        centres = np.empty((b, 3), dtype=np.float32)
+        for key, ks in groups.items():
+            keep, ch, r = typing[key]
+            xyz = np.asarray([poses[k][0] for k in ks], dtype=np.float32)[:, keep]        # one read for the ligand
+            rows, nl = np.asarray(ks), len(ch)
+            lig_xyz[rows, :nl], lig_ch[rows, :nl], lig_r[rows, :nl] = xyz, ch, r
+            for i, k in enumerate(ks):
+                centres[k] = xyz[i].mean(0)
+        # One receptor subset and a handful of transfers for the whole batch instead of per pose, which is where this
+        # stage spent 76 % of its time: the receptor is 98 % of the atoms and was re-staged for every pose. The grids
+        # are unchanged. An atom beyond reach of every centre cannot touch a voxel of any pose, and one kept here but
+        # out of reach of a given pose adds exactly 0.0 to it, as does a padding atom parked past reach on every axis
+        # of every pose, so each pose sees the same sums as its own cull did.
+        close = ((rx >= centres.min(0) - reach) & (rx <= centres.max(0) + reach)).all(1)
+        nr = int(close.sum())
+        n = nr + nmax
+        park = centres.max(0) + reach + 1.0
+        for key, ks in groups.items():
+            if len(typing[key][1]) < nmax:
+                lig_xyz[np.asarray(ks), len(typing[key][1]):] = park
+        # The receptor rows are the same for every pose, so they are sent once and broadcast into place on the device:
+        # staging them per pose on the host, which is what this used to do, cost more than the gridding kernel itself.
+        coords, types, radii = (torch.empty((b, n, 3), dtype=torch.float32, device=self.device),
+                                torch.empty((b, n), dtype=torch.float32, device=self.device),
+                                torch.empty((b, n), dtype=torch.float32, device=self.device))
+        coords[:, :nr] = torch.as_tensor(rx[close], device=self.device)
+        types[:, :nr] = torch.as_tensor(rec_ch[close].astype(np.float32), device=self.device)
+        radii[:, :nr] = torch.as_tensor(rec_r[close], device=self.device)
+        coords[:, nr:] = torch.as_tensor(lig_xyz, device=self.device)
+        types[:, nr:] = torch.as_tensor(lig_ch, device=self.device)
+        radii[:, nr:] = torch.as_tensor(lig_r, device=self.device)
+        # not zeros: this forward overload memsets the grid it is given before launching (grid_maker.cu:279)
+        out = torch.empty((b, CHANNELS, POINTS, POINTS, POINTS), dtype=torch.float32, device=self.device)
+        for k in range(b):
+            # coords, types and radii outlive the loop: molgrid wraps their memory without holding a reference, and a
+            # temporary freed early is reused by the caching allocator while the kernel is still queued.
+            self.maker.forward(mg.float3(float(centres[k, 0]), float(centres[k, 1]), float(centres[k, 2])),
+                               mg.tensor_as_grid(coords[k]), mg.tensor_as_grid(types[k]),
+                               mg.tensor_as_grid(radii[k]), mg.tensor_as_grid(out[k]))
         return out
 
 

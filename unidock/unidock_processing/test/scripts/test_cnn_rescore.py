@@ -132,6 +132,21 @@ def test_grid_channel_maps():
     assert abs(float(grid.RADII[2]) - 1.9) < 1e-6 and abs(float(grid.RADII[27]) - 1.92) < 1e-6
 
 
+def test_ensemble_shared_pool_matches_individual_models():
+    import torch
+    from unidock_processing.cnn_rescore import models
+
+    ensemble = models.load_ensemble(torch.device("cpu"))
+    generator = torch.Generator().manual_seed(7)
+    grids = torch.randn(1, models.GRID_CHANNELS, 48, 48, 48, generator=generator)
+    with torch.no_grad():
+        shared = models.ensemble_pose_logits(ensemble, grids)
+        for model, shared_logits in zip(ensemble, shared):
+            logits, affinity = model(grids)
+            assert torch.equal(shared_logits, logits)
+            assert affinity.shape == (1, 1)
+
+
 def test_grid_ignores_hydrogens():
     import torch
     from unidock_processing.cnn_rescore import grid
@@ -253,9 +268,9 @@ def test_molgrid_gridder_matches_torch():
     rec_xyz = [tuple(v) for v in rng.uniform(-12.0, 12.0, size=(400, 3))]
     rec_types = [int(t) for t in rng.integers(0, 28, size=400)]           # all 28 types, hydrogens included
     poses = []
-    for _ in range(3):
-        xyz = [tuple(v) for v in rng.uniform(-5.0, 5.0, size=(30, 3))]
-        types = [int(t) for t in rng.integers(-1, 28, size=30)]           # -1 = hydrogen
+    for natoms in (30, 17, 28):                                          # padding for mixed-size ligands
+        xyz = [tuple(v) for v in rng.uniform(-5.0, 5.0, size=(natoms, 3))]
+        types = [int(t) for t in rng.integers(-1, 28, size=natoms)]       # -1 = hydrogen
         poses.append((xyz, types))
     dev = torch.device("cuda")
     ours = grid.make_grids(rec_xyz, rec_types, poses, dev)

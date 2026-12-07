@@ -12,6 +12,7 @@ every other tag, including ud2_pose_index, is kept. --keep K writes only the fir
 grids 10x faster than the torch fallback (same grids). Runs outside the main process by file path.
 """
 import argparse
+from functools import partial
 import logging
 import os
 import sys
@@ -67,9 +68,9 @@ class Scorer:
         logger.info("CNN gridder: %s", self.gridder_name)
         self.models = _models.load_ensemble(self.device, weights_dir) if weights_dir else _models.load_ensemble(self.device)
         shape = (_models.GRID_CHANNELS, _models.GRID_POINTS, _models.GRID_POINTS, _models.GRID_POINTS)
-        with torch.no_grad(), self._autocast():
-            for m in self.models:                                   # warm-up: cuDNN algorithm selection
-                m(torch.zeros((1,) + shape, dtype=torch.float32, device=self.device))
+        with torch.no_grad(), self._autocast():                     # warm-up: cuDNN algorithm selection
+            _models.ensemble_pose_logits(self.models, torch.zeros((1,) + shape, dtype=torch.float32,
+                                                                  device=self.device))
         if self.device.type == "cuda":
             torch.cuda.synchronize()
 
@@ -79,14 +80,17 @@ class Scorer:
     def score(self, rec_xyz, rec_types, poses, batch=64):
         """poses: list of (lig_xyz, lig_types); returns the mean over models of P(RMSD < 2 A) per pose."""
         torch = self.torch
-        out = np.zeros((len(poses), len(self.models)), dtype=np.float32)
+        # The per-model probabilities stay on the device until every batch is scored: reading each one back stopped
+        # the host five times a batch, so the next batch could not be gridded while these kernels were still running.
+        out = torch.empty((len(poses), len(self.models)), dtype=torch.float32, device=self.device)
+        grid_batch = (self.gridder.for_receptor(rec_xyz, rec_types) if self.gridder_name == "molgrid"
+                      else partial(self.gridder, rec_xyz, rec_types))
         with torch.no_grad(), self._autocast():
             for start in range(0, len(poses), batch):
-                grids = self.gridder(rec_xyz, rec_types, poses[start:start + batch])
-                for k, model in enumerate(self.models):
-                    logits, _ = model(grids)
-                    out[start:start + len(grids), k] = torch.softmax(logits.float(), 1)[:, 1].cpu().numpy()
-        return out.mean(axis=1)
+                grids = grid_batch(poses[start:start + batch])
+                for k, logits in enumerate(_models.ensemble_pose_logits(self.models, grids)):
+                    out[start:start + len(grids), k] = torch.softmax(logits.float(), 1)[:, 1]
+        return out.cpu().numpy().mean(axis=1)
 
 
 def run(sdf_path, ligand_dms, receptor_dms, out_path, scorer, weight=1.5, batch=64, keep=None):
