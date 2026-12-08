@@ -65,8 +65,11 @@ def test_records_round_trip_and_added_tags():
 
 def test_config_plumbing():
     from unidock_processing.io.yaml import UnidockConfig
-    cfg = UnidockConfig.from_dict({"Settings": {"cnn_rescore": True}})
+    cfg = UnidockConfig.from_dict({"Settings": {"cnn_rescore": True, "cnn_ranking": "raw"}})
     assert cfg.to_protocol_kwargs()["cnn_rescore"] is True
+    assert cfg.to_protocol_kwargs()["cnn_ranking"] == "raw"
+    assert UnidockConfig().settings.cnn_ranking == "raw"
+    assert "cnn_ranking" not in UnidockConfig().to_protocol_kwargs()
     assert UnidockConfig().to_protocol_kwargs()["cnn_rescore"] is False
 
 
@@ -102,7 +105,7 @@ def test_client_without_server_and_server_error_path():
             if reply is not None:
                 break
             threading.Event().wait(0.02)
-        assert reply == {"ok": True, "precision": "fp32"}
+        assert reply == {"ok": True, "precision": "fp32", "rankings": ["blend", "raw"]}
         reply = rescore_via_server(sock, {"sdf": "/nonexistent.sdf", "ligand_dms": "/nonexistent.dms",
                                           "receptor_dms": "/nonexistent.dms", "out": os.path.join(tmp, "o.sdf")}, timeout=10)
         assert reply["ok"] is False and "error" in reply                 # server stays up and reports the failure
@@ -213,6 +216,36 @@ def test_keep_writes_first_k_after_reorder():
             pass
 
 
+def test_raw_top_one_across_engine_batches(tmp_path):
+    from unidock_processing.cnn_rescore.rescore import run
+    lig, rec = _minimal_dms_pair(tmp_path)
+    batches = tmp_path / "batches"
+    batches.mkdir()
+    (batches / "a.sdf").write_text(RECORD.format(k=0, score=-9) + RECORD.format(k=1, score=-10))
+    (batches / "b.sdf").write_text(RECORD.format(k=2, score=100))
+    out = str(tmp_path / "out.sdf")
+    for options, winner in (({}, "2"), ({"ranking": "blend"}, "1"), ({"ranking": "raw"}, "2")):
+        reply = run(batches, lig, rec, out, _LastPoseScorer(), keep=1, **options)
+        assert reply["n_poses"] == 3 and reply["n_written"] == 1
+        assert [p["ud2_pose_index"] for _, p, _, _ in iter_records(out)] == [winner]
+
+
+def test_raw_winner_before_rounding_and_stable_exact_ties(tmp_path):
+    from unidock_processing.cnn_rescore.rescore import run
+
+    class TiedScorer:
+        def score(self, rec_xyz, rec_types, poses, batch):
+            return np.array([0.90001, 0.90004, 0.90004], dtype=np.float32)
+
+    lig, rec = _minimal_dms_pair(tmp_path)
+    src = tmp_path / "poses.sdf"
+    src.write_text("".join(RECORD.format(k=k, score=-10 + k) for k in range(3)))
+    out = str(tmp_path / "winner.sdf")
+    run(src, lig, rec, out, TiedScorer(), keep=1, ranking="raw")
+    [(_, props, _, _)] = iter_records(out)
+    assert props["ud2_pose_index"] == "1" and props["ud2_cnn_pose_score"] == "0.9000"
+
+
 def test_server_honours_keep():
     import threading
     from unidock_processing.cnn_rescore.client import rescore_via_server
@@ -236,6 +269,10 @@ def test_server_honours_keep():
         assert reply["ok"] and reply["n_written"] == 1 and reply["keep"] == 1
         recs = list(iter_records(out))
         assert len(recs) == 1 and recs[0][1]["ud2_pose_index"] == "2" and recs[0][1]["ud2_cnn_rank"] == "0"
+        # At zero CNN weight the blend winner is pose 0. Raw ranking must still pick pose 2.
+        reply = rescore_via_server(sock, dict(sdf=src, ligand_dms=lig, receptor_dms=rec, out=out,
+                                              keep=1, weight=0, ranking="raw"), timeout=10)
+        assert reply["ok"] and [p["ud2_pose_index"] for _, p, _, _ in iter_records(out)] == ["2"]
         reply = rescore_via_server(sock, dict(sdf=src, ligand_dms=lig, receptor_dms=rec, out=out), timeout=10)
         assert reply["ok"] and reply["n_written"] == 3 and reply["keep"] is None   # no keep: every pose, as before
 

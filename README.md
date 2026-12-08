@@ -24,6 +24,25 @@ the `unidock_processing` and `unidock_engine` packages.
 
 ## Installation
 
+### Docker image for RTX 4090 and 4090 D (Linux x86-64)
+
+This image includes the CUDA docking engine, PyTorch, the sm_89 libmolgrid build for CNN rescoring,
+MSYS, UniTop, atom_mapper and the ud2align bias plugin. The GPU host needs an NVIDIA driver and
+the NVIDIA Container Toolkit. Use an account with pull access to `dplc/atom_mapper`.
+
+```sh
+docker login registry.dp.tech
+image=registry.dp.tech/dplc/atom_mapper:unidock-agent-volc-d2785d2-am-d48ab12-raw-default
+docker pull "$image"
+
+# Run from the directory containing config.yaml and the receptor and ligand files it references.
+docker run --rm --gpus all -v "$PWD:/work" -w /work "$image" unidock2 docking -cf config.yaml
+```
+
+Use paths under `/work` or relative to it in the YAML, and write the final SDF under the mounted directory.
+To pin this build, use `registry.dp.tech/dplc/atom_mapper@sha256:30c9bdf5fd1860d53430a145d3de2bca25a70fbe70c397a85824e81594c7d515`
+as the image reference. For the PROTAC example, mount this branch's checkout to use its sampling defaults.
+
 ### Conda release (Linux x86-64)
 
 Once the CPU and CUDA packages are published to Baymax, create a Python 3.10 environment with the alignment
@@ -201,7 +220,7 @@ Advanced:
   mc_steps: 40
   opt_steps: -1              # -1 = per-ligand heuristic
   refine_steps: 5
-  num_pose: 10               # poses written per ligand
+  num_pose: 10               # maximum final poses per ligand (use 1 for the top pose)
   rescore_pool: 10           # clustered poses the pose pass re-ranks before writing num_pose
   rmsd_limit: 1.0            # clustering RMSD between output poses
   energy_range: 5.0          # kcal/mol window above the best pose
@@ -214,7 +233,8 @@ Settings:
   box_size: [30.0, 30.0, 30.0]
   task: screen               # screen | score (input pose) | optimize (local optimisation of the input pose) | mc
   search_mode: balance       # fast | balance | detail overwrite exhaustiveness and mc_steps; only free keeps yours
-  cnn_rescore: false
+  cnn_rescore: false          # when enabled for free docking, highest raw CNN score ranks first
+  # cnn_ranking: blend        # optional CNN + engine ranking
 Preprocessing:
   preserve_receptor_hydrogen: false
   temp_dir_name: /tmp        # intermediate files; must exist; /tmp is deleted after the run, any other directory is kept
@@ -332,6 +352,7 @@ mkdir -p run_mz1 && cp -r examples/protac_docking/MZ1-BRD4-VHL run_mz1/input
 python examples/protac_docking/run_protac_docking.py --input-dir run_mz1/input    # results in run_mz1/ud2_output
 ```
 
+The PROTAC driver defaults to eight seeds, exhaustiveness 1024 and 40 Monte Carlo steps per seed.
 The `protac-docking` skill explains the options and how to check the result.
 
 Notes on these examples:

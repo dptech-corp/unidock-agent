@@ -43,8 +43,7 @@ python <skill>/scripts/screen_degraders.py \
     --outdir screen_out
 ```
 
-It defaults to the sampling settings that actually work (below), not the
-pipeline's own. `--dry-run` prints the plan without running; `--limit N` tries a
+It uses the same sampling defaults as the single-degrader pipeline. `--dry-run` prints the plan without running; `--limit N` tries a
 few first. Output is `screen_out/screen_summary.csv` plus a per-degrader
 directory holding the full result.
 
@@ -85,13 +84,13 @@ screen, check it for every compound, since one bad SDF entry fails quietly.
 
 ## Sampling decides success
 
-The shipped defaults undersample badly for a PROTAC. On the MZ1-BRD4-VHL
-benchmark, where the answer is known:
+The default uses eight seeds, exhaustiveness 1024 and 40 MC steps. Earlier
+MZ1-BRD4-VHL benchmark measurements compared these settings:
 
 | settings | poses | best pose vs crystal |
 |---|---|---|
-| `--exhaustiveness 128 --mc-steps 20` (default) | 1024 | 1.34 Å |
-| `--exhaustiveness 1024 --mc-steps 40` | 7760 | **0.67 Å** |
+| `--exhaustiveness 128 --mc-steps 20` | 1024 | 1.34 Å |
+| `--exhaustiveness 1024 --mc-steps 40` (default) | 7760 | **0.67 Å** |
 
 ~8× the sampling, about 6 minutes per compound on 20 cores. Budget accordingly
 for a series. Raise `--exhaustiveness` before `--mc-steps`: it buys independent

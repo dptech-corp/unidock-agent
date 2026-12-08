@@ -25,8 +25,8 @@ Required input files (all in MZ1-BRD4-VHL/):
 Usage
 -----
     cd examples/protac_docking
-    python run_tutorial.py                     # quick test (1 run, 8 exhaustiveness)
-    python run_tutorial.py --full              # production (8 runs, 128 exhaustiveness)
+    python run_tutorial.py                     # production (8 runs, 1024 exhaustiveness, 40 MC steps)
+    python run_tutorial.py --quick             # smoke test (1 run, 8 exhaustiveness, 20 MC steps)
     python run_tutorial.py --full --n-runs 4   # customised production run
 """
 import os
@@ -44,11 +44,10 @@ def main():
     parser = argparse.ArgumentParser(
         description="PROTAC docking tutorial — MZ1-BRD4-VHL"
     )
-    parser.add_argument(
-        "--full", action="store_true",
-        help="Run production settings (8 runs, 128 exhaustiveness). "
-             "Default is quick mode (1 run, 8 exhaustiveness).",
-    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--quick", action="store_true", help="Run a one-seed smoke test.")
+    mode.add_argument("--full", dest="quick", action="store_false", help="Use production sampling (default).")
+    parser.set_defaults(quick=False)
     parser.add_argument("--n-runs", type=int, default=None)
     parser.add_argument("--exhaustiveness", type=int, default=None)
     args = parser.parse_args()
@@ -65,13 +64,17 @@ def main():
             logger.error("Missing input file: %s", path)
             sys.exit(1)
 
-    # Select parameters
-    if args.full:
-        n_runs = args.n_runs or 8
-        exhaustiveness = args.exhaustiveness or 128
-    else:
+    sys.path.insert(0, SCRIPT_DIR)
+    from run_protac_docking import DEFAULT_EXHAUSTIVENESS, DEFAULT_MC_STEPS, main as run_main
+
+    if args.quick:
         n_runs = args.n_runs or 1
         exhaustiveness = args.exhaustiveness or 8
+        mc_steps = 20
+    else:
+        n_runs = args.n_runs or 8
+        exhaustiveness = args.exhaustiveness or DEFAULT_EXHAUSTIVENESS
+        mc_steps = DEFAULT_MC_STEPS
 
     logger.info("=" * 60)
     logger.info("PROTAC Docking Tutorial — MZ1-BRD4-VHL")
@@ -79,11 +82,8 @@ def main():
     logger.info("  Output:          %s", output_dir)
     logger.info("  Runs:            %d", n_runs)
     logger.info("  Exhaustiveness:  %d", exhaustiveness)
+    logger.info("  MC steps:        %d", mc_steps)
     logger.info("=" * 60)
-
-    # Ensure this directory is on sys.path so run_protac_docking is importable
-    sys.path.insert(0, SCRIPT_DIR)
-    from run_protac_docking import main as run_main
 
     sys.argv = [
         "run_protac_docking.py",
@@ -96,7 +96,7 @@ def main():
         "--e3-pdb", "VHL.pdb",
         "--n-runs", str(n_runs),
         "--exhaustiveness", str(exhaustiveness),
-        "--mc-steps", "20",
+        "--mc-steps", str(mc_steps),
         "--opt-steps", "15",
         "--refine-steps", "5",
         "--num-pose", "1000",

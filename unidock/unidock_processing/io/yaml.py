@@ -6,7 +6,7 @@ block becomes the configured instance in the runner's ``plugins`` argument when 
 is the compatibility keyword arguments (``Plugin.flatten_config``); a block the plugin declines and does not flatten
 (the bias block with no template) sets nothing.
 """
-from typing import Dict, Any, Optional, List, Tuple, Type
+from typing import Dict, Any, Optional, List, Literal, Tuple, Type
 import logging
 from pydantic import BaseModel, Field, ValidationError, create_model, field_validator
 import yaml
@@ -54,6 +54,7 @@ class SettingsConfig(BaseModel):
     task: str = 'screen'
     search_mode: str = 'balance'
     cnn_rescore: bool = False
+    cnn_ranking: Literal["blend", "raw"] = "raw"
 
     @field_validator('box_size')
     def validate_box_size(cls, v):
@@ -100,7 +101,7 @@ def build_config_mapping(plugin_classes: List[Type[Plugin]]) -> ConfigMapping:
          'refine_steps', 'num_pose', 'rescore_pool', 'rmsd_limit', 'energy_range',
          'seed', 'use_tor_lib']),
         ('Hardware', 'hardware', HardwareConfig, ['n_cpu', 'gpu_device_id']),
-        ('Settings', 'settings', SettingsConfig, ['box_size', 'task', 'search_mode', 'cnn_rescore']),
+        ('Settings', 'settings', SettingsConfig, ['box_size', 'task', 'search_mode', 'cnn_rescore', 'cnn_ranking']),
         ('Preprocessing', 'preprocessing', PreprocessingConfig, [
          name for name in PreprocessingConfig.model_fields
          if DEPRECATED_PREPROCESSING_KEYS.get(name) not in installed]),
@@ -200,6 +201,10 @@ def build_unidock_model(mapping: ConfigMapping, missing: Dict[str, str], plugin_
                 for field_name in field_names:
                     kwargs_dict[field_name] = getattr(config, field_name)
 
+            # An explicit raw ranking requires a CNN-compatible protocol. With the default,
+            # docking modes that require engine order may still skip the CNN stage.
+            if "cnn_ranking" not in self.settings.model_fields_set:
+                kwargs_dict.pop("cnn_ranking")
             return kwargs_dict
 
     return UnidockConfig

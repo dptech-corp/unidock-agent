@@ -1,18 +1,20 @@
-"""Rescore an engine output SDF with the gnina pose-CNN ensemble and reorder each ligand's poses by the blend.
+"""Rescore an engine output SDF with the gnina pose-CNN ensemble and rank each ligand's poses by raw CNN score (default) or blend.
 
     python rescore.py --sdf unidock2_pose.sdf --ligand-dms ligand_enriched.dms --receptor-dms receptor_enriched.dms \
-        --out unidock2_pose.sdf [--weight 1.5] [--batch 64] [--precision fp32|fp16] [--keep K] [--gridder auto|torch|molgrid]
+        --out unidock2_pose.sdf [--ranking raw|blend] [--weight 1.5] [--batch 64] [--precision fp32|fp16] [--keep K] [--gridder auto|torch|molgrid]
     python rescore.py --serve [SOCKET]                         # resident server: models loaded once, ~10 ms per ligand
 
 Per ligand, with z-scores taken over that ligand's poses:
     blend = -z(vina_pose_score) + weight * z(cnn_pose_score),   cnn_pose_score = mean over the 5 models of P(RMSD < 2 A)
-Poses are written in decreasing blend order with the tags ud2_cnn_pose_score, ud2_cnn_blend_score and ud2_cnn_rank added;
+Poses are written in decreasing order of the selected score with the tags ud2_cnn_pose_score, ud2_cnn_blend_score and ud2_cnn_rank added;
 every other tag, including ud2_pose_index, is kept. --keep K writes only the first K poses of each ligand after the reorder
 (ligands the grid skips keep the engine order and are cut the same way). Needs torch (CUDA); libmolgrid, when it imports,
 grids 10x faster than the torch fallback (same grids). Runs outside the main process by file path.
 """
 import argparse
 from functools import partial
+from itertools import chain
+from pathlib import Path
 import logging
 import os
 import sys
@@ -49,7 +51,7 @@ def fits_grid(xyz, types, half_edge=GRID_HALF_EDGE):
 
 
 def blend_order(pose_scores, cnn_scores, weight):
-    """indices of the poses in decreasing blend order (stable for ties)"""
+    """indices of the poses in decreasing order of the selected score (stable for ties)"""
     blend = -zscore(pose_scores) + weight * zscore(cnn_scores)
     return list(np.argsort(-blend, kind="stable")), blend
 
@@ -93,13 +95,17 @@ class Scorer:
         return out.cpu().numpy().mean(axis=1)
 
 
-def run(sdf_path, ligand_dms, receptor_dms, out_path, scorer, weight=1.5, batch=64, keep=None):
+def run(sdf_path, ligand_dms, receptor_dms, out_path, scorer, weight=1.5, batch=64, keep=None, ranking="raw"):
+    if ranking not in ("raw", "blend"):
+        raise ValueError(f"Unknown CNN ranking: {ranking}")
     if keep is not None and keep < 1:
         raise ValueError(f"keep must be >= 1, got {keep}")
     t0 = time.time()
     types = ligand_types(ligand_dms)
     poses = {}                                   # molecule name -> list of (props, xyz, record), first-appearance order
-    for name, props, xyz, record in iter_records(sdf_path):
+    source = Path(sdf_path)
+    files = sorted(source.glob("*.sdf")) if source.is_dir() else [source]
+    for name, props, xyz, record in chain.from_iterable(map(iter_records, files)):
         if name not in types:
             raise RuntimeError(f"pose of {name!r} has no ligand in {ligand_dms}")
         if len(xyz) != len(types[name]):
@@ -109,6 +115,8 @@ def run(sdf_path, ligand_dms, receptor_dms, out_path, scorer, weight=1.5, batch=
         raise RuntimeError(f"no poses in {sdf_path}")
     # ligands the grid cannot hold keep the engine order and get no CNN tags
     skipped = {name for name, plist in poses.items() if not all(fits_grid(xyz, types[name]) for _, xyz, _ in plist)}
+    if skipped and ranking == "raw":
+        raise ValueError("No raw CNN ranking for ligands outside the scoring grid: " + ", ".join(sorted(skipped)))
     scored = {name: plist for name, plist in poses.items() if name not in skipped}
     n_poses = sum(len(v) for v in scored.values())
     for name in sorted(skipped):
@@ -132,6 +140,8 @@ def run(sdf_path, ligand_dms, receptor_dms, out_path, scorer, weight=1.5, batch=
             scores = cnn[i:i + len(plist)]
             i += len(plist)
             order, blend = blend_order([float(p["vina_pose_score"]) for p, _, _ in plist], scores, weight)
+            if ranking == "raw":
+                order = np.argsort(-scores, kind="stable")
             n_written += len(order[:keep])
             for rank, j in enumerate(order[:keep]):
                 f.write(add_properties(plist[j][2], [("ud2_cnn_pose_score", f"{scores[j]:.4f}"),
@@ -175,11 +185,12 @@ def serve(socket_path, scorer, batch=64):
                 try:
                     req = json.loads(line.decode())
                     if req.get("ping"):
-                        reply = dict(ok=True, precision=scorer.precision)
+                        reply = dict(ok=True, precision=scorer.precision, rankings=["blend", "raw"])
                     else:
                         reply = dict(ok=True, **run(req["sdf"], req["ligand_dms"], req["receptor_dms"], req["out"], scorer,
                                                     float(req.get("weight", 1.5)), batch,
-                                                    keep=int(req["keep"]) if req.get("keep") is not None else None))
+                                                    keep=int(req["keep"]) if req.get("keep") is not None else None,
+                                                    ranking=req.get("ranking", "raw")))
                 except Exception as e:  # noqa: BLE001 - report to the client, keep serving
                     logger.exception("request failed")
                     reply = dict(ok=False, error=f"{type(e).__name__}: {e}")
@@ -194,6 +205,7 @@ def serve(socket_path, scorer, batch=64):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sdf"); ap.add_argument("--ligand-dms"); ap.add_argument("--receptor-dms"); ap.add_argument("--out")
+    ap.add_argument("--ranking", choices=("raw", "blend"), default="raw")
     ap.add_argument("--weight", type=float, default=1.5)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--keep", type=int, default=None,
@@ -223,7 +235,7 @@ def main(argv=None):
         return
     if not (args.sdf and args.ligand_dms and args.receptor_dms and args.out):
         ap.error("--sdf, --ligand-dms, --receptor-dms and --out are required (or --serve)")
-    run(args.sdf, args.ligand_dms, args.receptor_dms, args.out, scorer, args.weight, args.batch, keep=args.keep)
+    run(args.sdf, args.ligand_dms, args.receptor_dms, args.out, scorer, args.weight, args.batch, keep=args.keep, ranking=args.ranking)
 
 
 if __name__ == "__main__":

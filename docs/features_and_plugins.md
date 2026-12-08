@@ -161,7 +161,7 @@ A Vina-form function with these terms: `gauss1`, `gauss2`, `repulsion`, `hydroph
    - GAFF2 parameters are added only when FF minimisation is on.
 3. **The engine run** (the `ud2` binary on PATH, or the pybind11 module).
 4. **The CNN rescoring stage** (optional).
-   - It rescores the pool with the gnina pose-CNN ensemble and blends the score with the engine score.
+   - It ranks the pool by the raw gnina pose-CNN ensemble score. Set `Settings.cnn_ranking: blend` to combine CNN and engine scores.
    - It keeps `num_pose` poses per ligand; for the CNN the engine writes `rescore_pool` poses.
    - It is skipped for constraint, template, covalent and biased runs, which keep the engine order.
    - It runs in the current interpreter; `UD2_CNN_PYTHON` selects another.
@@ -182,7 +182,7 @@ YAML-only settings:
 - `Advanced`: exhaustiveness, randomize, mc_steps, opt_steps, refine_steps, num_pose, rescore_pool, rmsd_limit,
   energy_range, seed, use_tor_lib
 - `Hardware`: n_cpu, gpu_device_id
-- `Settings`: box_size, task, search_mode, cnn_rescore
+- `Settings`: box_size, task, search_mode, cnn_rescore, cnn_ranking
 - `Preprocessing`: preserve_receptor_hydrogen, temp_dir_name, output file names
 
 The CLI and the runner do not expose `inner_box`, `angular_hbond` or the weight blocks. Those exist only in the

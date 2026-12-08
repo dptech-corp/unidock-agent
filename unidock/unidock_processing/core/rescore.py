@@ -35,8 +35,10 @@ def run_cnn_rescore(
     keep: int,
     gpu_device_id: int,
     pool_written: Optional[int] = None,
+    ranking: str = "raw",
+    out: Optional[str] = None,
 ) -> None:
-    """Reorder each ligand's poses by the engine score blended with the gnina pose-CNN ensemble.
+    """Reorder each ligand's poses by the gnina pose-CNN ensemble or the requested blend.
 
     Uses a resident scorer when one listens on ``UD2_CNN_SOCKET`` (``rescore.py --serve``; models loaded once,
     about 20 ms per ligand), otherwise runs ``cnn_rescore/rescore.py`` by path in a separate interpreter
@@ -53,10 +55,16 @@ def run_cnn_rescore(
         raise RuntimeError("CNN rescoring needs the enriched ligand and receptor DMS files")
     from unidock_processing.cnn_rescore.client import default_socket, rescore_via_server
     request = dict(sdf=sdf, ligand_dms=ligand_dms,
-                   receptor_dms=receptor_dms, out=sdf,
-                   keep=keep)
+                   receptor_dms=receptor_dms, out=out or sdf,
+                   keep=keep, ranking=ranking)
     socket_path = default_socket()
-    reply = rescore_via_server(socket_path, request)
+    if ranking == "raw":
+        # Older servers silently ignore unknown request fields.
+        capabilities = rescore_via_server(socket_path, {"ping": True}) or {}
+        use_server = "raw" in capabilities.get("rankings", [])
+    else:
+        use_server = True
+    reply = rescore_via_server(socket_path, request) if use_server else None
     if reply is not None:                      # a resident scorer (rescore.py --serve) answered: models already loaded
         if not reply.get('ok'):
             raise RuntimeError(f"CNN rescoring server failed: {reply.get('error')}; the engine SDF is unchanged")
@@ -71,9 +79,9 @@ def run_cnn_rescore(
     script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'cnn_rescore', 'rescore.py')
     cmd = [python, script,
            '--sdf', sdf, '--ligand-dms', ligand_dms,
-           '--receptor-dms', receptor_dms, '--out', sdf,
+           '--receptor-dms', receptor_dms, '--out', out or sdf,
            '--device', f'cuda:{gpu_device_id}', '--precision', os.environ.get('UD2_CNN_PRECISION', 'fp16'),
-           '--keep', str(keep)]
+           '--keep', str(keep), '--ranking', ranking]
     logger.info("CNN rescoring (no server on %s): %s", socket_path, ' '.join(cmd))
     result = subprocess.run(cmd, capture_output=True, text=True)
     for line in (result.stdout + result.stderr).strip().splitlines():

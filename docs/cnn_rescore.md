@@ -1,18 +1,21 @@
 # CNN pose rescoring
 
-An optional last step of a docking run that reorders each ligand's output poses by the engine's pose score blended
-with the gnina pose-CNN ensemble (the five published gnina 1.0 models, Apache 2.0, bundled under
-`unidock_processing/cnn_rescore/weights`). It does not help rank ligands in a screen, so leave it off for screening.
+This optional docking step selects poses within each ligand using the five published gnina 1.0 models
+(Apache 2.0, bundled under `unidock_processing/cnn_rescore/weights`). By default the highest raw CNN ensemble score ranks first.
+Set `Settings.cnn_ranking: blend` to combine CNN and engine scores.
 
 ## Enable
 
     unidock2 docking ... --cnn_rescore            # or  Settings: cnn_rescore: true  in the YAML
 
-Requirements: `torch` (with CUDA; CPU works) and, for the GPU gridder, `molgrid` in the
-interpreter that runs the stage. `torch` comes with unidock2 (the conda package depends on `pytorch` in every build).
+Requirements: `torch` and, for the GPU gridder, `molgrid` in the interpreter that runs the stage. The scorer that a
+docking run starts by itself runs on `cuda:<gpu_device_id>`, so it needs a CUDA build of torch and a GPU. The CPU is
+used only by a `rescore.py` that you start yourself with `--device cpu`, either on a docked SDF or as a resident scorer
+(below), which docking runs then use. `torch` comes with `unidock-agent` (the conda package depends
+on `pytorch` in every build; the CPU package pins the CPU build).
 `molgrid` is optional: `scripts/build_molgrid.sh` (README, step 4) builds libmolgrid 0.5.5 with GPU machine code for
-sm_70/75/80/86/89/90, which runs on any CUDA 12 driver. The conda package of unidock2 depends on conda-forge's molgrid
-in the CUDA builds, and that build holds machine code for sm_52 only plus PTX (ISA 8.5): on a driver older than CUDA
+sm_70/75/80/86/89/90, which runs on any CUDA 12 driver. The `unidock-agent` conda package does not depend on `molgrid`.
+conda-forge's build of it holds machine code for sm_52 only plus PTX (ISA 8.5): on a driver older than CUDA
 12.5/12.6 its kernel fails with `the provided PTX was compiled with an unsupported toolchain`, and because the default
 `auto` gridder uses molgrid whenever it imports, the stage stops; set `UD2_CNN_GRIDDER=torch` there. molgrid 0.5.5 links
 openbabel 3.1's library without bounding the version, so with openbabel 3.2 `import molgrid` fails and the stage falls
@@ -25,7 +28,8 @@ server rather than once per docking run. Default off.
 
 Two ways to run it:
 - **Resident scorer (recommended when docking many ligands or many runs):** start once,
-  `python unidock_processing/cnn_rescore/rescore.py --serve` in an interpreter that has torch. It loads the five networks once and listens on
+  `python unidock/unidock_processing/cnn_rescore/rescore.py --serve` (from the repository root) in an interpreter that has
+  torch. It loads the five networks once and listens on
   `/tmp/ud2_cnn_<user>.sock` (`UD2_CNN_SOCKET` to change). Every docking run then rescores through it. Stop it with Ctrl-C or SIGTERM.
 - **Per-run process (fallback):** when no server answers, the runner starts `rescore.py` itself in the current
   interpreter, which has torch (and molgrid, if built); set `UD2_CNN_PYTHON` only to run the stage in
@@ -41,8 +45,8 @@ reference numbers.
    aromatic carbons from the standard residue templates).
 2. Paints each pose into a 28-channel density grid (23.5 A cube, 0.5 A, exactly libmolgrid's Gaussian profile, verified to
    2e-5 against it) and scores it with the five networks; the pose score is the mean probability that the pose is within 2 A.
-3. Inside each ligand: blend = -z(vina_pose_score) + 1.5 z(cnn); poses are rewritten in decreasing blend order with the
-   tags `ud2_cnn_pose_score`, `ud2_cnn_blend_score`, `ud2_cnn_rank`. All other tags, including `ud2_pose_index` (the
+3. Within each ligand, the default sorts by decreasing raw CNN score. Explicit blend ranking uses
+   `-z(vina_pose_score) + 1.5 z(cnn)`. Both modes write the tags `ud2_cnn_pose_score`, `ud2_cnn_blend_score`, `ud2_cnn_rank`. All other tags, including `ud2_pose_index` (the
    engine's order), are kept, so the engine ranking can always be recovered.
 
 ## Pose count
@@ -50,17 +54,34 @@ reference numbers.
 The engine keeps a re-ranking pool of `max(rescore_pool, num_pose)` cluster representatives (Advanced.rescore_pool,
 default 10), sorts it with its pose pass and writes the first `num_pose`. The CNN stage re-ranks what is written, so
 with the stage on the runner has the engine write the whole pool and the stage writes back only the first `num_pose`
-of each ligand after the reorder (`rescore.py --keep K`, or `keep` in a server request). Asking for one pose yields the
-CNN-blended choice with every tag the engine wrote for that pose; the batch files in `unidock2_output/` still hold the
+of each ligand after the reorder (`rescore.py --keep K`, or `keep` in a server request). By default, asking for one pose yields the
+highest-scoring CNN pose with every tag the engine wrote for that pose; the batch files in `unidock2_output/` still hold the
 whole shortlist. The affinity label of a promoted pose keeps the engine's definition: it is referenced to the intra
 energy of the engine's rank-1 pose, as Vina does for every non-top pose. With the stage off, `num_pose` reaches the
 engine unchanged.
 
-## When it does nothing
+For a free-docking screen that should save the highest raw CNN score per ligand, use:
 
+```yaml
+Advanced:
+  num_pose: 1
+  rescore_pool: 10
+Settings:
+  cnn_rescore: true
+```
+
+The scorer reads the engine's temporary batch SDFs, ranks candidates by the ensemble output before rounding
+and writes up to `num_pose` records per ligand to the final SDF. Exact ties retain engine file order.
+Raw mode raises an error if a ligand cannot be CNN-scored. With `cnn_rescore: false`, ordinary unbiased docking returns the lowest `vina_pose_score`.
+
+## Skips and failures
+
+- Explicitly requesting `cnn_ranking: raw` with CNN enabled raises an error for docking modes that require engine order. Omitting the ranking allows those modes to skip rescoring.
 - Template / covalent (constraint) docking runs: skipped, engine order kept.
 - Biased runs (an enabled bias plugin: `bias: template_sdf` or `--bias_template_sdf`): skipped, the engine order of the
   bias-aware pose pass is kept and `num_pose` reaches the engine unchanged (`Plugin.keeps_engine_order`).
-- A ligand with a pose extending beyond the 11.75 A grid half-edge (about 40+ heavy atoms, stretched): that ligand keeps
+- In blend mode, a ligand with a pose extending beyond the 11.75 A grid half-edge (about 40+ heavy atoms, stretched): that ligand keeps
   the engine order and gets no CNN tags; a warning names it.
-- Failure of the stage (missing torch / molgrid, no enriched DMS): the engine SDF is left as written and the error is raised.
+- Failure of the stage (missing torch, no enriched DMS, `molgrid` failing at run time, or `molgrid` missing under
+  `UD2_CNN_GRIDDER=molgrid`): the engine SDF is left as written and the error is raised. Under the default `auto` gridder
+  a `molgrid` that does not import falls back to the torch gridder with a warning.

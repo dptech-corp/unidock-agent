@@ -59,8 +59,6 @@ def main():
     ap.add_argument("--driver", default=DEFAULT_DRIVER,
                     help="path to run_protac_docking.py")
     ap.add_argument("--python", default=sys.executable)
-    # sampling — defaults are the settings that actually work, not the
-    # pipeline's own defaults, which undersample badly for a PROTAC
     ap.add_argument("--n-runs", type=int, default=8)
     ap.add_argument("--exhaustiveness", type=int, default=1024)
     ap.add_argument("--mc-steps", type=int, default=40)
