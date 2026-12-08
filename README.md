@@ -32,7 +32,7 @@ the NVIDIA Container Toolkit. Use an account with pull access to `dplc/atom_mapp
 
 ```sh
 docker login registry.dp.tech
-image=registry.dp.tech/dplc/atom_mapper:unidock-agent-volc-d2785d2-am-d48ab12-raw-default
+image=registry.dp.tech/dplc/atom_mapper:unidock-agent-volc-2026-12-08-1
 docker pull "$image"
 
 # Run from the directory containing config.yaml and the receptor and ligand files it references.
@@ -40,6 +40,7 @@ docker run --rm --gpus all -v "$PWD:/work" -w /work "$image" unidock2 docking -c
 ```
 
 Use paths under `/work` or relative to it in the YAML, and write the final SDF under the mounted directory.
+Release tags use `unidock-agent-volc-YYYY-MM-DD-N`. The first release each day uses `1`, followed by `2`, `3`, and so on.
 To pin this build, use `registry.dp.tech/dplc/atom_mapper@sha256:30c9bdf5fd1860d53430a145d3de2bca25a70fbe70c397a85824e81594c7d515`
 as the image reference. For the PROTAC example, mount this branch's checkout to use its sampling defaults.
 
