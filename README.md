@@ -11,7 +11,8 @@ unidock-agent starts from the Uni-Dock2 docking engine (dp.tech) and differs fro
   bias is provided by the external `ud2align` package, which is not included in this repository. Plugins are found
   through the `unidock2.plugins` entry-point group.
 - **Agent skills and feature docs.** `.claude/skills/` holds one skill per task an agent is asked to do (docking,
-  template docking, covalent docking, bias alignment, the engine YAML, PROTAC docking, verifying a change), and
+  template docking, covalent docking, bias alignment, the configuration YAML, the engine YAML, PROTAC docking,
+  verifying a change), and
   [docs/features_and_plugins.md](docs/features_and_plugins.md) lists every feature and option.
 - **Measured behaviour.** Fitted scoring weights are the compiled defaults, the CNN pose rescoring stage is built
   in, and unbiased runs were checked byte-identical to the original code on the re-docking, screening, template and
@@ -26,7 +27,7 @@ the `unidock_processing` and `unidock_engine` packages.
 
 ### Conda release (Linux x86-64)
 
-Once the CPU and CUDA packages are published to Baymax, create a Python 3.10 environment with the alignment
+The CPU and CUDA packages are published on Baymax. Create a Python 3.10 environment with the alignment
 plugin and the CUDA 12.8 engine in one transaction:
 
 ```sh
@@ -40,6 +41,10 @@ Conda detects an NVIDIA driver supporting CUDA 12.8 or newer. If your Conda conf
 channel priority, append `--no-channel-priority` to the create command so it can select the matching
 PyTorch and libtorch builds from Anaconda. This option applies to that command only.
 
+For CNN rescoring with the packaged engine and alignment plugin, add `'molgrid=0.5.5=cuda*' 'openbabel=3.1'`
+to the GPU create command. For the optimized engine and scorer from this checkout, use the
+[RTX 4090 installer profile](#rtx-4090-installation-for-docking-with-cnn-rescoring).
+
 For CPU docking, including on a GPU machine, use:
 
 ```sh
@@ -48,7 +53,35 @@ conda create -n ud2-cpu python=3.10 ud2align-cpu \
 ```
 
 Use `unidock-agent-gpu` or `unidock-agent-cpu` in the same commands for the engine without the alignment plugin.
-Both variants include PyTorch. The CPU build supports docking, while the CLI's CNN rescoring stage requires CUDA.
+Both variants include PyTorch. The CPU build supports docking, while CNN rescoring started by a docking run requires CUDA
+(on the CPU it needs a resident scorer, see [docs/cnn_rescore.md](docs/cnn_rescore.md)).
+
+### RTX 4090 installation for docking with CNN rescoring
+
+From this checkout on the Linux GPU box, run:
+
+```sh
+bash scripts/install.sh --profile rtx4090
+conda activate ud2-4090
+unidock2 docking -cf config.yaml --cnn_rescore
+```
+
+Run the first command once and the docking command from your configuration directory. The installer
+builds the sm_89 engine with the system CUDA 12.0 compiler, installs this checkout’s Python scorer and
+CUDA molgrid, and scores a test pose on GPU 0. The docking command starts the scorer automatically.
+Use `--name NAME` to choose a different new environment.
+
+This profile needs Conda, system CMake, Make and C/C++ compilers, a CUDA 12.0 toolkit (`/usr/bin/nvcc`, or set
+`CUDACXX` to its path), and an NVIDIA driver supporting the CUDA 12.8 PyTorch runtime. Template and
+covalent docking ship with the source install. The external `ud2align` plugin is available with the
+Conda release above.
+
+**Measured on one RTX 4090.** For the 7,316-ligand PPARG screen, the CUDA 12.8 packaged engine took
+101.7 s and the nvcc 12.0 engine took 98.0 s. In a separate scorer comparison, the packaged scorer took
+2.24 ms/pose with the PyTorch gridder and 0.62 ms/pose with molgrid. With molgrid in both runs, the
+optimized scorer reduced scoring time from 44.3 s to 33.5 s for 73,155 poses, with identical float32
+ensemble scores on the same input poses. Changing the engine compiler can change the poses sampled.
+[Scorer revision](https://github.com/dptech-corp/unidock-agent/commit/d2785d2990564789cae732ac3c670cb48edf57e6)
 
 ### Build from source
 
@@ -78,14 +111,16 @@ conda activate unidock-agent
 ```
 
 For a CPU-only machine (macOS, CPU servers) leave out `cuda-version`, `cuda-nvcc`, `cuda-cudart-dev` and
-`libcurand-dev`. Docking works there, but `--cnn_rescore` does not: the runner starts the CNN
-scorer on `cuda:<gpu_device_id>`.
+`libcurand-dev`; on Linux also write `"pytorch=*=cpu*"` instead of `pytorch`, to keep the CUDA build of torch out of
+the env. Docking works there, but `--cnn_rescore` on its own does not: the runner starts the CNN
+scorer on `cuda:<gpu_device_id>`. It works with a resident scorer started with `--device cpu`
+([docs/cnn_rescore.md](docs/cnn_rescore.md)).
 
 `cuda-nvcc`, `cuda-cudart-dev` and `libcurand-dev` are the CUDA compiler and headers the engine build needs. pytorch
 brings only part of the toolkit, and with that partial toolkit CMake's CUDA compiler check fails.
 
 `pytorch` is what the CNN rescoring stage needs: its density grids are painted in torch, so `--cnn_rescore` works with
-nothing more. Step 4 adds libmolgrid's CUDA gridder, which makes the whole stage about four times faster.
+nothing more. Step 4 builds libmolgrid for the target GPU when the prebuilt gridder is unsuitable.
 
 ### 2. Build and install the engine
 
@@ -97,7 +132,9 @@ pip install --no-deps --no-build-isolation ./unidock/unidock_engine
 ```
 
 This installs the pybind11 module and the `ud2` binary, but the binary lands inside site-packages, not on PATH. Put it
-on PATH, because the CLI and the runner look for `ud2` there first:
+on PATH: the CLI and the runner need it there. Without it a run currently stops with
+`TypeError: expected str, bytes or os.PathLike object, not NoneType` instead of falling back to the
+pybind11 module.
 
 ```sh
 export PATH="$(python -c 'import sysconfig, os; print(os.path.join(sysconfig.get_paths()["purelib"], "unidock_engine/api/python/bin"))'):$PATH"
@@ -137,7 +174,7 @@ conda deactivate && conda activate unidock-agent     # the compilers' activation
 bash scripts/build_molgrid.sh                        # about 3 minutes; downloads the 36 MB source archive from GitHub
 ```
 
-Do not install the conda package `molgrid` in the same env. conda-forge's build holds GPU machine code for sm_52 only,
+Use the source build on older drivers. The tested conda-forge build holds GPU machine code for sm_52 only,
 plus PTX that the driver must compile at run time; a driver older than CUDA 12.5/12.6 cannot, and `--cnn_rescore` then
 stops with `the provided PTX was compiled with an unsupported toolchain`. `scripts/build_molgrid.sh` builds the same
 upstream source (with conda-forge's two patches, `scripts/molgrid/`) for sm_70, 75, 80, 86, 89 and 90
@@ -201,7 +238,7 @@ Advanced:
   mc_steps: 40
   opt_steps: -1              # -1 = per-ligand heuristic
   refine_steps: 5
-  num_pose: 10               # poses written per ligand
+  num_pose: 10               # maximum final poses per ligand; use 1 to save only the winner
   rescore_pool: 10           # clustered poses the pose pass re-ranks before writing num_pose
   rmsd_limit: 1.0            # clustering RMSD between output poses
   energy_range: 5.0          # kcal/mol window above the best pose
@@ -215,6 +252,7 @@ Settings:
   task: screen               # screen | score (input pose) | optimize (local optimisation of the input pose) | mc
   search_mode: balance       # fast | balance | detail overwrite exhaustiveness and mc_steps; only free keeps yours
   cnn_rescore: false
+  cnn_ranking: raw           # highest CNN pose score first (default); set blend for CNN + engine ranking
 Preprocessing:
   preserve_receptor_hydrogen: false
   temp_dir_name: /tmp        # intermediate files; must exist; /tmp is deleted after the run, any other directory is kept
@@ -282,6 +320,9 @@ runner = UnidockProtocolRunner("receptor.dms", ["ligand.sdf"], target_center=(5.
 runner.run_unidock_protocol()
 ```
 
+The runner's defaults differ from the YAML defaults above in `opt_steps`: it is 15 here (pass `opt_steps=-1` for the
+per-ligand heuristic).
+
 A configured plugin goes in `plugins=[...]`, for example `BiasPlugin` from `ud2align.plugin`.
 
 ### Receptor PDB input and the non-protein part of the pocket
@@ -289,6 +330,11 @@ A configured plugin goes in `plugins=[...]`, for example `BiasPlugin` from `ud2a
 When `fepfixer` is on PATH a receptor PDB goes through it, and then through `utop` if that is on PATH too (utop adds
 the force-field parameters). Without utop, `tleap` adds them when `--ff_minimize_steps` > 0; otherwise the DMS is
 Vina-only. Without fepfixer the PDBFixer + tleap route is used instead, whether or not utop is present.
+
+**Known problem:** on the fepfixer + utop route, docking from a PDB currently writes Vina atom types onto the wrong
+atoms when water or another non-protein residue comes before protein atoms in the receptor's atom order (the bundled
+1G9V receptor is affected). Until this is fixed, prepare the receptor with `unidock2 protein_prep` and dock against the
+DMS.
 
 fepfixer deletes every residue it has no Amber template for (hemes, FAD/NAD/SAM, metal ions, glycans,
 phospho-residues, free amino acids, ...) and utop aborts on the ones it keeps but cannot parametrize. On the fepfixer
@@ -332,7 +378,8 @@ mkdir -p run_mz1 && cp -r examples/protac_docking/MZ1-BRD4-VHL run_mz1/input
 python examples/protac_docking/run_protac_docking.py --input-dir run_mz1/input    # results in run_mz1/ud2_output
 ```
 
-The `protac-docking` skill explains the options and how to check the result.
+PROTAC docking defaults to eight seeds with exhaustiveness 1024 and 40 Monte Carlo steps per seed.
+Use `--exhaustiveness 128 --mc-steps 20` for the lower-sampling run. The `protac-docking` skill explains how to check the result.
 
 Notes on these examples:
 
@@ -369,6 +416,7 @@ Notes on these examples:
 | `hbond_angular_scoring.md` | angular hydrogen bonds |
 | `docking_flow.md` | the pipeline |
 | `testing_guide.md` | the tests |
+| `installation.md` | building from source, checking the install, troubleshooting |
 
 **Tests:**
 

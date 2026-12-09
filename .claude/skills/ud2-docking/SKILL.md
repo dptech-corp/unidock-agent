@@ -64,14 +64,14 @@ Rules that change results:
 ## 3. CNN rescoring
 
 `--cnn_rescore` (YAML `Settings: cnn_rescore: true`) rescores each ligand's pool with the gnina pose-CNN ensemble
-blended with the engine score, and keeps `num_pose` poses. Use it for **pose prediction**: on the re-docking
-benchmarks it lifted top-1 from 76.4 to 81.8 % (udbench) and 58.8 to 66.2 % (PoseX). It gave **no screening gain**,
+and keeps the `num_pose` highest raw CNN scores. Set `Settings.cnn_ranking: blend` to include the engine score.
+On the re-docking benchmarks the blend lifted top-1 from 76.4 to 81.8 % (udbench) and 58.8 to 66.2 % (PoseX). It gave **no screening gain**,
 so do not use it to rank a library. torch ships with unidock2 and libmolgrid's GPU gridder is optional (`scripts/build_molgrid.sh`); `UD2_CNN_PYTHON`
 runs the stage in another interpreter. It is skipped for template, covalent and biased runs.
 
 ## 4. Read the output
 
-Each ligand's poses come in the order the engine (or the CNN blend) ranked them; `ud2_pose_index` is the engine rank.
+Each ligand's poses come in the order the engine (or the selected CNN ranking) ranked them; `ud2_pose_index` is the engine rank.
 
 | tag | use it for |
 |---|---|

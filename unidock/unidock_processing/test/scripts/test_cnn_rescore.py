@@ -65,8 +65,11 @@ def test_records_round_trip_and_added_tags():
 
 def test_config_plumbing():
     from unidock_processing.io.yaml import UnidockConfig
-    cfg = UnidockConfig.from_dict({"Settings": {"cnn_rescore": True}})
+    cfg = UnidockConfig.from_dict({"Settings": {"cnn_rescore": True, "cnn_ranking": "raw"}})
     assert cfg.to_protocol_kwargs()["cnn_rescore"] is True
+    assert cfg.to_protocol_kwargs()["cnn_ranking"] == "raw"
+    assert UnidockConfig().settings.cnn_ranking == "raw"
+    assert "cnn_ranking" not in UnidockConfig().to_protocol_kwargs()
     assert UnidockConfig().to_protocol_kwargs()["cnn_rescore"] is False
 
 
@@ -102,7 +105,7 @@ def test_client_without_server_and_server_error_path():
             if reply is not None:
                 break
             threading.Event().wait(0.02)
-        assert reply == {"ok": True, "precision": "fp32"}
+        assert reply == {"ok": True, "precision": "fp32", "rankings": ["blend", "raw"]}
         reply = rescore_via_server(sock, {"sdf": "/nonexistent.sdf", "ligand_dms": "/nonexistent.dms",
                                           "receptor_dms": "/nonexistent.dms", "out": os.path.join(tmp, "o.sdf")}, timeout=10)
         assert reply["ok"] is False and "error" in reply                 # server stays up and reports the failure
@@ -130,6 +133,21 @@ def test_grid_channel_maps():
     assert grid.LIG_CHANNEL[17] == 20 and grid.LIG_CHANNEL[18] == 19 and grid.LIG_CHANNEL[19] == grid.LIG_CHANNEL[20] == 18
     assert grid.REC_CHANNEL[0] == -1 and grid.LIG_CHANNEL[0] == -1           # hydrogens are not gridded
     assert abs(float(grid.RADII[2]) - 1.9) < 1e-6 and abs(float(grid.RADII[27]) - 1.92) < 1e-6
+
+
+def test_ensemble_shared_pool_matches_individual_models():
+    import torch
+    from unidock_processing.cnn_rescore import models
+
+    ensemble = models.load_ensemble(torch.device("cpu"))
+    generator = torch.Generator().manual_seed(7)
+    grids = torch.randn(1, models.GRID_CHANNELS, 48, 48, 48, generator=generator)
+    with torch.no_grad():
+        shared = models.ensemble_pose_logits(ensemble, grids)
+        for model, shared_logits in zip(ensemble, shared):
+            logits, affinity = model(grids)
+            assert torch.equal(shared_logits, logits)
+            assert affinity.shape == (1, 1)
 
 
 def test_grid_ignores_hydrogens():
@@ -198,6 +216,36 @@ def test_keep_writes_first_k_after_reorder():
             pass
 
 
+def test_raw_top_one_across_engine_batches(tmp_path):
+    from unidock_processing.cnn_rescore.rescore import run
+    lig, rec = _minimal_dms_pair(tmp_path)
+    batches = tmp_path / "batches"
+    batches.mkdir()
+    (batches / "a.sdf").write_text(RECORD.format(k=0, score=-9) + RECORD.format(k=1, score=-10))
+    (batches / "b.sdf").write_text(RECORD.format(k=2, score=100))
+    out = str(tmp_path / "out.sdf")
+    for options, winner in (({}, "2"), ({"ranking": "blend"}, "1"), ({"ranking": "raw"}, "2")):
+        reply = run(batches, lig, rec, out, _LastPoseScorer(), keep=1, **options)
+        assert reply["n_poses"] == 3 and reply["n_written"] == 1
+        assert [p["ud2_pose_index"] for _, p, _, _ in iter_records(out)] == [winner]
+
+
+def test_raw_winner_before_rounding_and_stable_exact_ties(tmp_path):
+    from unidock_processing.cnn_rescore.rescore import run
+
+    class TiedScorer:
+        def score(self, rec_xyz, rec_types, poses, batch):
+            return np.array([0.90001, 0.90004, 0.90004], dtype=np.float32)
+
+    lig, rec = _minimal_dms_pair(tmp_path)
+    src = tmp_path / "poses.sdf"
+    src.write_text("".join(RECORD.format(k=k, score=-10 + k) for k in range(3)))
+    out = str(tmp_path / "winner.sdf")
+    run(src, lig, rec, out, TiedScorer(), keep=1, ranking="raw")
+    [(_, props, _, _)] = iter_records(out)
+    assert props["ud2_pose_index"] == "1" and props["ud2_cnn_pose_score"] == "0.9000"
+
+
 def test_server_honours_keep():
     import threading
     from unidock_processing.cnn_rescore.client import rescore_via_server
@@ -221,6 +269,10 @@ def test_server_honours_keep():
         assert reply["ok"] and reply["n_written"] == 1 and reply["keep"] == 1
         recs = list(iter_records(out))
         assert len(recs) == 1 and recs[0][1]["ud2_pose_index"] == "2" and recs[0][1]["ud2_cnn_rank"] == "0"
+        # At zero CNN weight the blend winner is pose 0. Raw ranking must still pick pose 2.
+        reply = rescore_via_server(sock, dict(sdf=src, ligand_dms=lig, receptor_dms=rec, out=out,
+                                              keep=1, weight=0, ranking="raw"), timeout=10)
+        assert reply["ok"] and [p["ud2_pose_index"] for _, p, _, _ in iter_records(out)] == ["2"]
         reply = rescore_via_server(sock, dict(sdf=src, ligand_dms=lig, receptor_dms=rec, out=out), timeout=10)
         assert reply["ok"] and reply["n_written"] == 3 and reply["keep"] is None   # no keep: every pose, as before
 
@@ -253,9 +305,9 @@ def test_molgrid_gridder_matches_torch():
     rec_xyz = [tuple(v) for v in rng.uniform(-12.0, 12.0, size=(400, 3))]
     rec_types = [int(t) for t in rng.integers(0, 28, size=400)]           # all 28 types, hydrogens included
     poses = []
-    for _ in range(3):
-        xyz = [tuple(v) for v in rng.uniform(-5.0, 5.0, size=(30, 3))]
-        types = [int(t) for t in rng.integers(-1, 28, size=30)]           # -1 = hydrogen
+    for natoms in (30, 17, 28):                                          # padding for mixed-size ligands
+        xyz = [tuple(v) for v in rng.uniform(-5.0, 5.0, size=(natoms, 3))]
+        types = [int(t) for t in rng.integers(-1, 28, size=natoms)]       # -1 = hydrogen
         poses.append((xyz, types))
     dev = torch.device("cuda")
     ours = grid.make_grids(rec_xyz, rec_types, poses, dev)

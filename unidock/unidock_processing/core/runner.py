@@ -91,6 +91,7 @@ class UnidockProtocolRunner(object):
         cluster_atom_indices_list: Optional[List[Optional[List[int]]]] = None,
         cnn_rescore: bool = False,
         plugins: Optional[List[Plugin]] = None,
+        cnn_ranking: Optional[str] = None,
     ) -> None:
         """*plugins*: configured plugin instances for this run (``Plugin.from_config`` builds them from the YAML
         blocks), each taking the place of the registry's instance of the same name. The template and covalent
@@ -143,6 +144,10 @@ class UnidockProtocolRunner(object):
         self.ff_minimize_steps = ff_minimize_steps
         self.cluster_atom_indices_list = cluster_atom_indices_list
         self.cnn_rescore = cnn_rescore
+        if cnn_ranking not in (None, "blend", "raw"):
+            raise ValueError("cnn_ranking must be blend or raw")
+        self.cnn_ranking = cnn_ranking or "raw"
+        self._require_raw_cnn = cnn_ranking == "raw"
 
         self.working_dir_name = os.path.abspath(working_dir_name)
         self.unidock2_output_dir_name = os.path.join(
@@ -398,6 +403,12 @@ with open("{atom_info_json_path}", "w") as f:
                 logger.warning("%s plugin: %s; nothing is docked", plugin.name, reason)
                 return
 
+        raw_cnn = self.cnn_rescore and self.cnn_ranking == "raw"
+        if raw_cnn and (self._constraint_docking() or self._engine_order_keepers()):
+            if self._require_raw_cnn:
+                raise ValueError("Raw CNN ranking requires a docking mode that permits CNN rescoring")
+            raw_cnn = False  # The plugin keeps engine order, so publish the engine output directly.
+
         ## leave out the ligands a plugin cannot process, before any of them is prepared
         if self.ligand_dms is None and not self._drop_skipped_ligands():
             return
@@ -510,7 +521,7 @@ with open("{atom_info_json_path}", "w") as f:
             for f in os.listdir(self.unidock2_output_dir_name)
             if f.endswith('.sdf')
         ]
-        if sdf_files:
+        if sdf_files and not raw_cnn:
             # C++ engine wrote SDF directly — concatenate batch files into
             # the final output SDF, skip Python PoseWriter entirely.
             logger.info(
@@ -596,7 +607,7 @@ with open("{atom_info_json_path}", "w") as f:
         )
 
     def _run_cnn_rescore(self) -> None:
-        """Reorder each ligand's poses with the gnina pose-CNN blend (core.rescore.run_cnn_rescore); skipped under
+        """Reorder each ligand's poses with the selected gnina pose-CNN ranking (core.rescore.run_cnn_rescore); skipped under
         constraint docking and when a plugin keeps the engine order (a biased run)."""
         if self._constraint_docking():
             logger.info("CNN rescoring skipped: constraint / template / covalent runs keep the engine order")
@@ -606,9 +617,12 @@ with open("{atom_info_json_path}", "w") as f:
             logger.info("CNN rescoring skipped: plugin %s keeps the engine order (Plugin.keeps_engine_order)",
                         ', '.join(keepers))
             return
+        # Raw ranking reads the engine batches directly and writes only the selected poses.
+        source = self.unidock2_output_dir_name if self.cnn_ranking == "raw" else self.docking_pose_sdf_file_name
         run_cnn_rescore(
-            self.docking_pose_sdf_file_name, self.enriched_ligand_dms, self.enriched_receptor_dms,
+            source, self.enriched_ligand_dms, self.enriched_receptor_dms,
             keep=self.num_pose, gpu_device_id=self.gpu_device_id, pool_written=self._engine_num_pose(),
+            ranking=self.cnn_ranking, out=self.docking_pose_sdf_file_name,
         )
 
     def _produce_enriched_dms(
