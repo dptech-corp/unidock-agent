@@ -114,7 +114,7 @@ class CLICommand:
             '--cnn_rescore',
             action='store_true',
             default=False,
-            help='Reorder each ligand\'s poses by the engine score blended with the gnina pose-CNN ensemble '
+            help='Reorder each ligand\'s poses by the gnina pose-CNN ensemble score (default) or the configured blend '
                  '(torch, and molgrid in the CUDA builds, come with unidock2; UD2_CNN_PYTHON runs the stage in another '
                  'interpreter; '
                  'equivalent to Settings: cnn_rescore: true)',

@@ -26,13 +26,13 @@ the actual codebase, its architecture, and its existing test infrastructure.
 | Component | Probability | Impact | Detectability | Risk | Current Coverage |
 |---|---|---|---|---|---|
 | **Vina scoring terms** | High | Critical | Low | **Critical** | Good (test_vina.cpp) |
-| **Angular HBond** | High | High | Low | **Critical** | Excellent (28 cases, FD checks) |
+| **Angular HBond** | High | High | Low | **Critical** | Excellent (36 cases, FD checks) |
 | **MC search** | High | Critical | Low | **Critical** | Good (test_mc_cpu.cpp) |
 | **BFGS optimizer** | High | High | Low | **High** | Good (convergence + idempotency in test_cpu_bfgs.cpp) |
-| **DMS reader/writer** | Medium | High | Medium | **High** | Good (5 cases) |
+| **DMS reader/writer** | Medium | High | Medium | **High** | Good (17 cases in test_dms_reader.cpp) |
 | **Spatial grid** | Medium | High | Low | **High** | Good (test_spatial_grid.cpp) |
-| **Quaternion/rotation** | High | High | Low | **High** | Good (14 cases) |
-| **SDF output** | Low | Medium | High | **Low** | Good (7 cases) |
+| **Quaternion/rotation** | High | High | Low | **High** | Good (7 cases) |
+| **SDF output** | Low | Medium | High | **Low** | Good (10 cases) |
 | **Clustering** | Medium | Medium | Medium | **Medium** | Good (10 cases) |
 
 ---
@@ -61,25 +61,35 @@ the actual codebase, its architecture, and its existing test infrastructure.
 
 ```
 Uni-Dock2/
-├── tests/                         # Python integration tests (18 files)
-│   ├── conftest.py                # Session fixtures: TYK2, BACE, CDK4, 1EWL
-│   └── helpers.py                 # compute_rmsd(), run_docking()
+├── tests/                         # Python integration tests (5 test files)
+│   ├── conftest.py                # Session fixtures: TYK2, BACE, CDK4, 1EWL, PROTAC
+│   └── helpers.py                 # compute_rmsd(), run_docking_protocol()
 ├── unidock/
 │   ├── unidock_engine/test/       # C++ engine tests
-│   │   ├── unit/                  # Catch2 unit tests (31 .cpp files)
+│   │   ├── unit/                  # Catch2 unit tests (44 .cpp files)
 │   │   │   ├── cpu/               # CPU backend: score, bfgs, cluster, angular, mc, spatial_grid, custom types
 │   │   │   ├── cuda/              # CUDA backend tests
 │   │   │   ├── score/             # Scoring terms: vina, gaff2, bias, rescore
 │   │   │   ├── search/            # MC search tests
 │   │   │   ├── format/            # DMS reader, SDF writer
 │   │   │   ├── geometry/          # Quaternion, rotation
+│   │   │   ├── config/            # Config parsing
+│   │   │   ├── ext/               # Bias and ring-bias terms
 │   │   │   └── myutils/           # Math, matrix
-│   │   ├── component/             # Component integration (1 file)
+│   │   ├── component/             # Component integration (1 file, not built)
 │   │   └── data/                  # Test DMS/SDF/PDB files
-│   └── unidock_processing/test/   # Processing pipeline tests (22+ files)
-│       └── scripts/
-│           └── snapshots/         # Golden file regression suite
+│   └── unidock_processing/
+│       ├── test/                  # Processing pipeline tests (17 test files)
+│       │   ├── core/              # Engine config tests, golden YAML in core/data/
+│       │   └── scripts/           # Topology, protocol, CLI, YAML, CNN rescoring
+│       └── plugins/{template,covalent}/tests/  # Plugin suites (5 test files)
 ```
+
+`tests/helpers.py` has no `run_docking()`. Where the snippets below call it (and
+read `.score`, `.poses` or `.coords` from the result), it is a placeholder. The
+existing helper is
+`run_docking_protocol(receptor, ligand_list, center, output_sdf, work_dir, **kwargs)`,
+which returns the output SDF path; read the poses with `read_sdf_poses()`.
 
 ### Frameworks
 
@@ -87,27 +97,29 @@ Uni-Dock2/
 |---|---|---|
 | C++ unit | Catch2 | `REQUIRE`, `REQUIRE_THAT(val, WithinAbs(expected, tol))` |
 | Python integration | pytest | `pytest.approx(expected, abs=tol)`, `np.allclose` |
-| Python parametrized | pytest + JSON fixtures | `compare_sdf_rmsd(actual, expected, threshold)` |
-| Golden files | Custom snapshot suite | `compare_values()` in snapshot_helpers.py |
+| Alignment cases (external ud2align) | pytest + JSON fixtures | `compare_sdf_rmsd(actual, expected, threshold)` |
+| Golden files | pytest, YAML references in `unidock_processing/test/core/data/` | exact string equality (`test_engine_config.py`) |
 
 ### Running Tests
 
 ```bash
-# C++ unit tests (requires build)
+# C++ unit tests (requires build; configure once with
+#   cmake -S unidock/unidock_engine -B unidock/unidock_engine/build_cpu)
 cd unidock/unidock_engine/build_cpu && cmake --build . --target unit_test
 ./test/unit/unit_test                          # all C++ tests
 ./test/unit/unit_test "[angular_hbond]"        # by tag
-./test/unit/unit_test "[vina]"                 # scoring terms only
+./test/unit/unit_test "vina computes*"         # Vina scoring terms only (by name)
 
-# Python — processing pipeline
+# Python — processing pipeline (pytest.ini passes --cov, so pytest-cov is needed)
 python -m pytest unidock/unidock_processing/test/ -v
+python -m pytest                               # also the template / covalent plugin suites
 
 # Python — integration (slow tests need AmberTools + engine binary)
 python -m pytest tests/ -v
-python -m pytest tests/ -m "not slow"          # skip expensive tests
+python -m pytest tests/ -m "not slow"          # skip slow-marked tests (PROTAC docking still runs)
 
-# Snapshot regression
-python -m pytest unidock/unidock_processing/test/scripts/snapshots/ -v
+# Golden file regression (engine YAML)
+python -m pytest unidock/unidock_processing/test/core/ -v
 ```
 
 ---
@@ -116,7 +128,7 @@ python -m pytest unidock/unidock_processing/test/scripts/snapshots/ -v
 
 The most valuable pattern. Dock a known system, lock the result.
 
-### Existing golden test systems
+### Existing test systems
 
 | System | Use case | Data location |
 |---|---|---|
@@ -127,10 +139,16 @@ The most valuable pattern. Dock a known system, lock the result.
 | 1EWL | Covalent docking | `unidock_processing/test/data/covalent_docking/` |
 | BACE | Constraint docking | `examples/constraint_docking/` |
 
+No Python docking test in this repository locks an RMSD or score against a stored
+reference yet: the 1G9V, 1EWL and BACE docking tests assert that a non-empty
+output SDF is written, and the TYK2 decomposition tests assert internal
+consistency. The ud2align bias tests (`tests/test_ud2align_bias.py`: PLK4, 7SJ3)
+check HBond distances and need `UD2ALIGN_DATA`.
+
 ### Score reproducibility pattern
 
 ```python
-# tests/test_reproducibility.py — existing pattern
+# proposed pattern — no such test exists yet
 @pytest.mark.slow
 def test_same_seed_same_coordinates(tyk2_result_seed42_a, tyk2_result_seed42_b):
     """Identical seeds must produce identical coordinates."""
@@ -150,6 +168,10 @@ def test_same_seed_same_score(tyk2_result_seed42_a, tyk2_result_seed42_b):
 | Score-only (no search) | `< 0.01 Å` | Coordinate preservation |
 | ud2align facade | `< 0.1 Å` | Alignment accuracy |
 | Re-docking vs crystal | `< 2.0 Å` | Standard success criterion |
+
+These are targets for new tests: no Python docking test in this repository
+applies them. The `< 0.1 Å` alignment value is the default of `compare_sdf_rmsd`
+in the external ud2align tests.
 
 ### Adding a new golden system
 
@@ -184,12 +206,15 @@ reviewed, with a clear reason in the commit message.
 All five Vina terms have energy + force assertions at 3–4 distances:
 
 ```cpp
-// test_vina.cpp — existing pattern
-TEST_CASE("vina_gaussian1 energy and force", "[vina][gauss1]") {
-    Real f = 0;
-    Real e = vina_gaussian1(0.0, &f);
-    REQUIRE_THAT(e, WithinAbs(1.0, 1e-6));
-    REQUIRE_THAT(f, WithinAbs(0.0, 1e-6));
+// test_vina.cpp — existing pattern (excerpt)
+TEST_CASE("vina computes gaussian1", "[vina_gaussian1]") {
+    Vina vina;
+    Real e;
+    Real f;
+
+    e = vina.vina_gaussian1(0, &f);
+    REQUIRE_THAT(e, Catch::Matchers::WithinAbs(1.0, 1e-4));
+    REQUIRE_THAT(f, Catch::Matchers::WithinAbs(0.0, 1e-4));
 }
 ```
 
@@ -201,22 +226,33 @@ across diverse atom type pairs:
 ```cpp
 // Proposed: parametrize across HBond-capable type pairs
 TEST_CASE("eval_ef hbond active for donor-acceptor pairs", "[vina][hbond]") {
+    Vina vina;
+    AtomTypeProps atp;
+    init_default_atom_type_props(atp);
+    Real f = 0;
+
     // N_D donor + O_A acceptor → should produce hbond energy
-    auto [e, f] = eval_ef_at_distance(-0.5, XS_TYPE_N_D, XS_TYPE_O_A);
+    // (first argument of eval_ef is the surface distance)
+    Real e = vina.eval_ef(-0.5, VN_TYPE_N_D, VN_TYPE_O_A, &f, atp);
     REQUIRE(e < 0);  // favorable
 
     // C_H + C_H → no hbond
-    auto [e2, f2] = eval_ef_at_distance(-0.5, XS_TYPE_C_H, XS_TYPE_C_H);
+    Real e2 = vina.eval_ef(-0.5, VN_TYPE_C_H, VN_TYPE_C_H, &f, atp);
     // hbond component should be zero
 }
 
 TEST_CASE("eval_ef hydrophobic only for hydrophobic atoms", "[vina][hydrophobic]") {
+    Vina vina;
+    AtomTypeProps atp;
+    init_default_atom_type_props(atp);
+    Real f = 0;
+
     // C_H + C_H → hydrophobic active
-    auto [e1, f1] = eval_ef_at_distance(0.2, XS_TYPE_C_H, XS_TYPE_C_H);
+    Real e1 = vina.eval_ef(0.2, VN_TYPE_C_H, VN_TYPE_C_H, &f, atp);
     REQUIRE(e1 < 0);
 
     // N_D + O_A → hydrophobic inactive
-    auto [e2, f2] = eval_ef_at_distance(0.2, XS_TYPE_N_D, XS_TYPE_O_A);
+    Real e2 = vina.eval_ef(0.2, VN_TYPE_N_D, VN_TYPE_O_A, &f, atp);
     // hydrophobic component should be zero
 }
 ```
@@ -233,7 +269,7 @@ The angular HBond tests (`test_angular_hbond.cpp`, `test_hbond_angle.cpp`,
 - RecDonorHTopo manual construction
 - rescore_hbond boundary cases (angle just above/below 100°)
 
-**These 28 test cases should be the model for any new scoring term.**
+**These 36 test cases should be the model for any new scoring term.**
 
 ---
 
@@ -241,20 +277,21 @@ The angular HBond tests (`test_angular_hbond.cpp`, `test_hbond_angle.cpp`,
 
 ### Translation invariance
 
-Not currently tested. Catching absolute-coordinate bugs.
+Tested in `cpu/test_invariants.cpp` (translation and rotation). Catches
+absolute-coordinate bugs. Sketch of the idea:
 
 ```cpp
 TEST_CASE("scoring invariant to system translation", "[invariant]") {
-    // Score original system
-    Real e1 = cal_e_f_cpu(pose, flex_param, fix_param, fix_coords, ...);
+    // Score original system (aux_f: a natom*3 Real buffer)
+    Real e1 = cal_e_f_cpu(&pose, topo, fix_mol, flex_param, fix_param, aux_f);
 
     // Translate everything by (100, 100, 100)
-    translate_system(pose, fix_coords, 100.0, 100.0, 100.0);
+    translate_system(pose, fix_mol, 100.0, 100.0, 100.0);
     shift_box(100.0, 100.0, 100.0);
     rebuild_spatial_grid();
-    Real e2 = cal_e_f_cpu(pose, flex_param, fix_param, fix_coords, ...);
+    Real e2 = cal_e_f_cpu(&pose, topo, fix_mol, flex_param, fix_param, aux_f);
 
-    REQUIRE_THAT(e1, WithinAbs(e2, 1e-4));
+    REQUIRE_THAT(e1, Catch::Matchers::WithinAbs(e2, 1e-4));
 }
 ```
 
@@ -277,10 +314,13 @@ TEST_CASE("scoring invariant to system rotation", "[invariant]") {
 
 ```cpp
 TEST_CASE("eval_ef symmetric in atom types", "[invariant][vina]") {
+    Vina vina;
+    AtomTypeProps atp;
+    init_default_atom_type_props(atp);
     Real f1 = 0, f2 = 0;
-    Real e1 = eval_ef(1.0, XS_TYPE_N_D, XS_TYPE_O_A, &f1, g_atp);
-    Real e2 = eval_ef(1.0, XS_TYPE_O_A, XS_TYPE_N_D, &f2, g_atp);
-    REQUIRE_THAT(e1, WithinAbs(e2, 1e-10));
+    Real e1 = vina.eval_ef(1.0, VN_TYPE_N_D, VN_TYPE_O_A, &f1, atp);
+    Real e2 = vina.eval_ef(1.0, VN_TYPE_O_A, VN_TYPE_N_D, &f2, atp);
+    REQUIRE_THAT(e1, Catch::Matchers::WithinAbs(e2, 1e-10));
 }
 ```
 
@@ -288,9 +328,13 @@ TEST_CASE("eval_ef symmetric in atom types", "[invariant][vina]") {
 
 ```cpp
 TEST_CASE("no NaN or Inf for valid distances", "[invariant]") {
+    Vina vina;
+    AtomTypeProps atp;
+    init_default_atom_type_props(atp);
+    const Real r1_plus_r2 = VN_VDW_RADII[VN_TYPE_C_H] + VN_VDW_RADII[VN_TYPE_O_A];
     for (Real d = 0.1; d < 20.0; d += 0.1) {
         Real f = 0;
-        Real e = eval_ef(d - R1_PLUS_R2, XS_TYPE_C_H, XS_TYPE_O_A, &f, g_atp);
+        Real e = vina.eval_ef(d - r1_plus_r2, VN_TYPE_C_H, VN_TYPE_O_A, &f, atp);
         REQUIRE(std::isfinite(e));
         REQUIRE(std::isfinite(f));
     }
@@ -333,22 +377,30 @@ The standard pattern in this codebase. Every scoring term must pass FD checks.
 ### Existing pattern (from test_angular_hbond.cpp)
 
 ```cpp
-TEST_CASE("angular hbond gradient matches finite difference", "[angular][gradient]") {
-    // Evaluate analytic gradient
-    Real e0 = cal_e_f_cpu(pose, ..., forces);
+// "cal_e_f_cpu: FD gradient for angular HBond direction 1 (lig donor)",
+// condensed (setup of pose, topo, fix, params and coords omitted)
 
-    // For each movable coordinate:
-    const Real h = 1e-4;
-    for (int i = 0; i < natom * 3; ++i) {
-        pose_coords[i] += h;
-        Real e_plus = cal_e_f_cpu(pose, ..., nullptr);
-        pose_coords[i] -= 2 * h;
-        Real e_minus = cal_e_f_cpu(pose, ..., nullptr);
-        pose_coords[i] += h;  // restore
+// cal_e_f_cpu zeroes aux_f and fills it with the gradient dE/dx (not the force)
+std::vector<Real> aux_f(natom * 3, 0);
+Real e0 = cal_e_f_cpu(&pose, topo, fix, mfp.param, fixparam, aux_f.data());
 
-        Real fd = (e_plus - e_minus) / (2 * h);
-        REQUIRE_THAT(forces[i], WithinAbs(-fd, 1e-3));
-    }
+const Real delta = Real(5e-4);
+for (int idx = 0; idx < 6; ++idx) {            // the donor and its H
+    const Real orig = coords[idx];
+    // compute_energy() calls cal_e_f_cpu with a throwaway aux_f buffer
+    coords[idx] = orig + delta;
+    Real e_plus = compute_energy(pose, topo, fix, mfp.param, fixparam, natom);
+    coords[idx] = orig - delta;
+    Real e_minus = compute_energy(pose, topo, fix, mfp.param, fixparam, natom);
+    coords[idx] = orig;
+
+    const Real fd = (e_plus - e_minus) / (2 * delta);
+    const Real g = aux_f[idx];
+    if (std::abs(g) < Real(0.05) && std::abs(fd) < Real(0.05)) continue;  // float noise
+    REQUIRE(g * fd >= 0);                      // same sign
+    const Real diff = std::abs(g - fd);
+    const Real scale = std::max(Real(0.01), std::max(std::abs(g), std::abs(fd)));
+    REQUIRE((diff / scale < Real(0.1) || diff < Real(0.05)));
 }
 ```
 
@@ -363,34 +415,38 @@ TEST_CASE("angular hbond gradient matches finite difference", "[angular][gradien
 | FF Coulomb | test_gaff2.cpp | Single case |
 | FF Pair14 | test_gaff2.cpp | Single case |
 | FF Torsion | test_gaff2.cpp | Single case |
-| Dihedral forces | test_score_ff_cpu_detailed.cpp | Real DMS data |
-| cal_e_f_cpu (full) | **Missing** | **Gap** |
+| Dihedral forces | test_score_ff_cpu_detailed.cpp | Synthetic geometry |
+| FF scorer, full (`cal_e_f_ff_cpu`) | test_score_ff_cpu_detailed.cpp | Real DMS data (ejm42, small1) |
+| cal_e_f_cpu (full) | test_cal_e_f_gradient.cpp, test_angular_hbond.cpp | Toy systems only; **gap** on real DMS data |
 | Bias (pos/align) | test_bias.cpp | Per-coordinate FD |
 
 ### What to add: full cal_e_f_cpu gradient check
 
 ```cpp
 TEST_CASE("cal_e_f_cpu full gradient FD check on ejm42", "[cpu][gradient]") {
-    // Load TYK2 + ejm42 from DMS
-    auto [fix, flex] = load_test_system("tyk2", "ejm42");
+    // Load TYK2 + ejm42 from DMS. load_test_system() and set_pose_at_crystal()
+    // are not written yet; sys holds the arguments cal_e_f_cpu takes.
+    auto sys = load_test_system("tyk2", "ejm42");   // pose, topo, fix, flex_param, fix_param
     // Place ligand at a reasonable pose
-    set_pose_at_crystal(flex);
+    set_pose_at_crystal(sys);
+    const int n = sys.topo.natom * 3;
 
-    // Analytic
-    std::vector<Real> forces(flex.natom * 3, 0);
-    Real e0 = cal_e_f_cpu(flex, fix, forces.data());
+    // Analytic gradient dE/dx. aux_f must be a real buffer: cal_e_f_cpu zeroes it
+    std::vector<Real> grad(n, 0), scratch(n, 0);
+    cal_e_f_cpu(&sys.pose, sys.topo, sys.fix, sys.flex_param, sys.fix_param, grad.data());
 
     // FD per coordinate
     const Real h = 1e-4;
-    for (int i = 0; i < flex.natom * 3; ++i) {
-        flex.coords[i] += h;
-        Real ep = cal_e_f_cpu(flex, fix, nullptr);
-        flex.coords[i] -= 2 * h;
-        Real em = cal_e_f_cpu(flex, fix, nullptr);
-        flex.coords[i] += h;
+    for (int i = 0; i < n; ++i) {
+        const Real orig = sys.pose.coords[i];
+        sys.pose.coords[i] = orig + h;
+        Real ep = cal_e_f_cpu(&sys.pose, sys.topo, sys.fix, sys.flex_param, sys.fix_param, scratch.data());
+        sys.pose.coords[i] = orig - h;
+        Real em = cal_e_f_cpu(&sys.pose, sys.topo, sys.fix, sys.flex_param, sys.fix_param, scratch.data());
+        sys.pose.coords[i] = orig;
 
         Real fd = (ep - em) / (2 * h);
-        REQUIRE_THAT(forces[i], WithinAbs(-fd, 5e-3));
+        REQUIRE_THAT(grad[i], Catch::Matchers::WithinAbs(fd, 5e-3));
     }
 }
 ```
@@ -406,25 +462,33 @@ mis-enrichment is the most dangerous bug class.
 
 - `test_dms_reader.cpp`: reads ligand + receptor DMS, validates atom counts, LJ
   params, charges, 1-4 pairs, torsions, exclusions
-- `test_verify_snapshots.py`: golden file regression for `ud2_*` table contents
-- `test_dms_schema.py`: schema validation for enrichment tables
+- `tests/test_protac_docking.py` (`test_required_tables_exist`): presence of the
+  `ud2_*` and force-field tables in the PROTAC ligand DMS
 
 ### Schema contract: required tables and columns
 
 ```python
+# Single-ligand schema (core/dms.py). A merged multi-ligand DMS adds ud2_molecules
+# and a molecule_id column in the tables below. DMS building also adds
+# ud2_atom_aromatic and ud2_torsion_penalties on a best-effort basis.
 REQUIRED_LIGAND_TABLES = {
-    "ud2_atom_props":     ["atom_id", "vina_type"],
+    "ud2_atom_props":     ["atom_id", "vina_type", "ff_type"],
     "ud2_torsions":       ["torsion_id", "atom_i", "atom_j", "atom_k", "atom_l",
                            "dihedral_value", "mobile_atoms"],
+    "ud2_torsion_ranges": ["torsion_id", "range_lo", "range_hi"],
     "ud2_root_atoms":     ["atom_id"],
     "ud2_metadata":       ["key", "value"],
+    # the next three are written when an RDKit mol is passed to enrich_ligand_dms
     "ud2_sdf_properties": ["key", "value"],
+    "ud2_formal_charges": ["atom_id", "formal_charge"],
+    "ud2_bond_stereo":    ["bond_p0", "bond_p1", "stereo"],
 }
 
 REQUIRED_RECEPTOR_TABLES = {
-    "ud2_atom_props": ["atom_id", "vina_type"],
+    "ud2_atom_props": ["atom_id", "vina_type", "ff_type"],
 }
 
+# table_exists(), table_columns() and row_count() (below) are helpers still to be written
 def test_enriched_dms_has_required_tables(enriched_lig_dms, enriched_rec_dms):
     """All ud2_* enrichment tables must exist with correct schema."""
     for table, columns in REQUIRED_LIGAND_TABLES.items():
@@ -436,9 +500,12 @@ def test_enriched_dms_has_required_tables(enriched_lig_dms, enriched_rec_dms):
 
 ```python
 # unidock_processing/test/scripts/test_atom_type_props.py — existing
-def test_python_vina_types_match_cpp():
-    """VINA_ATOM_TYPE_PROPERTIES in Python must match C++ constants.h."""
-    # Compares VDW radii, boolean properties across all 21 standard types
+class TestAtomTypePropsConsistency:
+    """VINA_ATOM_TYPE_PROPERTIES in Python must match the C++ defaults."""
+    # test_*_matches_cpp compare VDW radii and boolean properties across all 21
+    # standard types. The C++ side is a copy transcribed from constants.h into the
+    # test file, not read from the header: update it together with
+    # init_default_atom_type_props().
 ```
 
 ### prepare_dms_lightweight contract
@@ -465,7 +532,7 @@ def test_lightweight_dms_has_all_enrichment_tables():
 ### SDF output roundtrip
 
 ```python
-# tests/test_sdf_output.py — existing pattern
+# proposed pattern — no such test file exists yet
 def test_output_sdf_parseable_by_rdkit(docking_result_sdf):
     """Output SDF must be valid — parseable by RDKit."""
     suppl = Chem.SDMolSupplier(str(docking_result_sdf), removeHs=False)
@@ -495,23 +562,28 @@ def test_sdf_output_preserves_bond_orders(dock_aromatic_ligand):
 
 ### Seed convention
 
-All stochastic tests use `seed=42` as the default. This is enforced throughout:
+Use `seed=42` in new stochastic tests. Existing tests do not all do so: the free,
+covalent and constraint docking tests set no seed and get the runner default
+(`1234567`), and others use `181129` or `12345`. The FF-gating tests share:
 
 ```python
 FAST_PARAMS = dict(
-    search_mode="fast",
-    exhaustiveness=1,
-    mc_steps=0,
+    search_mode="free",
+    exhaustiveness=4,
+    mc_steps=1,
     opt_steps=0,
-    seed=42,
+    refine_steps=1,
     num_pose=1,
+    seed=42,
 )
 ```
 
-### Deterministic replay (existing)
+### Deterministic replay (proposed)
+
+The CPU MC kernel has a same-seed test (`test_mc_cpu.cpp`); the Python pipeline
+has none yet.
 
 ```python
-# tests/test_reproducibility.py
 def test_same_seed_produces_same_results():
     r1 = run_docking(**params, seed=42)
     r2 = run_docking(**params, seed=42)
@@ -550,8 +622,10 @@ def simple_mol():
 
 ## 8. Performance Budget Tests
 
-No explicit time-based assertions currently exist. The `@pytest.mark.slow` marker
-separates expensive tests but does not enforce time limits.
+No performance budgets are asserted yet; the one wall-clock assertion found is the
+MC deadline test in `cpu/test_mc_cpu.cpp` (`elapsed < 1.0`). The
+`@pytest.mark.slow` marker separates expensive tests but does not enforce time
+limits.
 
 ### Proposed: add time budgets to key operations
 
@@ -600,17 +674,26 @@ def test_scoring_scales_linearly_with_ligand_atoms():
 
 ## 9. CPU vs GPU Consistency
 
-Angular HBond scoring is CPU-only. The GPU path uses distance-only Vina HBond.
-This asymmetry requires explicit testing.
+Angular HBond scoring is implemented in both backends: the CUDA search kernels
+(`cuda/bfgs.cuh`, `hbond_angular_pair_warp`) apply the same angular weight as
+`cal_e_f_cpu`, and `run_score()` rescoring runs on the host. The engine YAML key
+`Settings.angular_hbond: false` turns the weight off, leaving distance-only HBond
+(the CPU MC search then also applies the legacy binary 100° correction to each
+candidate pose). Kernel parity is covered by
+`unit/cuda/test_score_gpu_vs_cpu.cpp` (CUDA build only).
 
 ### Final score consistency
+
+`backend=` in these sketches is a placeholder: the runner has no such argument, the
+backend is fixed when `ud2` is built. The two backends' searches differ, so the poses
+written by independent runs, and with them the scores, can differ.
 
 ```python
 def test_cpu_gpu_scores_agree_for_non_hbond_system():
     """For a system with no H-bonds, CPU and GPU scores must match."""
     cpu_result = run_docking(receptor=R, ligand=HYDROPHOBIC_LIG, backend="cpu", seed=42)
     gpu_result = run_docking(receptor=R, ligand=HYDROPHOBIC_LIG, backend="gpu", seed=42)
-    # run_score always on CPU, so final scores should match
+    # run_score is on the CPU in both, but it scores whatever pose each search wrote
     assert cpu_result.score == pytest.approx(gpu_result.score, abs=0.01)
 
 def test_cpu_gpu_run_score_uses_angular_hbond():
@@ -622,20 +705,6 @@ def test_cpu_gpu_run_score_uses_angular_hbond():
     # if angular scoring is active
 ```
 
-### Documenting the known asymmetry
-
-```python
-def test_gpu_sampling_uses_distance_only_hbond():
-    """
-    GPU MC/BFGS uses distance-only HBond (by design).
-    This test documents the expected behavior, not a bug.
-    If GPU angular HBond is implemented, update this test.
-    """
-    # Run with exhaustiveness=1 to get a single MC pose
-    # Compare MC-stage energy (pre-run_score) vs final energy
-    # The difference reveals angular correction magnitude
-```
-
 ---
 
 ## 10. Test Data and Organization
@@ -644,13 +713,14 @@ def test_gpu_sampling_uses_distance_only_hbond():
 
 ```
 unidock_engine/test/data/
-├── ff_minimize/tyk2/              # TYK2: protein + 3 ligands (DMS, SDF, PDB)
+├── ff_minimize/tyk2/              # TYK2: protein + 4 ligands (DMS, SDF, PDB)
 │   ├── protein.dms, protein.pdb
 │   ├── ligand_ejm42.dms, ligand_ejm42.sdf
-│   ├── ligand_small1.dms, ligand_small2.dms
+│   ├── ligand_ejm31.dms, ligand_small1.dms, ligand_small2.dms
 │   └── *_enriched.dms             # Pre-enriched variants
 ├── dev1/                          # Development test case
-└── ff/                            # Force field parameters
+├── ff/                            # Force field parameters
+└── hrotor/                        # Hydrogen-only rotor cases
 
 unidock_processing/test/data/
 ├── free_docking/molecular_docking/  # 1G9V: receptor + ligand
@@ -658,14 +728,17 @@ unidock_processing/test/data/
 ├── constraint_docking/              # Template docking data
 ├── covalent_docking/1EWL/           # Covalent bond docking
 ├── receptor_topology/               # Receptor prep test data
-└── ligand_topology/                 # Ligand prep test data
+├── ligand_topology/                 # Ligand prep test data
+├── batch_ligand/                    # Multi-ligand SDF (CDK4)
+└── yaml_configurations/             # YAML parsing input
 
 ```
 
 ### Naming conventions
 
 - **Name files for intent**: `ligand_ejm42.sdf` not `lig_003.sdf`
-- **Golden outputs use `_old` suffix**: `res_zalign_old.sdf` (locked reference)
+- **Golden outputs use `_old` suffix**: `res_zalign_old.sdf` (locked reference, in
+  the external ud2align test data; its JSON cases use `_ref_cpu`)
 - **New outputs use `_new` suffix**: `res_zalign_new.sdf` (generated at test time)
 
 ### Test molecule fixtures (external ud2align)
@@ -695,8 +768,8 @@ def ketone_mol():      # Acetone — HBond acceptor
 
 | Marker | Meaning | Usage |
 |---|---|---|
-| `@pytest.mark.slow` | Requires full docking run (> 60s) | Integration tests |
-| (no marker) | Fast tests (< 5s each) | Unit, schema, parsing |
+| `@pytest.mark.slow` | Marked as slow (registered in `tests/conftest.py`) | Integration tests in `tests/` |
+| (no marker) | Not necessarily fast: `test_protac_docking.py`, `test_free_docking.py` and the plugin docking tests dock | Unit, schema, parsing, some docking |
 
 ### Proposed tier system
 
@@ -714,8 +787,8 @@ def ketone_mol():      # Acetone — HBond acceptor
 ./build_cpu/test/unit/unit_test                    # C++ unit
 
 # Tier 2: Component
-python -m pytest tests/ -m "not slow" -v           # Fast integration
-python -m pytest unidock/unidock_processing/test/scripts/snapshots/ -v  # Snapshots
+python -m pytest tests/ -m "not slow" -v           # Unmarked integration (PROTAC docking included)
+python -m pytest unidock/unidock_processing/test/core/ -v  # Golden engine YAML
 
 # Tier 3: Integration
 python -m pytest tests/ -v                         # All integration
@@ -756,7 +829,7 @@ def test_coordinates_inside_box(tyk2_docking_result):
 
 | Gap | Current state | What to add |
 |---|---|---|
-| **cal_e_f_cpu full FD** | Individual terms only | Full-system FD gradient check on real DMS data (TYK2 ejm42) |
+| **cal_e_f_cpu full FD** | Individual terms and toy systems only | Full-system FD gradient check on real DMS data (TYK2 ejm42) |
 
 **Recently addressed:**
 - **MC search** — `test_mc_cpu.cpp`: energy decrease, timeout, invariants
@@ -764,15 +837,16 @@ def test_coordinates_inside_box(tyk2_docking_result):
 - **Spatial grid** — `test_spatial_grid.cpp`: construction, neighbor query, boundary atoms
 - **Custom atom types** — `test_custom_atom_type.cpp`: VDW radii, boolean props, scoring
 - **Custom FF params** — `test_custom_ff_param.cpp`: sigma/epsilon/charge/torsion/1-4 pairs
-- **FD gradients** — `test_cal_e_f_gradient.cpp`: translation/rotation invariance, box penalty FD
+- **FD gradients** — `test_cal_e_f_gradient.cpp`: coordinate and dihedral FD on 2- and 3-atom ligands
+- **Invariants** — `test_invariants.cpp`: translation/rotation invariance, box penalty FD
 
 ### High priority gaps
 
 | Gap | What to add |
 |---|---|
-| ~~Translation invariance~~ | ~~Addressed in test_cal_e_f_gradient.cpp~~ |
-| ~~Rotation invariance~~ | ~~Addressed in test_cal_e_f_gradient.cpp~~ |
-| ~~Box penalty gradient~~ | ~~Addressed in test_cal_e_f_gradient.cpp~~ |
+| ~~Translation invariance~~ | ~~Addressed in test_invariants.cpp~~ |
+| ~~Rotation invariance~~ | ~~Addressed in test_invariants.cpp~~ |
+| ~~Box penalty gradient~~ | ~~Addressed in test_invariants.cpp~~ |
 | **DockTask run() sequencing** | Test that stages run in correct order |
 | **Multi-ligand batching** | Verify batch boundaries don't affect scores |
 
@@ -782,8 +856,8 @@ def test_coordinates_inside_box(tyk2_docking_result):
 |---|---|
 | **Torsion library ranges** | Random angle falls within allowed ranges |
 | **Ligand size classes** | Small/medium/large/extra classification is correct |
-| **PROTAC clustering** | Custom cluster_atom_indices produces expected clusters |
-| **DMS merge** | ud2_molecules table correct after merging N ligands |
+| ~~PROTAC clustering~~ | ~~Custom cluster atom subset addressed in test_cpu_cluster.cpp~~ |
+| **DMS merge** | ud2_molecules table correct after merging N ligands (the check in tests/test_ff_minimize_gating.py skips: its CDK4 receptor is not in the repo) |
 | **Error handling** | Corrupt DMS, empty SDF, missing receptor — graceful failures |
 
 ---
@@ -826,15 +900,15 @@ assert energy == pytest.approx(expected, abs=0.01)    # kcal/mol
 assert rmsd == pytest.approx(expected, abs=0.001)      # sub-mÅ for reproducibility
 ```
 
-### No seed → flaky test
+### Seed left implicit
 
 ```python
-# Bad — fails randomly
+# Bad — silently depends on the runner's default seed (1234567)
 def test_dock():
     result = run_docking(receptor=R, ligand=L)  # no seed!
     assert result.poses[0].score < -5.0
 
-# Good — deterministic
+# Good — seed stated in the test
 def test_dock():
     result = run_docking(receptor=R, ligand=L, seed=42)
     assert result.poses[0].score < -5.0
@@ -869,20 +943,6 @@ def test_rmsd(docking_result):   ...
 def test_atoms(docking_result):  ...
 ```
 
-### Ignoring the CPU/GPU angular HBond gap
-
-```python
-# Misleading — claims "docking accuracy" but only tests final CPU rescore
-def test_hbond_accuracy():
-    result = run_docking(backend="gpu", ...)
-    assert hbond_energy < 0  # True, but GPU sampling didn't optimize for it
-
-# Honest — documents what is and isn't tested
-def test_hbond_in_final_rescore():
-    """Angular HBond is applied at run_score() (CPU). GPU sampling is distance-only."""
-    ...
-```
-
 ---
 
 ## Summary
@@ -894,9 +954,9 @@ def test_hbond_in_final_rescore():
 | Verify invariants | Translation/rotation invariance, symmetry, boundedness | **Critical** |
 | Control randomness | `seed=42` everywhere; test deterministic replay | **Critical** |
 | Validate DMS contracts | Schema checks, table existence, column types | **High** |
-| Fill MC/BFGS gap | Test search quality and optimizer convergence | **High** |
+| Keep MC/BFGS coverage | Search and optimizer convergence (test_mc_cpu.cpp, test_cpu_bfgs.cpp) | **Maintained** |
 | Guard coordinate math | Quaternion, rotation, RMSD unit tests (already good) | **Maintained** |
-| CPU/GPU consistency | Document angular HBond gap; test final-score equivalence | **High** |
+| CPU/GPU consistency | Run the CUDA parity tests; test final-score equivalence | **High** |
 | Set time budgets | Score-only < 2s, single docking < 30s | **Medium** |
 | Keep data small and named | 50-residue pockets, intent-named files | **Ongoing** |
 
