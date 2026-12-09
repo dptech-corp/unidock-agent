@@ -1,7 +1,7 @@
 # Uni-Dock2 features: the engine, the core package and the plugins
 
 This page lists what each layer of Uni-Dock2 supports and which features need something installed besides the
-`unidock2` conda package. It describes engine version 0.4.6 and the plugin layout of the reorganised tree.
+`unidock-agent` conda package. It describes engine version 0.4.6 and the plugin layout of the reorganised tree.
 
 Uni-Dock2 has three layers:
 
@@ -9,42 +9,46 @@ Uni-Dock2 has three layers:
 |---|---|---|
 | engine | the C++/CUDA docking engine, `unidock/unidock_engine` | the `ud2` binary with a YAML file, or the pybind11 module `unidock_engine.api.python.pipeline` |
 | core package | `unidock_processing`: receptor and ligand preparation, the runner, the CNN stage, the CLI | `unidock2 docking`, `unidock2 protein_prep`, `UnidockProtocolRunner` |
-| plugins | features that need a second molecule or a chemical annotation: a template pose, a core atom map, a covalent residue | a YAML block named after the plugin, `--<plugin>_*` CLI options, or `UnidockProtocolRunner(plugins=[...])` |
+| plugins | features that need a second molecule or a chemical annotation: a template pose, a core atom map, a covalent residue | a YAML block named after the plugin, `--<plugin>_*` CLI options (the template plugin also has `--reference_sdf_file_name` and `--core_atom_mapping_dict_list`), or `UnidockProtocolRunner(plugins=[...])` |
 
 ## 1. What needs installing
 
 | feature | where it lives | install |
 |---|---|---|
-| free docking, re-docking, screening, score-only | engine + core | `unidock2` |
-| CNN rescoring (`--cnn_rescore`) | core | included: `pytorch` in every build, with the torch gridder (same scores, slower). libmolgrid's CUDA gridder is optional (`scripts/build_molgrid.sh`, README step 4); the conda package pulls conda-forge's `molgrid` and `openbabel 3.1.*` in the CUDA builds. |
+| free docking, re-docking, screening, score-only | engine + core | `unidock-agent` |
+| CNN rescoring (`--cnn_rescore`) | core | included: `pytorch` in every build, with the torch gridder (same scores, slower). A docking run starts the stage on CUDA; on the CPU it needs a resident scorer started with `--device cpu`. libmolgrid's CUDA gridder is optional (`scripts/build_molgrid.sh`, README step 4); the `unidock-agent` conda package depends on neither `molgrid` nor `openbabel`. |
 | energy decomposition (`--decomp`) | engine | included |
 | torsion-library sampling ranges | engine + core | included |
 | receptor preparation from a PDB | core | included fallback: MDAnalysis + PDBFixer + AmberTools `tleap`. `fepfixer` is used instead when it is on PATH; it is not a declared dependency. |
-| FF minimisation (`--ff_minimize_steps` > 0) | engine + core | needs `utop` (unitop) or `tleap` on PATH when the receptor goes through fepfixer; not a declared dependency |
+| FF minimisation (`--ff_minimize_steps` > 0) | engine + core | needs `utop` (unitop) or `tleap` on PATH when the receptor goes through fepfixer; `tleap` comes with `ambertools_stable`, `utop` is not a declared dependency |
 | template (constraint) docking | **template plugin**, built into the core | included |
 | covalent docking | **covalent plugin**, built into the core | included |
-| position bias and aromatic-ring bias (alignment to a template pose) | **external bias plugin = the `ud2align` package** | install `ud2align` separately inside the unidock2 environment |
-| MCS-tree workflow (`tree_align`, `scheduled_docking`) | external `atom_mapper` package; it drives the template plugin | install atom_mapper separately; it also needs `numba` and `rustworkx`, which no Uni-Dock2 environment provides |
+| position bias and aromatic-ring bias (alignment to a template pose) | **external bias plugin = the `ud2align` package** | install `ud2align` separately inside the unidock-agent environment |
+| MCS-tree workflow (`tree_align`, `scheduled_docking`) | external `atom_mapper` package; it drives the template plugin | install atom_mapper separately; it also needs `numba` and `rustworkx`, which `unidock-agent` does not depend on |
 
 Only the bias feature needs a plugin package. Template and covalent docking are plugins too, but they ship in the core
 wheel and are always registered.
 
-The engine packages ship `ud2` inside site-packages (`unidock_engine/api/python/bin/ud2`), not on PATH. Put a `ud2`
-on PATH (the build's `bin/` directory) before running `unidock2 docking`.
+A source install puts `ud2` inside site-packages (`unidock_engine/api/python/bin/ud2`), not on PATH: add that
+directory, or a CMake build's `bin/`, to PATH before running `unidock2 docking`. The `unidock-agent` conda package
+links `ud2` into `$PREFIX/bin`.
 
 ## 2. The engine
 
 ### Backends and entry points
 
-- **CUDA** (default build) and **CPU** (`-DUSE_CUDA=OFF`, OpenMP). A given pose scores the same on both; the
+- **CPU** (default build, OpenMP) and **CUDA** (`-DUSE_CUDA=ON`). A given pose scores the same on both; the
   searches differ (random streams, receptor maps on CUDA), so the written poses can differ. The CPU engine gives the same output on a re-run only at `ncpu: 1`.
 - **`ud2 <config.yaml>`**: the binary reads one YAML file with the blocks below. `ud2 --version` prints the engine
   version.
-- **pybind11 pipeline** (`run_docking_pipeline`): the same parameters as keyword arguments. Its `search_mode` presets
-  differ from the binary's, and it honours the caller's `randomize` under constraint docking. Since 0.4.6 the module
-  reports `__version__`.
+- **pybind11 pipeline** (`run_docking_pipeline`): keyword arguments for a subset of the binary's parameters. It has no
+  `inner_box`, `angular_hbond`, weight blocks, grid settings, `rng_period`, `ncpu`, `tor_prec` / `box_prec`,
+  `ligand_dms` / `protein_dms` or ring bias; torsion-library sampling is `use_tor_lib`, and it adds
+  `constrained_atom_indices`. It runs the tasks `screen`, `score` and `mc`; `optimize` and `randomize` end the process
+  with `Not supported task`. Its `search_mode` presets differ from the binary's, and it honours the caller's
+  `randomize` under constraint docking. Since 0.4.6 the module reports `__version__`.
 
-### Tasks (`Settings.task`)
+### Tasks (`Settings.task`, `ud2` binary)
 
 | task | what it runs |
 |---|---|
@@ -79,6 +83,7 @@ Every mode except `free` overwrites `exhaustiveness` and `mc_steps` from the YAM
 | `ff_minimize_steps`, `ff_minimize_mode`, `ligand_dms`, `protein_dms` | force-field minimisation after the search (0 = off; mode 0 internal coordinates, 1 Cartesian) |
 | `cluster_atom_indices` | per-ligand atom subsets for the clustering RMSD |
 | `rng_period` | ensemble runs: conformers of one ligand share random subsequences |
+| `tor_prec`, `box_prec` | read and logged; no search code uses them |
 
 `Hardware`: `ncpu`, `gpu_device_id`. `Inputs`: `ligand_dms_full`, `receptor_dms_full`. `Outputs`: `dir`.
 
@@ -105,8 +110,8 @@ A Vina-form function with these terms: `gauss1`, `gauss2`, `repulsion`, `hydroph
   angle.
 - **Torsion strain** from the `ud2_torsion_penalties` rows that ligand preparation writes (amides, esters, anilides,
   aryl carbonyls, biaryls, sulfonamides and others).
-- **Energy decomposition** (`Settings.decomp`): per-atom and per-residue terms that reconcile exactly with
-  `vina_pose_score`.
+- **Energy decomposition** (`Settings.decomp`): per-atom and per-residue terms that sum to `vina_pose_inter`, the
+  inter part of `vina_pose_score`.
 
 ### Bias terms (used only through the bias plugin)
 
@@ -128,14 +133,15 @@ A Vina-form function with these terms: `gauss1`, `gauss2`, `repulsion`, `hydroph
 
 - **Inputs:** DMS files only.
   - Core tables: `particle`, `bond`, `nonbonded_param`, `ud2_atom_props`, `ud2_molecules`, `ud2_atom_aromatic`,
-    `ud2_torsion_ranges`, `ud2_torsion_penalties`, `ud2_formal_charges`, `ud2_bond_stereo`, `ud2_sdf_properties`,
+    `ud2_torsions`, `ud2_root_atoms`, `ud2_torsion_ranges`, `ud2_torsion_penalties`, `ud2_formal_charges`, `ud2_bond_stereo`, `ud2_sdf_properties`,
     `ud2_metadata`, and the FF tables.
   - Extension tables come through a table-reader registry: `ud2_bias`, `ud2_ring_bias`. An extension table that is
     missing switches its feature off.
 - **Outputs:** one SDF per batch. The main tags are:
   - scores: `vina_pose_score`, `vina_affinity_score`, `vina_binding_free_energy`, `vina_inter`, `vina_intra`
   - diagnostics: `ud2_pose_index`, `ud2_torsion_strain_raw`, `ud2_polar_env_*`, `ud2_arom_contact_raw`
-  - with `decomp`: the `residue_*` decomposition tags
+  - with `decomp`: the `atom_*` and `residue_*` decomposition tags, `vina_pose_inter` / `vina_pose_intra` /
+    `vina_pose_penalty` and, with FF parameters, `atom_ff_*`
   - with FF parameters: the `ff_*` energies
   - biased runs: `ud2_bias_energy` and `ud2_ring_bias_raw`
 
@@ -151,18 +157,24 @@ A Vina-form function with these terms: `gauss1`, `gauss2`, `repulsion`, `hydroph
 
 1. **Receptor preparation.**
    - A DMS that already carries `ud2_atom_props` is used as is.
-   - A PDB goes through fepfixer (and utop, or tleap, when FF parameters are needed), or through the PDBFixer + tleap fallback.
-     The receptor is then typed for Vina from connectivity.
+   - A PDB goes through fepfixer, then through utop whenever it is on PATH (without utop, through tleap only when FF
+     parameters are needed), or through the PDBFixer + tleap fallback, which always adds FF parameters.
+   - A PDB receptor with FF parameters then gets the residue-by-residue analysis (Vina types from connectivity if that
+     analysis fails). A DMS receptor, or one without FF parameters, is typed for Vina from connectivity.
+   - **Known problem:** on the fepfixer + utop route the residue-by-residue analysis currently writes Vina types onto
+     the wrong atoms when a non-protein residue comes before protein atoms in the atom order. Prepare the receptor with
+     `unidock2 protein_prep` and dock against the DMS.
    - fepfixer's hydrogen placement is not deterministic. To compare runs, prepare the receptor once and reuse the
      DMS.
 2. **Ligand preparation.**
    - Each SDF becomes a DMS, with atom typing, the torsion tree and the torsion-library ranges.
    - Scoring annotations are added: torsion penalties and aromatic atoms.
    - GAFF2 parameters are added only when FF minimisation is on.
-3. **The engine run** (the `ud2` binary on PATH, or the pybind11 module).
+3. **The engine run** (the `ud2` binary on PATH). The code has a pybind11 fallback, but a run without `ud2` on PATH
+   currently stops with a `TypeError` before reaching it.
 4. **The CNN rescoring stage** (optional).
    - It ranks the pool by the raw gnina pose-CNN ensemble score. Set `Settings.cnn_ranking: blend` to combine CNN and engine scores.
-   - It keeps `num_pose` poses per ligand; for the CNN the engine writes `rescore_pool` poses.
+   - It keeps up to `num_pose` poses per ligand. With CNN enabled, the engine supplies up to `max(num_pose, rescore_pool)` candidates.
    - It is skipped for constraint, template, covalent and biased runs, which keep the engine order.
    - It runs in the current interpreter; `UD2_CNN_PYTHON` selects another.
 
@@ -182,8 +194,9 @@ YAML-only settings:
 - `Advanced`: exhaustiveness, randomize, mc_steps, opt_steps, refine_steps, num_pose, rescore_pool, rmsd_limit,
   energy_range, seed, use_tor_lib
 - `Hardware`: n_cpu, gpu_device_id
-- `Settings`: box_size, task, search_mode, cnn_rescore, cnn_ranking
-- `Preprocessing`: preserve_receptor_hydrogen, temp_dir_name, output file names
+- `Settings`: box_size, task, search_mode, cnn_ranking (`cnn_rescore` also has a CLI flag)
+- `Preprocessing`: preserve_receptor_hydrogen, temp_dir_name (`output_receptor_dms_file_name` is read by `protein_prep`;
+  docking ignores it)
 
 The CLI and the runner do not expose `inner_box`, `angular_hbond` or the weight blocks. Those exist only in the
 engine YAML: runner runs use the compiled weights, angular hbonds on, and no inner box.
@@ -234,7 +247,8 @@ known external plugins (bias -> `ud2align.plugin:BiasPlugin`).
 
 ### Bias plugin (the `ud2align` package): alignment to a template pose
 
-`ud2align` is external and is not included in this repository. Install it separately inside the unidock2 environment.
+`ud2align` is external and is not included in this repository. Install it separately inside the unidock-agent
+environment.
 
 - **What:** a soft bias that pulls query atoms toward the positions of a template ligand. Unlike template docking,
   the search stays free.
