@@ -25,26 +25,6 @@ the `unidock_processing` and `unidock_engine` packages.
 
 ## Installation
 
-### Docker image for RTX 4090 and 4090 D (Linux x86-64)
-
-This image includes the CUDA docking engine, PyTorch, the sm_89 libmolgrid build for CNN rescoring,
-MSYS, UniTop, atom_mapper and the ud2align bias plugin. The GPU host needs an NVIDIA driver and
-the NVIDIA Container Toolkit. Use an account with pull access to `dplc/atom_mapper`.
-
-```sh
-docker login registry.dp.tech
-image=registry.dp.tech/dplc/atom_mapper:unidock-agent-volc-2026-12-08-1
-docker pull "$image"
-
-# Run from the directory containing config.yaml and the receptor and ligand files it references.
-docker run --rm --gpus all -v "$PWD:/work" -w /work "$image" unidock2 docking -cf config.yaml
-```
-
-Use paths under `/work` or relative to it in the YAML, and write the final SDF under the mounted directory.
-Release tags use `unidock-agent-volc-YYYY-MM-DD-N`. The first release each day uses `1`, followed by `2`, `3`, and so on.
-To pin this build, use `registry.dp.tech/dplc/atom_mapper@sha256:30c9bdf5fd1860d53430a145d3de2bca25a70fbe70c397a85824e81594c7d515`
-as the image reference. For the PROTAC example, mount this branch's checkout to use its sampling defaults.
-
 ### Conda release (Linux x86-64)
 
 The CPU and CUDA packages are published on Baymax. Create a Python 3.10 environment with the alignment
