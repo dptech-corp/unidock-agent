@@ -218,7 +218,7 @@ unidock2 docking -r receptor.dms -lb ligand_list.txt -cf config.yaml      # one 
 | `-cf`, `--configurations` | the YAML file with every other option |
 | `--cnn_rescore` | rescore each ligand's poses with the gnina pose-CNN ensemble |
 | `--decomp` | per-atom and per-residue energy decomposition |
-| `--ff_minimize_steps N` | force-field minimisation steps after the search (default 0, off; serial and slow on CUDA) |
+| `--ff_minimize_steps N` | force-field minimisation steps per retained pose (default 0, off). CUDA builds minimise poses in parallel on the GPU. |
 | `--template_docking`, `--reference_sdf_file_name`, `--core_atom_mapping_dict_list` | template plugin |
 | `--covalent_ligand`, `--covalent_residue_atom_info_list` | covalent plugin |
 | `--bias_template_sdf`, `--bias_aligner`, `--bias_k`, `--bias_type`, `--bias_ring`, ... | external bias plugin (`ud2align` installed separately) |

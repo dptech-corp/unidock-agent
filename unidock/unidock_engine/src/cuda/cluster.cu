@@ -103,8 +103,11 @@ void cluster_cu(int* out_clustered_pose_inds_cu, int* out_npose_clustered, std::
     const int block_size = TILE_SIZE; // One block for one tile (for 32, namely one warp per block)
     int npair_per_flex = exhaustiveness * (exhaustiveness - 1) / 2;
 
-    cal_rmsd<<<nflex * npair_per_flex, block_size>>>(aux_list_cluster_cu, poses_cu, aux_rmsd_ij_cu,
-                                                     list_flex_topo, exhaustiveness, rmsd_limit);
+    if (nflex > 0 && npair_per_flex > 0) {
+        cal_rmsd<<<nflex * npair_per_flex, block_size>>>(aux_list_cluster_cu, poses_cu, aux_rmsd_ij_cu,
+                                                         list_flex_topo, exhaustiveness, rmsd_limit);
+        checkCUDA(cudaGetLastError());
+    }
 
     get_pose_energy<<<nflex * exhaustiveness / block_size + 1, block_size>>>(
         poses_cu, aux_list_e_cu, nflex, exhaustiveness);

@@ -247,42 +247,43 @@ __device__ __forceinline__ void cal_grad_warp(const Tile& tile,
 }
 
 
-SCOPE_INLINE Real cal_box_penalty_clamp_coord(Real* out_x, Real* out_y, Real* out_z, Real* out_f){
+SCOPE_INLINE Real cal_box_penalty_clamp_coord(Real* out_x, Real* out_y, Real* out_z, Real* out_f,
+                                            Real slope = PENALTY_SLOPE){
     Real penalty = 0.;
     if (*out_x < BOX_X_LO){
         penalty += BOX_X_LO - *out_x;
         *out_x = BOX_X_LO;
-        out_f[0] += -PENALTY_SLOPE;
+        out_f[0] -= slope;
     }
     else if (*out_x > BOX_X_HI){
         penalty += *out_x - BOX_X_HI;
         *out_x = BOX_X_HI;
-        out_f[0] -= -PENALTY_SLOPE;
+        out_f[0] += slope;
     }
 
     if (*out_y < BOX_Y_LO){
         penalty += BOX_Y_LO - *out_y;
         *out_y = BOX_Y_LO;
-        out_f[1] += -PENALTY_SLOPE;
+        out_f[1] -= slope;
     }
     else if (*out_y > BOX_Y_HI){
         penalty += *out_y - BOX_Y_HI;
         *out_y = BOX_Y_HI;
-        out_f[1] -= -PENALTY_SLOPE;
+        out_f[1] += slope;
     }
 
     if (*out_z < BOX_Z_LO){
         penalty += BOX_Z_LO - *out_z;
         *out_z = BOX_Z_LO;
-        out_f[2] += -PENALTY_SLOPE;
+        out_f[2] -= slope;
     }
     else if (*out_z > BOX_Z_HI){
         penalty += *out_z - BOX_Z_HI;
         *out_z = BOX_Z_HI;
-        out_f[2] -= -PENALTY_SLOPE;
+        out_f[2] += slope;
     }
 
-    return penalty * PENALTY_SLOPE;
+    return penalty * slope;
 }
 
 
@@ -1435,7 +1436,7 @@ __device__ __forceinline__ Real clip_torsion_step(Real step, Real lim){
  * @param lim TORLIB only: nullptr, or per-torsion limits of the increment (a DOF vector, torsion components read),
  * applied by clip_torsion_step
  */
-template<bool TORLIB = false, class Tile>
+template<bool TORLIB = false, bool RECENTER_RIGID = false, class Tile>
 __device__ __forceinline__ void apply_grad_update_pose_warp(const Tile& tile,
                                                             FlexPose* out_x, const Real* g,
                                                             const FlexTopo& flex_topo,
@@ -1463,7 +1464,8 @@ __device__ __forceinline__ void apply_grad_update_pose_warp(const Tile& tile,
     for (int i_tor = 0; i_tor < ntor; i_tor++){
         rotate_torsion_warp(tile, out_x, flex_topo, i_tor, scratch[i_tor * STRIDE_G]);
     }
-    if (ntor > 0){
+    // FF also recomputes a rigid ligand's centroid after donor-H placement.
+    if (ntor > 0 || RECENTER_RIGID){
         // update center
         Real center_new[3] = {0};
         for (int j = tile.thread_rank(); j < flex_topo.natom; j += tile.num_threads()){

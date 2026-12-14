@@ -15,51 +15,7 @@
 #include "geometry/rotation.h"
 #include "score/gaff2.h"
 
-/// Nonbonded cutoff for inter-molecular interactions (Angstrom)
-static constexpr Real FF_CUTOFF = 12.0;
-static constexpr Real FF_CUTOFF_SQ = FF_CUTOFF * FF_CUTOFF;
-
-/// Minimum distance to avoid division by zero (Angstrom)
-static constexpr Real FF_MIN_DIST = 0.5;
-
-/**
- * @brief Compute dihedral angle from 4 atom positions.
- *
- * Uses the atan2 formulation for numerical stability.
- *
- * @param p0,p1,p2,p3  Atom positions (each Real[3])
- * @return Dihedral angle in radians [-pi, pi]
- */
-Real compute_dihedral_angle(const Real* p0, const Real* p1, const Real* p2, const Real* p3);
-
-/**
- * @brief Distribute dihedral torsion force to 4 atoms in Cartesian coordinates.
- *
- * Given dE/dphi, computes forces on atoms p0, p1, p2, p3 such that
- * sum of forces = 0 and sum of torques matches dE/dphi.
- *
- * Forces are ACCUMULATED (+=) into f0, f1, f2, f3.
- *
- * @param p0..p3   Atom positions (each Real[3])
- * @param dE_dphi  Energy derivative with respect to dihedral angle
- * @param f0..f3   [in/out] Force arrays (each Real[3])
- */
-void distribute_dihedral_forces(const Real* p0, const Real* p1, const Real* p2, const Real* p3,
-                                Real dE_dphi,
-                                Real* f0, Real* f1, Real* f2, Real* f3);
-
-/**
- * @brief Distribute angle bend force to 3 atoms in Cartesian coordinates.
- *
- * Given dE/dtheta, computes gradients on atoms pi, pj, pk (j is the apex)
- * such that sum of gradients = 0.
- *
- * Gradients are ACCUMULATED (+=) into fi, fj, fk with sign convention
- * fi = +dE/dx_i (matches aux_f convention).
- */
-void distribute_angle_forces(const Real* pi, const Real* pj, const Real* pk,
-                             Real dE_dtheta,
-                             Real* fi, Real* fj, Real* fk);
+#include "score/ff_geometry.h"
 
 /**
  * @brief Calculate energy and Cartesian forces using full force field.
