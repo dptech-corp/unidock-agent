@@ -959,8 +959,9 @@ have legitimately high initial energies that need optimizing down).
 ### 10.4 Force-Field Minimization
 
 - **Activation:** `ff_minimize_steps > 0` and DMS files with FF parameters
-- **Runs after** Vina-based search and clustering as a post-processing
-  refinement step
+- CUDA builds minimize the filtered poses in parallel after donor-hydrogen placement. Both
+  internal and Cartesian BFGS use the full FF receptor and a 12 Å nonbonded cutoff.
+  CPU builds run the host BFGS implementation.
 - **Hydrogen-only torsions** (-OH, -NH2, -NH3+, -SH rotors) are left out of the Vina search at DMS
   read (`ff_only_torsions`; a one-H fixed donor such as S-N(-)H stays) and are rotated here only
 - **Modes** (`ff_minimize_mode`): `0` internal (default) / `1` Cartesian, which needs
@@ -993,7 +994,7 @@ FFMinData {
 | Bonds (if present) | `stretch_harm_term` + `stretch_harm_param` | `p0`, `p1`, `r0`, `fc` |
 | Angles (if present) | `angle_harm_term` + `angle_harm_param` | `p0..p2`, `theta0`, `fc` |
 
-**Energy terms** (computed by `cal_e_f_ff_cpu` in `score_ff_cpu.cpp`):
+The CPU evaluator in `score_ff_cpu.cpp` and the CUDA evaluator in `ff_minimize.cu` compute the following energy terms.
 
 1. **Intra-molecular LJ:** Lorentz-Berthelot combining rules:
    `σ_ij = (σ_i + σ_j)/2`, `ε_ij = √(ε_i × ε_j)`,

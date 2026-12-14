@@ -1,6 +1,6 @@
 //
 // Force field energy and gradient functions for GAFF2/AMBER scoring.
-// Used during FF minimization step on CPU.
+// Shared by CPU and CUDA force-field minimization.
 //
 // All functions return energy and set *dE_dr (or *dE_dphi) for gradient computation.
 // Units: energy in kcal/mol, distances in Angstrom, angles in radians.
@@ -39,7 +39,7 @@ static constexpr Real DDD_FACTOR = 4.0;
  * @param dE_dr      [out] derivative dE/dr
  * @return energy (kcal/mol)
  */
-inline Real ff_lj(Real r, Real sigma_ij, Real eps_ij, Real* dE_dr) {
+SCOPE_INLINE Real ff_lj(Real r, Real sigma_ij, Real eps_ij, Real* dE_dr) {
     Real inv_r = 1.0f / r;
     Real sig_over_r = sigma_ij * inv_r;
     Real s6 = sig_over_r * sig_over_r * sig_over_r;
@@ -64,7 +64,7 @@ inline Real ff_lj(Real r, Real sigma_ij, Real eps_ij, Real* dE_dr) {
  * @param dE_dr  [out] derivative dE/dr
  * @return energy (kcal/mol)
  */
-inline Real ff_coulomb(Real r, Real qi, Real qj, Real* dE_dr) {
+SCOPE_INLINE Real ff_coulomb(Real r, Real qi, Real qj, Real* dE_dr) {
     Real inv_r = 1.0f / r;
     Real inv_r2 = inv_r * inv_r;
     Real prefactor = COULOMB_CONST * qi * qj / DDD_FACTOR;
@@ -91,7 +91,7 @@ inline Real ff_coulomb(Real r, Real qi, Real qj, Real* dE_dr) {
  * @param dE_dr  [out] derivative dE/dr
  * @return energy (kcal/mol)
  */
-inline Real ff_pair14(Real r, Real aij, Real bij, Real qij, Real* dE_dr) {
+SCOPE_INLINE Real ff_pair14(Real r, Real aij, Real bij, Real qij, Real* dE_dr) {
     Real inv_r = 1.0f / r;
     Real inv_r2 = inv_r * inv_r;
     Real inv_r6 = inv_r2 * inv_r2 * inv_r2;
@@ -121,7 +121,7 @@ inline Real ff_pair14(Real r, Real aij, Real bij, Real qij, Real* dE_dr) {
  * @param dE_dphi   [out] derivative dE/dphi
  * @return energy (kcal/mol)
  */
-inline Real ff_torsion(Real phi, Real phi0, const Real* fc, Real* dE_dphi) {
+SCOPE_INLINE Real ff_torsion(Real phi, Real phi0, const Real* fc, Real* dE_dphi) {
     Real e = fc[0];  // constant term (fc0)
     Real de = 0;
 
@@ -143,7 +143,7 @@ inline Real ff_torsion(Real phi, Real phi0, const Real* fc, Real* dE_dphi) {
  * E = fc * (r - r0)^2     (fc already absorbs the 1/2 prefactor)
  * dE/dr = 2 * fc * (r - r0)
  */
-inline Real ff_bond(Real r, Real r0, Real fc, Real* dE_dr) {
+SCOPE_INLINE Real ff_bond(Real r, Real r0, Real fc, Real* dE_dr) {
     Real dr = r - r0;
     *dE_dr = 2.0f * fc * dr;
     return fc * dr * dr;
@@ -156,7 +156,7 @@ inline Real ff_bond(Real r, Real r0, Real fc, Real* dE_dr) {
  * E = fc * (theta - theta0)^2     (theta in radians, fc absorbs 1/2)
  * dE/dtheta = 2 * fc * (theta - theta0)
  */
-inline Real ff_angle(Real theta, Real theta0, Real fc, Real* dE_dtheta) {
+SCOPE_INLINE Real ff_angle(Real theta, Real theta0, Real fc, Real* dE_dtheta) {
     Real dt = theta - theta0;
     *dE_dtheta = 2.0f * fc * dt;
     return fc * dt * dt;

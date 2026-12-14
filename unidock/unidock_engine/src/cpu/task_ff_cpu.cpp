@@ -1,12 +1,11 @@
 //
 // Host-side force-field (GAFF2) minimization stage of DockTask.
 //
-// This stage runs on the host in both backends: it operates on the filtered
-// poses already copied back to host memory (flex_pose_list_res). The CPU
-// backend hands it its host-resident topologies directly; the CUDA backend
-// rebuilds host copies because its *_cu members point at device memory.
-//
+// Both backends consume the filtered poses after host-side donor-H placement.
 
+#if USE_CUDA
+#include "cuda/ff_minimize.h"
+#endif
 #include "common_cpu.h"
 #include "score_ff_cpu.h"
 #include "bfgs_cpu.h"
@@ -412,6 +411,7 @@ static bool validate_ff_for_cartesian(const FFMinData& ff, int flex_idx) {
 }
 
 
+#if !USE_CUDA
 /// The ligand with its FF-only torsions after the search torsions (dihedrals likewise): the fields
 /// fill_flex_topo_host reads, for the FF topology.
 static UDFlexMol ff_torsion_mol(const UDFlexMol& m) {
@@ -424,7 +424,7 @@ static UDFlexMol ff_torsion_mol(const UDFlexMol& m) {
     t.dihedrals.insert(t.dihedrals.end(), m.ff_only_dihedrals.begin(), m.ff_only_dihedrals.end());
     return t;
 }
-
+#endif
 
 void DockTask::run_ff_minimize() {
     bool has_ff = !ff_min_data_list.empty() || ff_min_data.loaded;
@@ -433,20 +433,8 @@ void DockTask::run_ff_minimize() {
     }
 
 #if USE_CUDA
-    // Device-resident topologies are unreadable here; rebuild host copies.
-    std::vector<HostFlexTopo> host_topos(nflex);
-    for (int i = 0; i < nflex; i++) {
-        if (udflex_mols[i].ff_only_torsions.empty()) {
-            build_host_flex_topo(udflex_mols[i], host_topos[i]);
-        } else {
-            build_host_flex_topo(ff_torsion_mol(udflex_mols[i]), host_topos[i]);
-        }
-    }
-    FixMol fix_mol_host;
-    fix_mol_host.natom = udfix_mol.natom;
-    fix_mol_host.coords = udfix_mol.coords.data();
-    const FixMol& fix_mol = fix_mol_host;
-    auto topo_at = [&host_topos](int i) -> const FlexTopo& { return host_topos[i].topo; };
+    std::vector<FFCudaLigand> gpu_ligands;
+    std::vector<FFCudaPose> gpu_poses;
 #else
     const FixMol& fix_mol = *fix_mol_cu;
     // The search topology misses the FF-only torsions: build the FF one in place for those ligands
@@ -480,8 +468,22 @@ void DockTask::run_ff_minimize() {
         }
 
         auto& filtered_inds = filtered_pose_inds_list[i];
-        spdlog::info("  Flex {}: {} poses to minimize", i, filtered_inds.size());
 
+#if USE_CUDA
+        if (filtered_inds.empty()) continue;
+        FFCudaLigand ligand{&ff_ref, &udflex_mols[i], {}};
+        const auto& constrained = dock_param.constrained_atom_indices_per_flex;
+        if (dock_param.ff_minimize_mode == FFMIN_CARTESIAN && size_t(i) < constrained.size()) {
+            for (int atom : constrained[i]) {
+                if (atom >= 0 && atom < ff_ref.lig_atoms.natom) ligand.frozen_atoms.push_back(atom);
+                else spdlog::warn("constrained_atom_indices[{}] index {} out of range", i, atom);
+            }
+        }
+        for (int j : filtered_inds)
+            gpu_poses.push_back({int(gpu_ligands.size()), &flex_pose_list_res[j]});
+        gpu_ligands.push_back(std::move(ligand));
+#else
+        spdlog::info("  Flex {}: {} poses to minimize", i, filtered_inds.size());
         // Hessian memory warning for Cartesian mode on large ligands.
         if (dock_param.ff_minimize_mode == FFMIN_CARTESIAN &&
             topo_at(i).natom > 500) {
@@ -571,8 +573,25 @@ void DockTask::run_ff_minimize() {
                          k, ff_e_before, ff_e_after, ff_e_after - ff_e_before, rmsd,
                          rolled_back ? " [no improvement]" : "");
         }
+#endif
     }
-
+#if USE_CUDA
+    spdlog::info("CUDA FF minimization: {} retained poses", gpu_poses.size());
+    minimize_ff_cuda(gpu_ligands, gpu_poses, dock_param.ff_minimize_mode, dock_param.ff_minimize_steps);
+    int previous = -1, rank = 0;
+    for (const auto& result : gpu_poses) {
+        if (result.ligand != previous) {
+            const auto flex = gpu_ligands[result.ligand].molecule - udflex_mols.data();
+            spdlog::info("  Flex {}: {} poses to minimize", flex, filtered_pose_inds_list[flex].size());
+            previous = result.ligand;
+            rank = 0;
+        }
+        const Real delta = result.pose->energy - result.initial_energy;
+        spdlog::info("    Pose {}: FF E {:.3f} -> {:.3f} (delta={:.3f}), RMSD={:.4f}{}",
+                     rank++, result.initial_energy, result.pose->energy, delta, result.rmsd,
+                     delta >= -1e-6f ? " [no improvement]" : "");
+    }
+#endif
     spdlog::info("FF Minimization is done.");
 }
 

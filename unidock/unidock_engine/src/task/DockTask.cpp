@@ -71,8 +71,7 @@ void DockTask::run(){
     }
 
 #if USE_CUDA
-    // Host-side stages (FF scoring in run_score, run_ff_minimize) read the CPU
-    // constants; the CUDA alloc_device does not populate them.
+    // FF scoring in run_score reads the CPU constants on CUDA builds.
     init_constants_cpu(dock_param, type_props, vdw_radii);
 #endif
 
