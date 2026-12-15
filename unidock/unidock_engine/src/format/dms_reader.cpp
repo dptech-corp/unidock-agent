@@ -6,6 +6,7 @@
 #include "score/vina.h"
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
+#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <set>
@@ -84,17 +85,27 @@ static std::string range_clause(const char* col, int off, int natom){
          + " AND " + col + " < " + std::to_string(off + natom);
 }
 
+bool finite_fields(SqliteStmt& q, int first) {
+    for (int i = first; i < sqlite3_column_count(q.stmt); ++i) {
+        const int type = sqlite3_column_type(q.stmt, i);
+        if ((type != SQLITE_INTEGER && type != SQLITE_FLOAT) ||
+            !std::isfinite(static_cast<Real>(q.col_dbl(i))))
+            return false;
+    }
+    return true;
+}
+
 /// Read per-atom FF parameters (charge, LJ sigma/epsilon, anum, coords).
-void read_atom_params(sqlite3* db, FFAtomParams& out) {
+void read_atom_params(sqlite3* db, FFAtomParams& out, const TableScope& scope = {}) {
     // Join particle with nonbonded_param via nbtype
     SqliteStmt q(db,
         "SELECT p.id, p.anum, p.charge, p.x, p.y, p.z, np.sigma, np.epsilon "
         "FROM particle p "
-        "JOIN nonbonded_param np ON p.nbtype = np.id "
-        "ORDER BY p.id");
+        "JOIN nonbonded_param np ON p.nbtype = np.id" +
+        (scope.merged ? range_clause("p.id", scope.off, scope.natom) : "") + " ORDER BY p.id");
 
     while (q.step()) {
-        // int id = q.col_int(0);  // DMS atom index (should match vector index)
+        if (!finite_fields(q, 2) || q.col_dbl(6) < 0 || q.col_dbl(7) < 0) continue;
         out.anum.push_back(q.col_int(1));
         out.charge.push_back(static_cast<Real>(q.col_dbl(2)));
         out.x.push_back(static_cast<Real>(q.col_dbl(3)));
@@ -123,11 +134,25 @@ static bool table_exists(sqlite3* db, const char* table_name) {
     return q.step();
 }
 
+// The mapped core may be smaller than the rigid root (e.g. unmapped hydrogens).
+// Store local indices on the ligand before the engine groups it by size.
+static void read_template_core(sqlite3* db, const TableScope& scope, UDFlexMol& mol) {
+    std::string sql = "SELECT atom_id FROM ud2_template_core";
+    if (scope.merged) sql += range_clause("atom_id", scope.off, scope.natom);
+    SqliteStmt q(db, sql + " ORDER BY atom_id");
+    while (q.step()) {
+        const int atom = q.col_int(0) - scope.off;
+        if (atom < 0 || atom >= mol.natom)
+            throw std::runtime_error("Template core atom outside ligand atom range");
+        mol.template_core_atoms.push_back(atom);
+    }
+}
+
 
 // ===================== Extension table registry =====================
 
 static std::vector<TableReaderEntry>& table_registry() {
-    static std::vector<TableReaderEntry> registry;   // function-local: valid during static init
+    static std::vector<TableReaderEntry> registry{{"ud2_template_core", read_template_core, ""}};
     return registry;
 }
 
@@ -171,6 +196,155 @@ static void check_registered_tables(sqlite3* db, bool before, const UDFlexMol* l
     }
 }
 
+namespace {
+
+// A LEFT JOIN keeps terms with missing parameter references visible. Reject malformed
+// fields here, before SQLite converts NULL to zero or an index reaches the pair lookup.
+bool valid_ff_row(SqliteStmt& q, int atom_count, const TableScope& scope) {
+    for (int i = 0; i < atom_count; ++i) {
+        const auto id = sqlite3_column_int64(q.stmt, i);
+        if (sqlite3_column_type(q.stmt, i) != SQLITE_INTEGER ||
+            id < scope.off || id >= scope.off + scope.natom)
+            return false;
+        for (int j = 0; j < i; ++j)
+            if (id == q.col_int(j)) return false;
+    }
+    return finite_fields(q, atom_count);
+}
+
+// Match the GAFF2 terms to the actual covalent graph, independently of their row order.
+// 1-4 pairs are determined by shortest path, including in rings. Internal-coordinate
+// DMS inputs may omit the harmonic tables altogether.
+std::string check_ligand_topology(sqlite3* db, const TableScope& scope, const FFMinData& ff) {
+    using Pair = std::pair<int, int>;
+    auto pair = [](int i, int j) { return Pair{std::min(i, j), std::max(i, j)}; };
+    std::vector<std::vector<int>> neighbors(scope.natom);
+    std::set<Pair> bonds;
+    if (!table_exists(db, "bond")) return "missing bond table";
+    SqliteStmt q(db, "SELECT p0, p1 FROM bond" +
+                     (scope.merged ? range_clause("p0", scope.off, scope.natom) : ""));
+    while (q.step()) {
+        if (!valid_ff_row(q, 2, scope)) return "invalid bond atom indices";
+        const int i = q.col_int(0) - scope.off, j = q.col_int(1) - scope.off;
+        if (!bonds.insert(pair(i, j)).second) return "duplicate bond";
+        neighbors[i].push_back(j);
+        neighbors[j].push_back(i);
+    }
+
+    const bool harmonic = !ff.lig_bonds.empty() || !ff.lig_angles.empty();
+    std::set<Pair> stretches, excluded, pairs14;
+    std::set<std::array<int, 3>> bends;
+    for (const auto& b : ff.lig_bonds) {
+        if (b.r0 <= 0 || b.fc <= 0 || !stretches.insert(pair(b.i, b.j)).second)
+            return "invalid or duplicate stretch_harm term";
+    }
+    if (harmonic && stretches != bonds) return "stretch_harm terms do not match bonds";
+    for (const auto& a : ff.lig_angles) {
+        // LEaP writes 3.141594 radians for a linear angle. GAFF2 also has
+        // explicit zero-strength bends, distinct from a missing parameter.
+        if (a.theta0 <= 0 || a.theta0 > Real(M_PI + 1e-5) || a.fc < 0 ||
+            !bends.insert({std::min(a.i, a.k), a.j, std::max(a.i, a.k)}).second)
+            return "invalid or duplicate angle_harm term";
+    }
+    for (const auto& e : ff.lig_exclusions) excluded.insert(pair(e.i, e.j));
+    for (const auto& p : ff.lig_pairs_14)
+        if (!pairs14.insert(pair(p.i, p.j)).second) return "duplicate 1-4 pair";
+
+    std::set<Pair> close = bonds;
+    for (int j = 0; j < scope.natom; ++j) {
+        for (int i : neighbors[j]) {
+            for (int k : neighbors[j]) {
+                if (i >= k) continue;
+                close.emplace(i, k);
+                if (harmonic && !bends.erase({i, j, k}))
+                    return fmt::format("missing angle_harm term for atoms {}, {}, {}", i, j, k);
+            }
+        }
+    }
+    if (!bends.empty()) return "angle_harm term outside bond graph";
+    for (const auto& p : close)
+        if (!excluded.count(p) || pairs14.count(p)) return "missing or overridden 1-2/1-3 exclusion";
+
+    // A proper torsion follows a three-bond path in either orientation. Improper
+    // torsions are force-field specific and cannot be inferred from connectivity.
+    std::set<std::array<int, 4>> torsions;
+    for (const auto& t : ff.lig_torsions) {
+        torsions.insert({t.p0, t.p1, t.p2, t.p3});
+        torsions.insert({t.p3, t.p2, t.p1, t.p0});
+    }
+    for (const auto& [j, k] : bonds) {
+        for (int i : neighbors[j]) {
+            for (int l : neighbors[k]) {
+                if (i == k || j == l || i == l) continue;
+                if (!close.count(pair(i, l)) && !pairs14.count(pair(i, l)))
+                    return fmt::format("missing 1-4 pair for atoms {}, {}", i, l);
+                if (!torsions.count({i, j, k, l}))
+                    return fmt::format("missing proper torsion for atoms {}, {}, {}, {}", i, j, k, l);
+            }
+        }
+    }
+    return {};
+}
+
+// Use exactly the same joins, rebasing and validation for a single ligand and
+// for each member of a merged DMS. The first atom identifies the owner of a
+// term, so a reference into the next molecule is rejected rather than filtered out.
+std::string read_ligand_terms(sqlite3* db, const TableScope& scope, FFMinData& ff) {
+    const int off = scope.off;
+    const std::string where = scope.merged ? range_clause("t.p0", off, scope.natom) : "";
+    auto read_terms = [&](const std::string& table, const char* fields, int natoms, auto add) {
+        if (!table_exists(db, (table + "_term").c_str())) return true;
+        if (!table_exists(db, (table + "_param").c_str())) return false;
+        SqliteStmt q(db, std::string("SELECT ") + fields + " FROM " + table + "_term t LEFT JOIN " +
+                         table + "_param p ON t.param = p.id" + where);
+        while (q.step()) {
+            if (!valid_ff_row(q, natoms, scope)) return false;
+            add(q);
+        }
+        return true;
+    };
+    if (!read_terms("pair_12_6_es", "t.p0, t.p1, p.aij, p.bij, p.qij", 2, [&](SqliteStmt& q) {
+            ff.lig_pairs_14.push_back({q.col_int(0) - off, q.col_int(1) - off,
+                                       Real(q.col_dbl(2)), Real(q.col_dbl(3)), Real(q.col_dbl(4))});
+        })) return "invalid pair_12_6_es term or parameter";
+
+    if (!read_terms("dihedral_trig", "t.p0, t.p1, t.p2, t.p3, p.phi0, p.fc0, p.fc1, p.fc2, p.fc3, p.fc4, p.fc5, p.fc6",
+                    4, [&](SqliteStmt& q) {
+            FFTorsion t{};
+            t.p0 = q.col_int(0) - off;
+            t.p1 = q.col_int(1) - off;
+            t.p2 = q.col_int(2) - off;
+            t.p3 = q.col_int(3) - off;
+            t.phi0 = Real(q.col_dbl(4) * M_PI / 180.0);
+            for (int k = 0; k < 7; ++k) t.fc[k] = Real(q.col_dbl(5 + k));
+            ff.lig_torsions.push_back(t);
+        })) return "invalid dihedral_trig term or parameter";
+
+    if (table_exists(db, "exclusion")) {
+        SqliteStmt q(db, "SELECT t.p0, t.p1 FROM exclusion t" + where);
+        while (q.step()) {
+            if (!valid_ff_row(q, 2, scope)) return "invalid exclusion atom indices";
+            ff.lig_exclusions.push_back({q.col_int(0) - off, q.col_int(1) - off});
+        }
+    }
+    if (!read_terms("stretch_harm", "t.p0, t.p1, p.r0, p.fc", 2, [&](SqliteStmt& q) {
+            ff.lig_bonds.push_back({q.col_int(0) - off, q.col_int(1) - off,
+                                    Real(q.col_dbl(2)), Real(q.col_dbl(3))});
+        })) return "invalid stretch_harm term or parameter";
+    if (!read_terms("angle_harm", "t.p0, t.p1, t.p2, p.theta0, p.fc", 3, [&](SqliteStmt& q) {
+            ff.lig_angles.push_back({q.col_int(0) - off, q.col_int(1) - off, q.col_int(2) - off,
+                                     Real(q.col_dbl(3) * M_PI / 180.0), Real(q.col_dbl(4))});
+        })) return "invalid angle_harm term or parameter";
+
+    const auto error = check_ligand_topology(db, scope, ff);
+    if (!error.empty()) return error;
+    ff.build_pair_lookup();
+    ff.loaded = true;
+    return {};
+}
+
+} // anonymous namespace
+
 void read_ligand_dms(const std::string& dms_path, FFMinData& out, bool warn_unpopulated) {
     spdlog::info("Reading ligand DMS: {}", dms_path);
     SqliteDB db(dms_path);
@@ -186,11 +360,12 @@ void read_ligand_dms(const std::string& dms_path, FFMinData& out, bool warn_unpo
         out.loaded = false;
     };
 
+    drop_ligand_ff();
+
     // If core FF tables are absent (no antechamber/GAFF2 parameterization),
     // skip all FF loading.
     if (!table_exists(db.db, "nonbonded_param")) {
         spdlog::info("  No FF tables (nonbonded_param absent); FF scoring disabled for this ligand");
-        drop_ligand_ff();
         return;
     }
 
@@ -215,97 +390,17 @@ void read_ligand_dms(const std::string& dms_path, FFMinData& out, bool warn_unpo
     }
     spdlog::info("  Ligand atoms: {}", out.lig_atoms.natom);
 
-    // 2. 1-4 pairs (pre-scaled)
-    if (table_exists(db.db, "pair_12_6_es_term")) {
-        SqliteStmt q(db.db,
-            "SELECT t.p0, t.p1, p.aij, p.bij, p.qij "
-            "FROM pair_12_6_es_term t "
-            "JOIN pair_12_6_es_param p ON t.param = p.id");
-
-        while (q.step()) {
-            FFPair14 pair;
-            pair.i   = q.col_int(0);
-            pair.j   = q.col_int(1);
-            pair.aij = static_cast<Real>(q.col_dbl(2));
-            pair.bij = static_cast<Real>(q.col_dbl(3));
-            pair.qij = static_cast<Real>(q.col_dbl(4));
-            out.lig_pairs_14.push_back(pair);
-        }
+    const auto error = read_ligand_terms(db.db, {0, n_particle, false}, out);
+    if (!error.empty()) {
+        const auto msg = fmt::format("  Ligand DMS {}: {}; FF scoring disabled for this ligand", dms_path, error);
+        if (warn_unpopulated) spdlog::warn(msg);
+        else spdlog::info(msg);
+        drop_ligand_ff();
+        return;
     }
-    spdlog::info("  Ligand 1-4 pairs: {}", out.lig_pairs_14.size());
-
-    // 3. Torsion parameters
-    if (table_exists(db.db, "dihedral_trig_term")) {
-        SqliteStmt q(db.db,
-            "SELECT t.p0, t.p1, t.p2, t.p3, "
-            "p.phi0, p.fc0, p.fc1, p.fc2, p.fc3, p.fc4, p.fc5, p.fc6 "
-            "FROM dihedral_trig_term t "
-            "JOIN dihedral_trig_param p ON t.param = p.id");
-
-        while (q.step()) {
-            FFTorsion tor;
-            tor.p0 = q.col_int(0);
-            tor.p1 = q.col_int(1);
-            tor.p2 = q.col_int(2);
-            tor.p3 = q.col_int(3);
-            tor.phi0 = static_cast<Real>(q.col_dbl(4) * M_PI / 180.0);  // degrees -> radians
-            for (int k = 0; k < 7; k++) {
-                tor.fc[k] = static_cast<Real>(q.col_dbl(5 + k));
-            }
-            out.lig_torsions.push_back(tor);
-        }
-    }
-    spdlog::info("  Ligand torsions: {}", out.lig_torsions.size());
-
-    // 4. Exclusions (1-2 and 1-3 pairs)
-    if (table_exists(db.db, "exclusion")) {
-        SqliteStmt q(db.db, "SELECT p0, p1 FROM exclusion");
-        while (q.step()) {
-            FFExclusion ex;
-            ex.i = q.col_int(0);
-            ex.j = q.col_int(1);
-            out.lig_exclusions.push_back(ex);
-        }
-    }
-    spdlog::info("  Ligand exclusions: {}", out.lig_exclusions.size());
-
-    // 5. Bond harmonic parameters (optional; legacy DMS may lack stretch_harm_*)
-    if (table_exists(db.db, "stretch_harm_term")) {
-        SqliteStmt q(db.db,
-            "SELECT t.p0, t.p1, p.r0, p.fc "
-            "FROM stretch_harm_term t "
-            "JOIN stretch_harm_param p ON t.param = p.id");
-        while (q.step()) {
-            FFBond b;
-            b.i  = q.col_int(0);
-            b.j  = q.col_int(1);
-            b.r0 = static_cast<Real>(q.col_dbl(2));
-            b.fc = static_cast<Real>(q.col_dbl(3));
-            out.lig_bonds.push_back(b);
-        }
-    }
-    spdlog::info("  Ligand bonds: {}", out.lig_bonds.size());
-
-    // 6. Angle harmonic parameters (optional; legacy DMS may lack angle_harm_*)
-    if (table_exists(db.db, "angle_harm_term")) {
-        SqliteStmt q(db.db,
-            "SELECT t.p0, t.p1, t.p2, p.theta0, p.fc "
-            "FROM angle_harm_term t "
-            "JOIN angle_harm_param p ON t.param = p.id");
-        while (q.step()) {
-            FFAngle a;
-            a.i      = q.col_int(0);
-            a.j      = q.col_int(1);
-            a.k      = q.col_int(2);
-            a.theta0 = static_cast<Real>(q.col_dbl(3) * M_PI / 180.0);  // degrees -> radians
-            a.fc     = static_cast<Real>(q.col_dbl(4));
-            out.lig_angles.push_back(a);
-        }
-    }
-    spdlog::info("  Ligand angles: {}", out.lig_angles.size());
-
-    out.build_pair_lookup();
-    out.loaded = true;
+    spdlog::info("  Ligand: {} 1-4 pairs, {} torsions, {} exclusions, {} bonds, {} angles",
+                 out.lig_pairs_14.size(), out.lig_torsions.size(), out.lig_exclusions.size(),
+                 out.lig_bonds.size(), out.lig_angles.size());
     spdlog::info("Ligand DMS loaded successfully.");
 }
 
@@ -314,10 +409,14 @@ void read_receptor_dms(const std::string& dms_path, FFMinData& out) {
     spdlog::info("Reading receptor DMS: {}", dms_path);
     SqliteDB db(dms_path);
 
-    // A receptor built without a force field (bonds + ud2_atom_props only) is enough for
-    // Vina scoring; skip the LJ/charge read as the ligand reader does.
+    // A Vina-only receptor must never leave a previously loaded ligand enabled
+    // for a ligand-only minimization.
+    out.rec_atoms = FFAtomParams();
     if (!table_exists(db.db, "nonbonded_param")) {
-        spdlog::info("  No FF tables (nonbonded_param absent); FF scoring disabled for the receptor");
+        const char* msg = "  Receptor nonbonded_param absent; FF scoring disabled";
+        if (out.loaded) spdlog::warn(msg);
+        else spdlog::info(msg);
+        out.loaded = false;
         return;
     }
 
@@ -737,6 +836,8 @@ void read_ligand_dms_full(const std::string& dms_path,
 
         Real coords_sum[3] = {0};
         while (q.step()) {
+            if (sqlite3_column_int64(q.stmt, 0) != static_cast<sqlite3_int64>(out_flex.charges.size()))
+                throw std::runtime_error("Misaligned ligand ud2_atom_props in " + dms_path);
             Real x = static_cast<Real>(q.col_dbl(1));
             Real y = static_cast<Real>(q.col_dbl(2));
             Real z = static_cast<Real>(q.col_dbl(3));
@@ -753,6 +854,8 @@ void read_ligand_dms_full(const std::string& dms_path,
             coords_sum[2] += z;
         }
         out_flex.natom = static_cast<int>(out_flex.charges.size());
+        if (out_flex.natom != count_particles(db.db))
+            throw std::runtime_error("Incomplete ligand ud2_atom_props in " + dms_path);
         if (out_flex.natom > 0) {
             out_flex.center[0] = coords_sum[0] / out_flex.natom;
             out_flex.center[1] = coords_sum[1] / out_flex.natom;
@@ -1186,6 +1289,7 @@ void read_multi_ligand_dms_full(const std::string& dms_path,
 
     auto boundaries = read_mol_boundaries(db.db);
     spdlog::info("  Found {} ligands in merged DMS", boundaries.size());
+    const bool has_ff_tables = table_exists(db.db, "nonbonded_param");
     int n_ff_unpopulated = 0;  // ligands with FF tables but not every atom parameterised
     const size_t first_ligand = out_flex_list.size();  // the ligands this read appends start here
     check_registered_tables(db.db, true, nullptr, 0);
@@ -1285,7 +1389,11 @@ void read_multi_ligand_dms_full(const std::string& dms_path,
             }
 
             Real coords_sum[3] = {0};
+            if (static_cast<int>(rows.size()) != na)
+                throw std::runtime_error(fmt::format("Incomplete ligand ud2_atom_props for molecule {}", mol_id));
             for (const auto& r : rows) {
+                if (r.id != off + static_cast<int>(flex.charges.size()))
+                    throw std::runtime_error(fmt::format("Misaligned ligand ud2_atom_props for molecule {}", mol_id));
                 Real x = static_cast<Real>(r.x);
                 Real y = static_cast<Real>(r.y);
                 Real z = static_cast<Real>(r.z);
@@ -1535,151 +1643,20 @@ void read_multi_ligand_dms_full(const std::string& dms_path,
         }
 
         // --- 7. Read FF params for this molecule (skip when FF tables absent) ---
-        bool has_ff_tables = table_exists(db.db, "nonbonded_param") &&
-                             table_exists(db.db, "pair_12_6_es_term");
         if (has_ff_tables) {
-            // Per-atom FF params (ligand)
-            {
-                std::string sql =
-                    "SELECT p.id, p.anum, p.charge, p.x, p.y, p.z, np.sigma, np.epsilon "
-                    "FROM particle p "
-                    "JOIN nonbonded_param np ON p.nbtype = np.id "
-                    "WHERE p.id >= " + std::to_string(off) +
-                    " AND p.id < " + std::to_string(off + na) +
-                    " ORDER BY p.id";
-                SqliteStmt q(db.db, sql);
-                while (q.step()) {
-                    ff.lig_atoms.anum.push_back(q.col_int(1));
-                    ff.lig_atoms.charge.push_back(static_cast<Real>(q.col_dbl(2)));
-                    ff.lig_atoms.x.push_back(static_cast<Real>(q.col_dbl(3)));
-                    ff.lig_atoms.y.push_back(static_cast<Real>(q.col_dbl(4)));
-                    ff.lig_atoms.z.push_back(static_cast<Real>(q.col_dbl(5)));
-                    ff.lig_atoms.sigma.push_back(static_cast<Real>(q.col_dbl(6)));
-                    ff.lig_atoms.epsilon.push_back(static_cast<Real>(q.col_dbl(7)));
-                }
-                ff.lig_atoms.natom = static_cast<int>(ff.lig_atoms.anum.size());
-            }
-        }
-        // The FF arrays are index-aligned with the flex atoms: a ligand gets FF data only when
-        // every one of its atoms has nonbonded parameters
-        const bool ff_populated = has_ff_tables && na > 0 && ff.lig_atoms.natom == na;
-        if (has_ff_tables && !ff_populated) {
-            n_ff_unpopulated++;
-            ff = FFMinData();
-        }
-        if (ff_populated) {
-            // 1-4 pairs (pre-scaled, rebased)
-            {
-                std::string sql =
-                    "SELECT t.p0, t.p1, p.aij, p.bij, p.qij "
-                    "FROM pair_12_6_es_term t "
-                    "JOIN pair_12_6_es_param p ON t.param = p.id "
-                    "WHERE t.p0 >= " + std::to_string(off) +
-                    " AND t.p0 < " + std::to_string(off + na) +
-                    " AND t.p1 >= " + std::to_string(off) +
-                    " AND t.p1 < " + std::to_string(off + na);
-                SqliteStmt q(db.db, sql);
-                while (q.step()) {
-                    FFPair14 pair;
-                    pair.i   = q.col_int(0) - off;
-                    pair.j   = q.col_int(1) - off;
-                    pair.aij = static_cast<Real>(q.col_dbl(2));
-                    pair.bij = static_cast<Real>(q.col_dbl(3));
-                    pair.qij = static_cast<Real>(q.col_dbl(4));
-                    ff.lig_pairs_14.push_back(pair);
+            const TableScope scope{off, na, true};
+            read_atom_params(db.db, ff.lig_atoms, scope);
+            if (na <= 0 || ff.lig_atoms.natom != na) {
+                ++n_ff_unpopulated;
+                ff = FFMinData();
+            } else {
+                const auto error = read_ligand_terms(db.db, scope, ff);
+                if (!error.empty()) {
+                    spdlog::warn("  Ligand {} ({}): {}; FF scoring disabled for this ligand",
+                                 mol_id, flex.name, error);
+                    ff = FFMinData();
                 }
             }
-
-            // Torsion parameters (rebased)
-            if (table_exists(db.db, "dihedral_trig_term")) {
-                std::string sql =
-                    "SELECT t.p0, t.p1, t.p2, t.p3, "
-                    "p.phi0, p.fc0, p.fc1, p.fc2, p.fc3, p.fc4, p.fc5, p.fc6 "
-                    "FROM dihedral_trig_term t "
-                    "JOIN dihedral_trig_param p ON t.param = p.id "
-                    "WHERE t.p0 >= " + std::to_string(off) +
-                    " AND t.p0 < " + std::to_string(off + na) +
-                    " AND t.p3 >= " + std::to_string(off) +
-                    " AND t.p3 < " + std::to_string(off + na);
-                SqliteStmt q(db.db, sql);
-                while (q.step()) {
-                    FFTorsion tor;
-                    tor.p0 = q.col_int(0) - off;
-                    tor.p1 = q.col_int(1) - off;
-                    tor.p2 = q.col_int(2) - off;
-                    tor.p3 = q.col_int(3) - off;
-                    tor.phi0 = static_cast<Real>(q.col_dbl(4) * M_PI / 180.0);
-                    for (int k = 0; k < 7; k++) {
-                        tor.fc[k] = static_cast<Real>(q.col_dbl(5 + k));
-                    }
-                    ff.lig_torsions.push_back(tor);
-                }
-            }
-
-            // Exclusions (rebased)
-            if (table_exists(db.db, "exclusion")) {
-                std::string sql =
-                    "SELECT p0, p1 FROM exclusion "
-                    "WHERE p0 >= " + std::to_string(off) +
-                    " AND p0 < " + std::to_string(off + na) +
-                    " AND p1 >= " + std::to_string(off) +
-                    " AND p1 < " + std::to_string(off + na);
-                SqliteStmt q(db.db, sql);
-                while (q.step()) {
-                    FFExclusion ex;
-                    ex.i = q.col_int(0) - off;
-                    ex.j = q.col_int(1) - off;
-                    ff.lig_exclusions.push_back(ex);
-                }
-            }
-
-            // Bond harmonic parameters (rebased; optional)
-            if (table_exists(db.db, "stretch_harm_term")) {
-                std::string sql =
-                    "SELECT t.p0, t.p1, p.r0, p.fc "
-                    "FROM stretch_harm_term t "
-                    "JOIN stretch_harm_param p ON t.param = p.id "
-                    "WHERE t.p0 >= " + std::to_string(off) +
-                    " AND t.p0 < " + std::to_string(off + na) +
-                    " AND t.p1 >= " + std::to_string(off) +
-                    " AND t.p1 < " + std::to_string(off + na);
-                SqliteStmt q(db.db, sql);
-                while (q.step()) {
-                    FFBond b;
-                    b.i  = q.col_int(0) - off;
-                    b.j  = q.col_int(1) - off;
-                    b.r0 = static_cast<Real>(q.col_dbl(2));
-                    b.fc = static_cast<Real>(q.col_dbl(3));
-                    ff.lig_bonds.push_back(b);
-                }
-            }
-
-            // Angle harmonic parameters (rebased; optional)
-            if (table_exists(db.db, "angle_harm_term")) {
-                std::string sql =
-                    "SELECT t.p0, t.p1, t.p2, p.theta0, p.fc "
-                    "FROM angle_harm_term t "
-                    "JOIN angle_harm_param p ON t.param = p.id "
-                    "WHERE t.p0 >= " + std::to_string(off) +
-                    " AND t.p0 < " + std::to_string(off + na) +
-                    " AND t.p1 >= " + std::to_string(off) +
-                    " AND t.p1 < " + std::to_string(off + na) +
-                    " AND t.p2 >= " + std::to_string(off) +
-                    " AND t.p2 < " + std::to_string(off + na);
-                SqliteStmt q(db.db, sql);
-                while (q.step()) {
-                    FFAngle a;
-                    a.i      = q.col_int(0) - off;
-                    a.j      = q.col_int(1) - off;
-                    a.k      = q.col_int(2) - off;
-                    a.theta0 = static_cast<Real>(q.col_dbl(3) * M_PI / 180.0);
-                    a.fc     = static_cast<Real>(q.col_dbl(4));
-                    ff.lig_angles.push_back(a);
-                }
-            }
-
-            ff.build_pair_lookup();
-            ff.loaded = true;
         }
         spdlog::info("    FF: {} atoms, {} 1-4 pairs, {} torsions, {} excl, {} bonds, {} angles",
                       ff.lig_atoms.natom, ff.lig_pairs_14.size(),

@@ -987,3 +987,54 @@ def test_core_runner_imports_without_torch():
             "assert 'torch' not in sys.modules, 'torch imported'; print('ok')")
     result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
     assert result.returncode == 0 and result.stdout.strip() == 'ok', result.stderr[-2000:]
+
+
+@pytest.mark.parametrize("backend", ["binary", "pybind11"])
+def test_cartesian_template_requires_engine_that_reads_core(tmp_path, monkeypatch, backend):
+    import sqlite3
+
+    ligand = str(tmp_path / "template.dms")
+    with sqlite3.connect(ligand) as db:
+        db.execute("CREATE TABLE ud2_template_core (atom_id INTEGER PRIMARY KEY)")
+    cfg = EngineConfig(**{**DEFAULTS, **CASES["free_dms"]}, working_dir=str(tmp_path))
+    cfg.inputs = {**cfg.inputs, "ligand_dms_full": ligand}
+    cfg.constraint_docking = True
+    cfg.ff_minimize_steps = 10
+    calls = []
+    pipeline = types.ModuleType("unidock_engine.api.python.pipeline")
+    pipeline.run_docking_pipeline = lambda **kwargs: calls.append(kwargs)
+    monkeypatch.setitem(sys.modules, pipeline.__name__, pipeline)
+    monkeypatch.setattr(engine_mod, "find_ud2_binary", lambda: "/fake/ud2" if backend == "binary" else None)
+
+    def set_version(version):
+        pipeline.__version__ = version
+        monkeypatch.setattr(engine_mod.subprocess, "run", _fake_ud2_run(calls, [], version=version))
+
+    cartesian = {"Advanced": {"ff_minimize_mode": 1}}
+    set_version("0.4.7")
+    with pytest.raises(RuntimeError, match="mapped template core"):
+        engine_mod.run_engine(cfg, cartesian)
+    assert not calls
+    engine_mod.run_engine(cfg)  # Internal minimization already honors the fixed root.
+    set_version("0.4.8")
+    engine_mod.run_engine(cfg, cartesian)
+    assert len(calls) == 2
+
+
+def test_cartesian_yaml_applies_only_to_selected_cnn_poses(tmp_path, monkeypatch):
+    from unidock_processing.core import runner as runner_mod
+    from unidock_processing.io.yaml import UnidockConfig
+
+    advanced = UnidockConfig.from_dict({
+        "Advanced": {"ff_minimize_mode": "cartesian", "ff_minimize_steps": 500}
+    }).to_protocol_kwargs()
+    options = {key: advanced[key] for key in ("ff_minimize_steps", "ff_minimize_mode")}
+    runner = _runner(tmp_path, monkeypatch, dict(target_center=CENTER_A, **options), {})
+    calls = []
+    monkeypatch.setattr(runner_mod, "run_engine", lambda cfg, blocks: calls.append((cfg, blocks)))
+    runner._run_engine(defer_ff=True)
+    runner._run_engine(selected_poses="selected.sqlite", output_dir=str(tmp_path))
+    (search, search_blocks), (final, final_blocks) = calls
+    assert search.ff_minimize_steps == 0
+    assert "ff_minimize_mode" not in search_blocks.get("Advanced", {})
+    assert (final.task, final.ff_minimize_steps, final_blocks["Advanced"]["ff_minimize_mode"]) == ("score", 500, 1)

@@ -20,6 +20,7 @@ set(common_sources
         score/test_rescore_hbond.cpp
         score/test_score_decomp.cpp
         score/test_gaff2.cpp
+        score/test_ff_cartesian.cpp
         score/test_bias.cpp
         score/test_box_penalty.cpp
         score/test_place_h.cpp

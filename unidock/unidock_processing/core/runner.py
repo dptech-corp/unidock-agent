@@ -94,6 +94,7 @@ class UnidockProtocolRunner(object):
         cnn_rescore: bool = False,
         plugins: Optional[List[Plugin]] = None,
         cnn_ranking: Optional[str] = None,
+        ff_minimize_mode: str | int = "internal",
     ) -> None:
         """*plugins*: configured plugin instances for this run (``Plugin.from_config`` builds them from the YAML
         blocks), each taking the place of the registry's instance of the same name. The template and covalent
@@ -143,6 +144,11 @@ class UnidockProtocolRunner(object):
         self.seed = seed
         self.use_tor_lib = use_tor_lib
         self.decomp = decomp
+        if ff_minimize_mode not in ("internal", "cartesian", 0, 1):
+            raise ValueError("ff_minimize_mode must be internal (0) or cartesian (1)")
+        if ff_minimize_steps < 0:
+            raise ValueError("ff_minimize_steps must be nonnegative")
+        self.ff_minimize_mode = int(ff_minimize_mode in ("cartesian", 1))
         self.ff_minimize_steps = ff_minimize_steps
         self.cluster_atom_indices_list = cluster_atom_indices_list
         self.cnn_rescore = cnn_rescore
@@ -435,6 +441,8 @@ with open("{atom_info_json_path}", "w") as f:
                         continue
                     if Descriptors.NumRadicalElectrons(mol) > 0:
                         continue
+                    for plugin in self.plugins:
+                        mol = plugin.ligand_for_dms(mol)
                     mol_name = f'MOL_{len(ligand_items)}'
                     temp_sdf = os.path.join(
                         self.working_dir_name, f'_dms_input_{mol_name}.sdf'
@@ -455,7 +463,7 @@ with open("{atom_info_json_path}", "w") as f:
                     writer.write(mol)
                     writer.close()
                     dms_result = build_ligand_dms_from_sdf(
-                        temp_sdf, self.working_dir_name
+                        temp_sdf, self.working_dir_name, cartesian=bool(self.ff_minimize_mode)
                     )
                 if dms_result:
                     self.ligand_dms_dict[mol_name] = dms_result
@@ -667,6 +675,7 @@ with open("{atom_info_json_path}", "w") as f:
                         lig_data['root_atoms'],
                         molecule_name=lig_names[0],
                         rdkit_mol=rdkit_mol,
+                        template_core_atoms=lig_data.get('template_core_atoms'),
                     )
                     self.enriched_ligand_dms = enriched_path
                     logger.info("Enriched ligand DMS: %s", enriched_path)
@@ -763,6 +772,8 @@ with open("{atom_info_json_path}", "w") as f:
             extra_blocks.update(plugin.yaml_block())
         cfg.update(self._search_policy())
 
+        if self.ff_minimize_mode and cfg.ff_minimize_steps and not defer_ff:
+            extra_blocks.setdefault("Advanced", {})["ff_minimize_mode"] = self.ff_minimize_mode
         if defer_ff:
             cfg.ff_minimize_steps = 0
             advanced = extra_blocks.get("Advanced", {})

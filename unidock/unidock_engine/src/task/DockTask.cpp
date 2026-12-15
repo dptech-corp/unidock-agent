@@ -4,6 +4,7 @@
 
 #include <spdlog/spdlog.h>
 #include <algorithm>  // 为std::sort
+#include <cmath>
 #include <numeric>  // 为std::iota
 #include <cstdlib>  // std::getenv
 #include <map>
@@ -567,13 +568,18 @@ void DockTask::score_final_ff_poses(){
                 FlexPose energies{};
                 score(&energies, pose.coords, udfix_mol, mol, dock_param.box, type_props,
                       dock_param.angular_hbond, &h_topo, &udfix_mol.rec_donor_h);
+                // Even a failed first pose keeps its rank and supplies the intra reference
+                // for the other selected poses. Only usable results get a relaxed affinity.
                 if (rank == 0) top_intra = energies.center[0];
-                const Real total = energies.center[0] + energies.center[1] + energies.center[2];
                 auto& diag = pose_diag[i][rank];
-                diag.opt_ff_affinity = SF.vina_conf_indep(total - top_intra, mol.torsions.size() + mol.ff_only_torsions.size());
-                diag.has_opt_ff_affinity = true;
+                if (dock_param.ff_minimize_mode != FFMIN_CARTESIAN || diag.ff_minimize.optimized()) {
+                    const Real total = energies.center[0] + energies.center[1] + energies.center[2];
+                    diag.opt_ff_affinity = SF.vina_conf_indep(total - top_intra,
+                                                             mol.torsions.size() + mol.ff_only_torsions.size());
+                    diag.has_opt_ff_affinity = std::isfinite(diag.opt_ff_affinity);
+                }
             }
-            auto terms = score_decomp_ff(&pose, ff);
+            auto terms = score_decomp_ff(&pose, ff, dock_param.ff_minimize_mode);
             std::array<Real, 3> sums{};
             for (const auto& atom : terms) {
                 sums[0] += atom.total;

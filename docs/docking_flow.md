@@ -965,8 +965,10 @@ have legitimately high initial energies that need optimizing down).
   CNN-selected SDF coordinates back to the engine using the same enriched DMS topology.
   `num_pose` caps the poses minimized per ligand. Their selected order is preserved.
 - `vina_affinity_score` records the original affinity. `opt_ff_vina_affinity_score` scores the written
-  coordinates with the same affinity weights. Its intramolecular reference is the first optimized
-  pose for that ligand. Ligands skipped by FF have only the original affinity.
+  coordinates with the same affinity weights. The intramolecular reference is the first selected
+  pose for that ligand after the FF stage, even if that pose could not move. A skipped ligand
+  or a failed first Cartesian step retains only the original affinity. A pose already at
+  convergence has both scores, even with zero accepted steps.
 - CUDA builds minimize the selected poses in parallel. Both
   internal and Cartesian BFGS use the full FF receptor and a 12 Å nonbonded cutoff.
   CPU builds run the host BFGS implementation.
@@ -975,6 +977,47 @@ have legitimately high initial energies that need optimizing down).
 - **Modes** (`ff_minimize_mode`): `0` internal (default) / `1` Cartesian, which needs
   `stretch_harm` and `angle_harm` tables in the ligand DMS; without them the ligand's poses
   are left unminimized
+- Missing, empty or incomplete receptor nonbonded parameters disable complex FF scoring and
+  minimization. The reader checks each ligand against its covalent graph, including parameter
+  references, harmonic coverage, exclusions, 1–4 pairs and proper torsions. If any check fails,
+  FF is disabled for that ligand. Valid neighbors in a merged file can still be minimized.
+
+- For Cartesian minimization, set `Advanced.ff_minimize_mode` to `cartesian` and
+  `Advanced.ff_minimize_steps` to a positive limit in the docking YAML. SDF preparation
+  writes the GAFF2 bond and angle terms. Cartesian minimization and FF energy reporting
+  apply the same quintic switch to intermolecular LJ and Coulomb terms from 10 to 12 Å.
+- Template preparation writes the placed coordinates and the plugin's core atom IDs to
+  the working DMS. In static-root docking, Cartesian FF fixes those atoms at their
+  **pre-FF** positions. Template alignment can already have displaced them from the
+  reference during restrained MMFF preparation. Unmapped atoms, including hydrogens
+  in the same root fragment, remain mobile unless explicitly constrained.
+  Explicit `constrained_atom_indices` in the Python binding follow the input ligand
+  through batch sorting and add to the core mask.
+- Use `ud2` 0.4.8 or newer for Cartesian FF with a template. Regenerate older enriched
+  DMS files through template preparation to include `ud2_template_core`. The engine
+  cannot infer which atoms were mapped from the rigid root alone.
+- The Cartesian line search tries up to 24 step lengths, stops when the coordinates
+  round back to the current pose and checks the actual displacement after bond
+  projection. A failed BFGS direction can be retried with a scaled negative gradient.
+  At a box face, the minimizer uses the minimum-norm subgradient of the linear
+  penalty. The box remains soft, so a sufficiently strong force can move an atom outside.
+- Cartesian minimization computes valence angles with atan2 and a plane normal to avoid
+  cancellation near 180°. Exactly collinear atoms have no preferred bending plane.
+  Both backends recheck apparent convergence and exhausted, geometrically feasible
+  steepest-descent searches using double precision for the individual potentials. If a
+  BFGS direction fails below 0.5 kcal/mol/Å, the solver retries it in double precision
+  before resetting the inverse Hessian. The CUDA continuation retains the pose, inverse
+  Hessian and remaining iteration budget on device.
+  The convergence threshold remains 0.1 kcal/mol/Å.
+- Each accepted Cartesian trial keeps bonds with at least one mobile atom within 20% of
+  their equilibrium lengths. A bond between two frozen atoms retains its input length and
+  does not block motion elsewhere.
+- Each attempted Cartesian pose reports its stopping reason in `ff_minimize_status`, its
+  accepted step count in `ff_minimize_steps` and its final mobile gradient norm in
+  `ff_minimize_gradient_norm` (kcal/mol/Å, omitted when nonfinite). Check for
+  `gradient converged` when filtering for convergence. A finite pose with accepted steps
+  can have an optimized affinity even if it stopped at a step or bond limit or the line
+  search stalled. The CNN output preserves these diagnostics for the same selected rank.
 
 **Data source:** All FF parameters are read from the DMS file.
 The C++ engine populates an `FFMinData` struct:
@@ -1001,6 +1044,7 @@ FFMinData {
 | Exclusions | `exclusion` | `p0`, `p1` |
 | Bonds (if present) | `stretch_harm_term` + `stretch_harm_param` | `p0`, `p1`, `r0`, `fc` |
 | Angles (if present) | `angle_harm_term` + `angle_harm_param` | `p0..p2`, `theta0`, `fc` |
+| Template core (optional) | `ud2_template_core` | `atom_id` in the DMS particle order |
 
 The CPU evaluator in `score_ff_cpu.cpp` and the CUDA evaluator in `ff_minimize.cu` compute the following energy terms.
 

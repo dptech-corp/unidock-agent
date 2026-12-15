@@ -42,3 +42,29 @@ def test_selected_coordinates_and_ranks_survive_batch_reordering(tmp_path):
     with pytest.raises(RuntimeError, match="0 of 3"):
         minimize_selected_sdf(chosen, final, tmp_path, lambda **kwargs: None)
     assert final.read_bytes() == previous
+
+
+def test_cartesian_status_follows_selected_rank_and_clears_old_values(tmp_path):
+    selected = tmp_path / 'selected.sdf'
+    final = tmp_path / 'final.sdf'
+    stale = dict(ff_minimize_status='stale', ff_minimize_steps=99, ff_minimize_gradient_norm=99,
+                 opt_ff_vina_affinity_score='stale')
+    selected.write_text(record('A', 1, ud2_pose_index=7, ud2_cnn_rank=0, vina_affinity_score=-3, **stale)
+                        + record('A', 2, ud2_pose_index=1, ud2_cnn_rank=1, vina_affinity_score=-4, **stale))
+
+    def engine(selected_poses, output_dir):
+        Path(output_dir, 'poses.sdf').write_text(
+            record('A', 3, ud2_pose_index=1, vina_affinity_score=100, opt_ff_vina_affinity_score=-5,
+                   ff_minimize_status='step limit', ff_minimize_steps=20, ff_minimize_gradient_norm=1.25)
+            + record('A', 1, ud2_pose_index=0, vina_affinity_score=101,
+                     ff_minimize_status='nonfinite energy or gradient', ff_minimize_steps=0))
+
+    minimize_selected_sdf(selected, final, tmp_path, engine)
+    failed, success = list(iter_records(final))
+    assert failed[1] == dict(ud2_pose_index='7', ud2_cnn_rank='0', vina_affinity_score='-3',
+                             ff_minimize_status='nonfinite energy or gradient', ff_minimize_steps='0')
+    assert success[1] == dict(ud2_pose_index='1', ud2_cnn_rank='1', vina_affinity_score='-4',
+                              ff_minimize_status='step limit', ff_minimize_steps='20',
+                              ff_minimize_gradient_norm='1.25', opt_ff_vina_affinity_score='-5')
+    assert [failed[2][0][0], success[2][0][0]] == [1., 3.]
+    assert final.read_text().count('<ff_minimize_status>') == 2

@@ -109,6 +109,18 @@ TEST_CASE("CUDA force-field energy, gradients and constrained minimization", "[c
         mode = FFMIN_CARTESIAN;
         frozen = {0, 2, 4};
     }
+    SECTION("finite Cartesian clash relaxes with intact ligand geometry") {
+        audit = false;
+        mode = FFMIN_CARTESIAN;
+        ff.rec_atoms.natom = 1;
+        ff.rec_atoms.x = {mol.coords[0] + Real(.9)};
+        ff.rec_atoms.y = {mol.coords[1]};
+        ff.rec_atoms.z = {mol.coords[2]};
+        ff.rec_atoms.charge = {0};
+        ff.rec_atoms.sigma = {Real(3.5)};
+        ff.rec_atoms.epsilon = {Real(.15)};
+        ff.rec_atoms.anum = {6};
+    }
     SECTION("Cartesian clash rolls back the input pose") {
         audit = false;
         clash = true;
@@ -161,13 +173,13 @@ TEST_CASE("CUDA force-field energy, gradients and constrained minimization", "[c
     FlexPose start = pose;
     start.coords = original.data();
     std::vector<Real> cpu(xyz.size());
-    Real before = cal_e_f_ff_cpu(&start, topo, receptor, ff, cpu.data());
+    Real before = cal_e_f_ff_cpu(&start, topo, receptor, ff, cpu.data(), mode);
     CHECK(std::abs(before - jobs[0].initial_energy) < 0.003 + 0.00005 * std::abs(before));
     REQUIRE(gradients.at(0).size() == cpu.size());
     for (size_t k = 0; k < cpu.size(); k++)
         REQUIRE(std::abs(cpu[k] - gradients[0][k]) < 0.003 + 0.00015 * std::abs(cpu[k]));
 
-    Real after = cal_e_f_ff_cpu(&pose, topo, receptor, ff, cpu.data());
+    Real after = cal_e_f_ff_cpu(&pose, topo, receptor, ff, cpu.data(), mode);
     CHECK(std::abs(after - pose.energy) < 0.004 + 0.00008 * std::abs(after));
     if (compare_step) {
         REQUIRE(mol.ff_only_torsions.empty());
@@ -201,4 +213,39 @@ TEST_CASE("CUDA force-field energy, gradients and constrained minimization", "[c
     for (int a : frozen)
         for (int k = 0; k < 3; k++)
             CHECK(xyz[3 * a + k] == original[3 * a + k]);
+}
+
+TEST_CASE("CUDA resolves a near-linear bend and handles exact collinearity", "[cuda_ff]") {
+    DockParam config;
+    config.box.x_lo = config.box.y_lo = config.box.z_lo = -10;
+    config.box.x_hi = config.box.y_hi = config.box.z_hi = 10;
+    init_constants_cpu(config, AtomTypeProps{});
+    init_constants(config, AtomTypeProps{});
+    UDFlexMol mol;
+    FFMinData ff;
+    ff.loaded = true;
+    ff.lig_atoms.natom = mol.natom = 3;
+    ff.lig_atoms.sigma.assign(3, 1);
+    ff.lig_atoms.epsilon.assign(3, 0);
+    ff.lig_atoms.charge.assign(3, 0);
+    ff.pair_type.assign(3, FF_PAIR_EXCLUDE);
+    const Real theta0 = Real(178.66 * M_PI / 180);
+    const Real fc = Real(57.42);
+    ff.lig_angles = {{0, 1, 2, theta0, fc}};
+    Real bent[] = {-1.4656f, 0, 0, 0, 0, 0, 1.1619f, 1e-6f, 0};
+    Real straight[] = {-1.1f, -0.2f, -0.3f, 0, 0, 0, 1.1f, 0.2f, 0.3f};
+    FlexPose first{}, second{};
+    first.coords = bent;
+    second.coords = straight;
+    std::vector<FFCudaPose> jobs{{0, &first}, {0, &second}};
+    std::vector<std::vector<Real>> grad;
+    minimize_ff_cuda({{&ff, &mol, {0, 1}}}, jobs, FFMIN_CARTESIAN, 1, &grad);
+
+    const double x = 1.1619, y = 1e-6;
+    const double delta = M_PI - std::atan(y / x) - theta0;
+    CHECK(grad.at(0).at(7) == Catch::Approx(-2 * fc * delta * x / (x * x + y * y)).margin(5e-5));
+    CHECK(bent[7] > 0.01f);
+    for (Real g : grad.at(1))
+        CHECK(g == 0);
+    CHECK(jobs[1].rmsd == 0);
 }

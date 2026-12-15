@@ -14,6 +14,7 @@ struct FFCudaPose {
     FlexPose* pose;
     Real initial_energy = 0;
     Real rmsd = 0;
+    FFMinimizeResult result{};
 };
 
 void minimize_ff_cuda(const std::vector<FFCudaLigand>& ligands, std::vector<FFCudaPose>& poses,

@@ -325,7 +325,7 @@ TEST_CASE("cal_e_grad_cartesian_cpu energy matches cal_e_f_ff_cpu", "[ff_minimiz
     std::vector<Real> aux_f(dim, 0.0f);
     std::vector<Real> grad(dim, 0.0f);
 
-    Real E_ff  = cal_e_f_ff_cpu(&fix.pose, fix.topo, fix.fix_mol, fix.ff, aux_f.data());
+    Real E_ff  = cal_e_f_ff_cpu(&fix.pose, fix.topo, fix.fix_mol, fix.ff, aux_f.data(), FFMIN_CARTESIAN);
     Real E_cart = cal_e_grad_cartesian_cpu(&fix.pose, fix.topo, fix.fix_mol, fix.ff,
                                             grad.data(), aux_f.data());
 

@@ -81,9 +81,8 @@ struct FFMinData {
     std::vector<FFExclusion> lig_exclusions; // ligand 1-2/1-3 exclusions
     std::vector<FFBond>  lig_bonds;          // ligand harmonic bond params
     std::vector<FFAngle> lig_angles;         // ligand harmonic angle params
-    // Set by read_ligand_dms when every ligand atom has nonbonded parameters and cleared by it
-    // otherwise; cleared by read_receptor_dms when the receptor's nonbonded_param table is empty
-    // or partial.
+    // Set only after the ligand parameters and topology pass validation.
+    // A receptor without full nonbonded coverage clears this flag.
     bool loaded = false;
 
     // Precomputed triangular lookup: pair_type[tri(i,j)] for i > j.
@@ -116,17 +115,16 @@ struct FFMinData {
 
 /// Read ligand force field parameters from a DMS file.
 /// Populates lig_atoms, lig_pairs_14, lig_torsions, lig_exclusions, lig_bonds, lig_angles and
-/// sets loaded, but only when every particle has nonbonded parameters. Otherwise the ligand FF
-/// data is cleared, loaded = false, and one line is logged: info for an absent or empty
-/// nonbonded_param table (Vina-only DMS), a warning for a partial one (info with
-/// warn_unpopulated = false).
+/// sets loaded only for a complete ligand FF. Internal-coordinate inputs can omit both
+/// harmonic tables. Missing or invalid parameters clear the ligand FF without affecting Vina.
+/// An absent or empty nonbonded_param table is logged at info level, incomplete parameters
+/// at warning level (info with warn_unpopulated = false).
 void read_ligand_dms(const std::string& dms_path, FFMinData& out, bool warn_unpopulated = true);
 
 /// Read receptor force field parameters from a DMS file.
-/// Populates rec_atoms only (receptor is rigid, no bonded terms needed). When the nonbonded_param
-/// table is absent, nothing is read and loaded is left as it is. When it exists but does not cover
-/// every particle (empty or partial), rec_atoms stays empty and loaded is cleared (FF scoring
-/// needs both sides); that is a warning only if a ligand FF was loaded.
+/// Populates rec_atoms only (receptor is rigid, no bonded terms needed). An absent, empty or
+/// partial nonbonded_param table clears rec_atoms and loaded. A warning is issued only when
+/// a ligand FF was waiting for a parameterized receptor.
 void read_receptor_dms(const std::string& dms_path, FFMinData& out);
 
 

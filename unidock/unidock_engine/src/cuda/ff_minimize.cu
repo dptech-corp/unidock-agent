@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstring>
 #include <numeric>
+#include <type_traits>
+#include <spdlog/spdlog.h>
 #include "bfgs.cuh"
 #include "cpu/common_cpu.h"
 #include "score/ff_geometry.h"
@@ -183,19 +185,22 @@ Ligand pack_ligand(Packing& pack, const FFCudaLigand& in) {
             pack.add(rotated),   pack.add(inds)};
 }
 
-__device__ Real evaluate_term(const Term& t, const Real* xyz, TermValue& result) {
+template <bool Cartesian, class T>
+__device__ T evaluate_term(const Term& t, const Real* xyz, TermValue& result) {
     result = {};
     const Real* a = xyz + 3 * t.atom[0];
     const Real* b = xyz + 3 * t.atom[1];
-    Real ab[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, deriv;
+    T ab[3] = {T(b[0]) - a[0], T(b[1]) - a[1], T(b[2]) - a[2]}, deriv;
     if (t.kind == Stretch || t.kind == Pair14) {
-        Real r = cal_norm(ab);
+        T r = sqrt(ff_dot3(ab, ab));
         if (t.kind == Stretch && r < EPSILON_FF)
             return 0;
         if (t.kind == Pair14)
-            r = fmax(r, FF_MIN_DIST);
-        Real e = t.kind == Stretch ? ff_bond(r, t.param[0], t.param[1], &deriv)
+            r = fmax(r, T(FF_MIN_DIST));
+        T e = t.kind == Stretch ? ff_bond(r, t.param[0], t.param[1], &deriv)
                                    : ff_pair14(r, t.param[0], t.param[1], t.param[2], &deriv);
+        if (Cartesian && t.kind == Pair14 && dot_product(ab, ab) < FF_MIN_DIST * FF_MIN_DIST)
+            deriv = 0;
         for (int k = 0; k < 3; k++) {
             result.gradient[0][k] = -deriv / r * ab[k];
             result.gradient[1][k] = -result.gradient[0][k];
@@ -204,41 +209,41 @@ __device__ Real evaluate_term(const Term& t, const Real* xyz, TermValue& result)
     }
     const Real* c = xyz + 3 * t.atom[2];
     auto& g = result.gradient;
-    if (t.kind == Bend) {
-        Real bc[3] = {c[0] - b[0], c[1] - b[1], c[2] - b[2]};
-        Real la = cal_norm(ab), lc = cal_norm(bc);
-        if (la < EPSILON_FF || lc < EPSILON_FF)
-            return 0;
-        Real cosine = -dot_product(ab, bc) / (la * lc);
-        Real e = ff_angle(acos(fmax(Real(-1), fmin(Real(1), cosine))), t.param[0], t.param[1], &deriv);
-        distribute_angle_forces(a, b, c, deriv, g[0], g[1], g[2]);
-        return e;
-    }
+    if (t.kind == Bend)
+        return ff_angle_term<T>(a, b, c, t.param[0], t.param[1], g[0], g[1], g[2]);
     const Real* d = xyz + 3 * t.atom[3];
-    Real e = ff_torsion(compute_dihedral_angle(a, b, c, d), t.param[0], t.param + 1, &deriv);
+    T e = ff_torsion(compute_dihedral_angle<T>(a, b, c, d), t.param[0], t.param + 1, &deriv);
     distribute_dihedral_forces(a, b, c, d, deriv, g[0], g[1], g[2], g[3]);
     return e;
 }
 
-__device__ Real pair_energy(const Real* x, const Real* y, const Atom& a, const Atom& b, bool receptor,
+template <bool Cartesian, class T>
+__device__ T pair_energy(const Real* x, const Real* y, const Atom& a, const Atom& b, bool receptor,
                             Real* gradient) {
-    Real delta[3] = {y[0] - x[0], y[1] - x[1], y[2] - x[2]};
-    Real r2 = dot_product(delta, delta);
+    T delta[3] = {T(y[0]) - x[0], T(y[1]) - x[1], T(y[2]) - x[2]};
+    T r2 = ff_dot3(delta, delta);
     if (receptor && r2 >= FF_CUTOFF_SQ)
         return 0;
-    Real r = fmax(sqrt(r2), FF_MIN_DIST), dl, dc;
-    Real e = ff_lj(r, (a.sigma + b.sigma) * Real(.5), sqrt(a.epsilon * b.epsilon), &dl);
+    T r = fmax(sqrt(r2), T(FF_MIN_DIST)), dl, dc;
+    T e = ff_lj(r, (a.sigma + b.sigma) * Real(.5), sqrt(a.epsilon * b.epsilon), &dl);
     e += ff_coulomb(r, a.charge, b.charge, &dc);
+    T deriv = dl + dc;
+    if (Cartesian && receptor) {
+        auto sw = ff_receptor_switch(r);
+        deriv = sw.weight * deriv + sw.derivative * e;
+        e *= sw.weight;
+    }
+    if (Cartesian && r2 < FF_MIN_DIST * FF_MIN_DIST) deriv = 0;
     for (int k = 0; k < 3; k++)
-        gradient[k] -= (dl + dc) / r * delta[k];
+        gradient[k] -= deriv / r * delta[k];
     return e;
 }
 
-template <class Op> __device__ Real reduce_block(Real x, Op op) {
-    using Reduction = cub::BlockReduce<Real, threads>;
+template <class T, class Op> __device__ T reduce_block(T x, Op op) {
+    using Reduction = cub::BlockReduce<T, threads>;
     __shared__ typename Reduction::TempStorage mem;
-    __shared__ Real result;
-    Real total = Reduction(mem).Reduce(x, op);
+    __shared__ T result;
+    T total = Reduction(mem).Reduce(x, op);
     if (!threadIdx.x)
         result = total;
     __syncthreads();
@@ -249,12 +254,15 @@ template <class Op> __device__ Real reduce_block(Real x, Op op) {
 
 // Each warp owns an atom's Cartesian gradient. Bonded interactions are
 // evaluated once and gathered in input order, avoiding shared force atomics.
-__device__ Real evaluate(const unsigned char* data, const Ligand& l, const Cells& cells, const Real* xyz,
+template <bool Cartesian> using Energy = std::conditional_t<Cartesian, double, Real>;
+
+template <bool Cartesian, class T = Real>
+__device__ Energy<Cartesian> evaluate(const unsigned char* data, const Ligand& l, const Cells& cells, const Real* xyz,
                          Real* gradient, TermValue* term_values) {
     cg::thread_block_tile<32> tile = cg::tiled_partition<32>(cg::this_thread_block());
-    Real e = 0;
+    Energy<Cartesian> e = 0;
     for (int j = threadIdx.x; j < l.terms.count; j += threads)
-        e += evaluate_term(l.terms.at(data)[j], xyz, term_values[j]);
+        e += evaluate_term<Cartesian, T>(l.terms.at(data)[j], xyz, term_values[j]);
     __syncthreads();
     const int lane = tile.thread_rank();
     for (int i = threadIdx.x / 32; i < l.atoms.count; i += threads / 32) {
@@ -267,7 +275,7 @@ __device__ Real evaluate(const unsigned char* data, const Ligand& l, const Cells
             int hi = max(j, i), lo = min(j, i);
             if (l.pairs.at(data)[size_t(hi) * (hi - 1) / 2 + lo] != FF_PAIR_NORMAL)
                 continue;
-            Real pair = pair_energy(p, xyz + 3 * j, atom, l.atoms.at(data)[j], false, g);
+            T pair = pair_energy<Cartesian, T>(p, xyz + 3 * j, atom, l.atoms.at(data)[j], false, g);
             if (j > i)
                 e += pair;
         }
@@ -286,7 +294,7 @@ __device__ Real evaluate(const unsigned char* data, const Ligand& l, const Cells
                 int base = (x * cells.shape[1] + y) * cells.shape[2];
                 for (int j = start[base + z0] + lane; j < start[base + z1 + 1]; j += 32) {
                     const auto& rec = cells.atoms.at(data)[j];
-                    e += pair_energy(p, rec.xyz, atom, rec.param, true, g);
+                    e += pair_energy<Cartesian, T>(p, rec.xyz, atom, rec.param, true, g);
                 }
             }
         for (int k = 0; k < 3; k++)
@@ -306,7 +314,7 @@ __device__ Real evaluate(const unsigned char* data, const Ligand& l, const Cells
                 gradient[3 * i + k] = g[k];
         }
     }
-    return reduce_block(e, cg::plus<Real>());
+    return reduce_block(e, cg::plus<Energy<Cartesian>>());
 }
 
 struct Job {
@@ -314,14 +322,29 @@ struct Job {
     size_t input, work, term_offset;
     FlexPose original, current, trial;
     Real initial_energy;
+    CartesianStop stop;
+    int accepted;
+    Real gradient_norm;
+    // Cartesian continuation reuses the device-side pose, Hessian and budget.
+    int resume_step = -1;
+    Real resume_scale;
+    bool resume_restart;
 };
+
+__device__ FFBoxAxis ff_box_axis(int axis, Real slope) {
+    if (axis == 0)
+        return {BOX_X_LO, BOX_X_HI, slope};
+    if (axis == 1)
+        return {BOX_Y_LO, BOX_Y_HI, slope};
+    return {BOX_Z_LO, BOX_Z_HI, slope};
+}
 
 template <bool Cartesian>
 __device__ void project(const Ligand& l, const unsigned char* data, const FlexTopo& topo,
-                        const FlexPose& pose, const Real* f, Real* g) {
+                        const FlexPose& pose, const Real* f, Real* g, Real slope) {
     if constexpr (Cartesian) {
         for (int k = threadIdx.x; k < 3 * topo.natom; k += threads)
-            g[k * STRIDE_G] = l.frozen.at(data)[k / 3] ? 0 : f[k];
+            g[k * STRIDE_G] = l.frozen.at(data)[k / 3] ? 0 : ff_box_axis(k % 3, slope).gradient(pose.coords[k], f[k]);
     } else {
         cg::thread_block_tile<32> tile = cg::tiled_partition<32>(cg::this_thread_block());
         if (threadIdx.x < 32)
@@ -334,7 +357,8 @@ __device__ bool bond_drift(const Ligand& l, const unsigned char* data, const Rea
     bool bad = false;
     for (int j = threadIdx.x; j < l.terms.count; j += threads) {
         const Term& t = l.terms.at(data)[j];
-        if (t.kind != Stretch || t.param[0] <= 1e-6f)
+        if (t.kind != Stretch || t.param[0] <= 1e-6f ||
+            (l.frozen.at(data)[t.atom[0]] && l.frozen.at(data)[t.atom[1]]))
             continue;
         Real v[3];
         for (int k = 0; k < 3; k++)
@@ -344,10 +368,12 @@ __device__ bool bond_drift(const Ligand& l, const unsigned char* data, const Rea
     return __syncthreads_or(bad);
 }
 
-template <bool Cartesian>
+template <bool Cartesian, bool Precise = false>
 __global__ void minimize_kernel(const unsigned char* data, Cells cells, const Ligand* ligands, Job* jobs,
                                 Real* io, Real* workspace, TermValue* terms, int steps, Real* initial_grad) {
     Job& j = jobs[blockIdx.x];
+    if (Precise && j.resume_step < 0) return;
+    using Scalar = std::conditional_t<Precise, double, Real>;
     const Ligand& l = ligands[j.ligand];
     FlexTopo topo{};
     topo.natom = l.atoms.count;
@@ -373,47 +399,58 @@ __global__ void minimize_kernel(const unsigned char* data, Cells cells, const Li
     Real* tmp = v + BV_MHY;
     FlexPose& cur = j.current;
     FlexPose& trial = j.trial;
-    if (!threadIdx.x) {
-        j.original.coords = io + j.input;
-        j.original.dihedrals = j.original.coords + xyz;
-        cur = j.original;
-        cur.coords = w;
-        cur.dihedrals = w + xyz;
-        trial = j.original;
-        trial.coords = w + len;
-        trial.dihedrals = w + len + xyz;
+    if constexpr (!Precise) {
+        if (!threadIdx.x) {
+            j.original.coords = io + j.input;
+            j.original.dihedrals = j.original.coords + xyz;
+            cur = j.original;
+            cur.coords = w;
+            cur.dihedrals = w + xyz;
+            trial = j.original;
+            trial.coords = w + len;
+            trial.dihedrals = w + len + xyz;
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < len; i += threads)
+            w[i] = io[j.input + i];
+        for (size_t i = threadIdx.x; i < size_t(STRIDE_G) * dim; i += threads)
+            v[i] = 0;
+        __syncthreads();
     }
-    __syncthreads();
-    for (int i = threadIdx.x; i < len; i += threads)
-        w[i] = io[j.input + i];
-    for (size_t i = threadIdx.x; i < size_t(STRIDE_G) * dim; i += threads)
-        v[i] = 0;
-    __syncthreads();
 
-    Real e = evaluate(data, l, cells, cur.coords, f, terms + j.term_offset);
-    const Real original_e = e;
-    if (!threadIdx.x)
-        j.initial_energy = e;
-    if (initial_grad)
-        for (int i = threadIdx.x; i < xyz; i += threads)
-            initial_grad[j.input + i] = f[i];
-    project<Cartesian>(l, data, topo, cur, f, g);
-    __shared__ Real pg, gg, scale;
-    if (threadIdx.x < 32) {
-        Real norm = g_dot_product_warp(tile, g, g, dim);
-        if (!threadIdx.x)
-            scale = Cartesian ? Real(.05) / fmax(sqrt(norm / xyz), Real(1e-6)) : Real(1);
+    Energy<Cartesian> e = evaluate<Cartesian, Scalar>(data, l, cells, cur.coords, f, terms + j.term_offset);
+    const auto original_e = e;
+    if constexpr (!Precise) {
+        if (!threadIdx.x) j.initial_energy = e;
+        if (initial_grad)
+            for (int i = threadIdx.x; i < xyz; i += threads)
+                initial_grad[j.input + i] = f[i];
     }
-    for (size_t k = threadIdx.x; k < nh; k += threads)
-        h[k] = 0;
-    __syncthreads();
-    for (int k = threadIdx.x; k < dim; k += threads)
-        h[tri_mat_index(k, k)] = scale;
-    __syncthreads();
+    project<Cartesian>(l, data, topo, cur, f, g, cells.box_penalty_slope);
+    __shared__ Real pg, gg, scale;
+    if constexpr (Precise) {
+        if (!threadIdx.x) scale = j.resume_scale;
+        __syncthreads();
+    } else {
+        if (threadIdx.x < 32) {
+            Real norm = g_dot_product_warp(tile, g, g, dim);
+            if (!threadIdx.x)
+                scale = Cartesian ? Real(.05) / fmax(sqrt(norm / xyz), Real(1e-6)) : Real(1);
+        }
+        for (size_t k = threadIdx.x; k < nh; k += threads)
+            h[k] = 0;
+        __syncthreads();
+        for (int k = threadIdx.x; k < dim; k += threads)
+            h[tri_mat_index(k, k)] = scale;
+        __syncthreads();
+    }
 
     bool restore = false;
-    int rejects = 0;
-    for (int step = 0; step < steps; step++) {
+    const bool project_bonds = Cartesian && !bond_drift(l, data, j.original.coords);
+    int accepted = Precise ? j.accepted : 0;
+    bool restarted = Precise && j.resume_restart;
+    CartesianStop stop = CartesianStop::step_limit;
+    for (int step = Precise ? j.resume_step : 0; step < steps; step++) {
         if (threadIdx.x < 32) {
             minus_mat_vec_product_warp(tile, p, h, g, dim);
             Real prod = g_dot_product_warp(tile, p, g, dim);
@@ -425,66 +462,168 @@ __global__ void minimize_kernel(const unsigned char* data, Cells cells, const Li
         }
         __syncthreads();
         Real alpha = 1;
+        bool steepest = step == 0;
         if constexpr (Cartesian) {
-            Real largest = 0;
-            bool invalid = false;
-            for (int k = threadIdx.x; k < dim; k += threads) {
-                largest = fmax(largest, fabs(p[k * STRIDE_G]));
-                invalid |= !isfinite(g[k * STRIDE_G]) || fabs(g[k * STRIDE_G]) > 1e6f;
+            // Keep double arithmetic out of the main kernel's register footprint.
+            // Resume this same iteration with a new energy and gradient in double.
+            if (!Precise && gg < FF_CONVERGED_GRAD_SQ && isfinite(e)) {
+                if (!threadIdx.x) {
+                    j.resume_step = step;
+                    j.resume_scale = scale;
+                    j.resume_restart = restarted;
+                    j.accepted = accepted;
+                }
+                return;
             }
-            if (__syncthreads_or(invalid)) {
-                restore = true;
+            if (!isfinite(gg) || !isfinite(e)) {
+                stop = CartesianStop::nonfinite;
                 break;
             }
+            if (gg < FF_CONVERGED_GRAD_SQ) {
+                stop = CartesianStop::gradient;
+                break;
+            }
+            // A severe initial clash can make the diagonal scale orders of magnitude
+            // too small once it relaxes. Reinitialize after a hundredfold gradient drop.
+            const bool clash_relaxed = scale < Real(1e-4) && scale * sqrt(gg / dim) < Real(.0005);
+            if (restarted || clash_relaxed || !isfinite(pg) || pg >= 0) {
+                // Retry from the last accepted point with a scaled identity inverse Hessian.
+                steepest = true;
+                const Real diag = Real(.05) / sqrt(gg / dim);
+                for (size_t k = threadIdx.x; k < nh; k += threads)
+                    h[k] = 0;
+                __syncthreads();
+                for (int k = threadIdx.x; k < dim; k += threads) {
+                    h[tri_mat_index(k, k)] = diag;
+                    p[k * STRIDE_G] = -diag * g[k * STRIDE_G];
+                }
+                if (!threadIdx.x) {
+                    scale = diag;
+                    pg = -diag * gg;
+                }
+                __syncthreads();
+            }
+            Real largest = 0;
+            for (int k = threadIdx.x; k < dim; k += threads)
+                largest = fmax(largest, fabs(p[k * STRIDE_G]));
             largest = reduce_block(largest, cg::greater<Real>());
-            if (largest > 1e-6f)
-                alpha = fmin(Real(1), Real(.1) / largest);
+            if (largest > Real(.1))
+                alpha = Real(.1) / largest;
         }
-        Real next = e;
-        for (int attempt = 0; attempt < 10; attempt++) {
+        auto next = e;
+        bool valid_step = false;
+        bool found_feasible = false;
+        constexpr int trials = Cartesian ? FF_CARTESIAN_LINE_SEARCH_TRIALS : 10;
+        for (int attempt = 0; attempt < trials; attempt++) {
             if constexpr (Cartesian) {
-                for (int k = threadIdx.x; k < xyz; k += threads)
-                    trial.coords[k] =
-                        l.frozen.at(data)[k / 3] ? cur.coords[k] : cur.coords[k] + alpha * p[k * STRIDE_G];
+                bool moved = false;
+                for (int k = threadIdx.x; k < xyz; k += threads) {
+                    const Real x = cur.coords[k];
+                    const auto box = ff_box_axis(k % 3, cells.box_penalty_slope);
+                    trial.coords[k] = l.frozen.at(data)[k / 3] ? x :
+                        box.trial(x, x + alpha * p[k * STRIDE_G], g[k * STRIDE_G]);
+                    moved |= trial.coords[k] != cur.coords[k];
+                }
+                if (!__syncthreads_or(moved)) {
+                    found_feasible |= project_bonds;
+                    break;
+                }
             } else if (threadIdx.x < 32) {
                 duplicate_pose_warp(tile, &trial, &cur, dof_x + nt, n);
                 apply_grad_update_pose_warp<false, true>(tile, &trial, p, topo, alpha, tmp);
             }
-            __syncthreads();
-            next = evaluate(data, l, cells, trial.coords, f, terms + j.term_offset);
-            if (next - e < Real(.0001) * alpha * pg)
+            if constexpr (!Cartesian)
+                __syncthreads();
+            Real predicted = alpha * pg;
+            if constexpr (Cartesian) {
+                bool drift = bond_drift(l, data, trial.coords);
+                if (drift) {
+                    for (int sweep = 0; project_bonds && drift && sweep < 4; sweep++) {
+                        if (!threadIdx.x) {
+                            for (int k = 0; k < l.terms.count; k++) {
+                                const Term& t = l.terms.at(data)[k];
+                                if (t.kind != Stretch)
+                                    continue;
+                                int a = t.atom[0], b = t.atom[1];
+                                project_ff_trial_bond(trial.coords + 3 * a, trial.coords + 3 * b, t.param[0],
+                                                      l.frozen.at(data)[a], l.frozen.at(data)[b]);
+                            }
+                        }
+                        __syncthreads();
+                        drift = bond_drift(l, data, trial.coords);
+                    }
+                    if (drift) {
+                        alpha *= Real(.5);
+                        continue;
+                    }
+                }
+                // Armijo and the secant update use the same rounded, projected step.
+                Real dot = 0;
+                for (int k = threadIdx.x; k < xyz; k += threads)
+                    dot += (trial.coords[k] - cur.coords[k]) * g[k * STRIDE_G];
+                predicted = reduce_block(dot, cg::plus<Real>());
+                found_feasible = true;
+                if (!(predicted < 0)) {
+                    alpha *= Real(.5);
+                    continue;
+                }
+            }
+            next = evaluate<Cartesian, Scalar>(data, l, cells, trial.coords, f, terms + j.term_offset);
+            if ((!Cartesian || isfinite(next)) && next - e < Real(.0001) * predicted) {
+                if constexpr (Cartesian) {
+                    bool invalid = false;
+                    for (int k = threadIdx.x; k < xyz; k += threads)
+                        invalid |= !l.frozen.at(data)[k / 3] && !isfinite(f[k]);
+                    if (__syncthreads_or(invalid)) {
+                        alpha *= Real(.5);
+                        continue;
+                    }
+                }
+                valid_step = true;
                 break;
+            }
             alpha *= Real(.5);
         }
-        if (!isfinite(next)) {
+        if constexpr (Cartesian) {
+            if (!valid_step) {
+                if (!Precise && ff_retry_precise(gg, steepest, found_feasible)) {
+                    // All representable trials failed in float. Retry the same
+                    // iteration in double before reporting a line-search stall.
+                    if (!threadIdx.x) {
+                        j.resume_step = step;
+                        j.resume_scale = scale;
+                        j.resume_restart = steepest;
+                        j.accepted = accepted;
+                    }
+                    return;
+                }
+                if (steepest) {
+                    stop = found_feasible ? CartesianStop::line_search : CartesianStop::bond_limit;
+                    break;
+                }
+                restarted = true;
+                continue;
+            }
+            accepted++;
+            restarted = false;
+        } else if (!isfinite(next)) {
             restore = true;
             break;
         }
+        project<Cartesian>(l, data, topo, trial, f, gn, cells.box_penalty_slope);
         if constexpr (Cartesian) {
-            if (next >= e - Real(1e-6)) {
-                if (++rejects >= 2)
-                    break;
-                for (int k = threadIdx.x; k < dim; k += threads)
-                    h[tri_mat_index(k, k)] *= Real(.5);
-                __syncthreads();
-                continue;
-            }
-            rejects = 0;
-            if (bond_drift(l, data, trial.coords)) {
-                restore = true;
-                break;
-            }
-        }
-        project<Cartesian>(l, data, topo, trial, f, gn);
-        if constexpr (Cartesian) {
-            for (int k = threadIdx.x; k < xyz; k += threads)
+            // The secant update must use the actual step, including bond projection.
+            for (int k = threadIdx.x; k < xyz; k += threads) {
+                p[k * STRIDE_G] = trial.coords[k] - cur.coords[k];
                 cur.coords[k] = trial.coords[k];
+            }
+            alpha = 1;
         } else if (threadIdx.x < 32) {
             duplicate_pose_warp(tile, &cur, &trial, dof_x + nt, n);
         }
         e = next;
         __syncthreads();
-        if (sqrt(gg) < Real(.1))
+        if (!Cartesian && sqrt(gg) < Real(.1))
             break;
         for (int k = threadIdx.x; k < dim; k += threads)
             y[k * STRIDE_G] = gn[k * STRIDE_G] - g[k * STRIDE_G];
@@ -503,7 +642,21 @@ __global__ void minimize_kernel(const unsigned char* data, Cells cells, const Li
         }
         __syncthreads();
     }
+    if constexpr (Cartesian) {
+        if (threadIdx.x < 32) {
+            Real norm = sqrt(g_dot_product_warp(tile, g, g, dim));
+            if (!threadIdx.x) {
+                j.gradient_norm = norm;
+                j.accepted = accepted;
+                if (!isfinite(e) || !isfinite(norm)) stop = CartesianStop::nonfinite;
+                else if (norm < Real(.1))
+                    stop = (project_bonds || accepted) ? CartesianStop::gradient : CartesianStop::bond_limit;
+                j.stop = stop;
+            }
+        }
+    }
     // Commit atomically at pose level. The input also serves as the rollback snapshot.
+    // original_e is the energy at the start of this pass, in its own precision.
     if (!restore && isfinite(e) && e <= original_e) {
         if (threadIdx.x < 32)
             duplicate_pose_warp(tile, &j.original, &cur, dof_x + nt, n);
@@ -576,11 +729,15 @@ void minimize_ff_cuda(const std::vector<FFCudaLigand>& ligands, std::vector<FFCu
         DeviceArray<Real> io(input), work(nwork), grad(initial_gradients ? input.size() : 0);
         DeviceArray<TermValue> terms(std::max<size_t>(1, nterms));
         DeviceArray<Job> device_jobs(jobs);
-        if (mode == FFMIN_CARTESIAN)
+        if (mode == FFMIN_CARTESIAN) {
             minimize_kernel<true><<<jobs.size(), threads>>>(data.data, cells, gpu_ligands.data,
                                                             device_jobs.data, io.data, work.data, terms.data,
                                                             steps, grad.data);
-        else
+            checkCUDA(cudaGetLastError());
+            if (steps > 0)
+                minimize_kernel<true, true><<<jobs.size(), threads>>>(data.data, cells, gpu_ligands.data,
+                    device_jobs.data, io.data, work.data, terms.data, steps, nullptr);
+        } else
             minimize_kernel<false><<<jobs.size(), threads>>>(data.data, cells, gpu_ligands.data,
                                                              device_jobs.data, io.data, work.data, terms.data,
                                                              steps, grad.data);
@@ -610,6 +767,11 @@ void minimize_ff_cuda(const std::vector<FFCudaLigand>& ligands, std::vector<FFCu
                 const auto nt = ligands[j.ligand].molecule->dihedrals.size();
                 if (nt)
                     std::copy_n(input.data() + j.input + xyz, nt, dest.pose->dihedrals);
+            }
+            if (mode == FFMIN_CARTESIAN) {
+                dest.result = {j.stop, j.accepted, j.gradient_norm};
+                spdlog::info("Cartesian FF pose {}: {} accepted steps, |grad|={:.4g}, stop={}",
+                             index, j.accepted, j.gradient_norm, dest.result.status());
             }
             dest.initial_energy = j.initial_energy;
             dest.pose->energy = j.original.energy;

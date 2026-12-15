@@ -58,7 +58,7 @@ class TestCLIAddArguments:
 
     def test_ff_minimize_steps_default(self, parser):
         args = parser.parse_args([])
-        assert args.ff_minimize_steps == 0
+        assert args.ff_minimize_steps is None  # No CLI override of the YAML step limit
 
     def test_all_defaults_no_args(self, parser):
         args = parser.parse_args([])

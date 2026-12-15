@@ -42,6 +42,8 @@ class AdvancedConfig(BaseModel):
     energy_range: float = 5.0
     seed: int = 1234567
     use_tor_lib: bool = False
+    ff_minimize_steps: int = Field(default=0, ge=0)
+    ff_minimize_mode: Literal["internal", "cartesian", 0, 1] = "internal"
 
 class HardwareConfig(BaseModel):
     n_cpu: Optional[int] = None
@@ -99,7 +101,7 @@ def build_config_mapping(plugin_classes: List[Type[Plugin]]) -> ConfigMapping:
         ('Advanced', 'advanced', AdvancedConfig, [
          'exhaustiveness', 'randomize', 'mc_steps', 'opt_steps',
          'refine_steps', 'num_pose', 'rescore_pool', 'rmsd_limit', 'energy_range',
-         'seed', 'use_tor_lib']),
+         'seed', 'use_tor_lib', 'ff_minimize_steps', 'ff_minimize_mode']),
         ('Hardware', 'hardware', HardwareConfig, ['n_cpu', 'gpu_device_id']),
         ('Settings', 'settings', SettingsConfig, ['box_size', 'task', 'search_mode', 'cnn_rescore', 'cnn_ranking']),
         ('Preprocessing', 'preprocessing', PreprocessingConfig, [

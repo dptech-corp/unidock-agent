@@ -14,6 +14,7 @@ from unidock_processing.cnn_rescore.atom_types import iter_records
 # verbatim from the selected SDF record, including its original Vina and CNN ranks.
 _FF_PROPERTY = re.compile(
     r"^>\s*<(?:opt_ff_vina_affinity_score|ff_(?:total_energy|interaction_energy|intra_ligand_energy)"
+    r"|ff_minimize_(?:status|steps|gradient_norm)"
     r"|(?:atom_|decomp_unwritten_)ff_\w+)>[^\n]*\n[^\n]*\n\n", re.M
 )
 

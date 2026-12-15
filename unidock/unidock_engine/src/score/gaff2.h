@@ -11,10 +11,15 @@
 
 #include "myutils/common.h"
 #include <cmath>
+#include <type_traits>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+
+// The derivative pointer selects evaluation precision. Keep the stored force
+// constants in Real and allow a double distance/angle for late BFGS trials.
+// common_type_t makes the first argument non-deduced (including literals).
 
 // Coulomb constant: 332.0637 kcal*A/(mol*e^2)
 static constexpr Real COULOMB_CONST = 332.0637;
@@ -39,14 +44,15 @@ static constexpr Real DDD_FACTOR = 4.0;
  * @param dE_dr      [out] derivative dE/dr
  * @return energy (kcal/mol)
  */
-SCOPE_INLINE Real ff_lj(Real r, Real sigma_ij, Real eps_ij, Real* dE_dr) {
-    Real inv_r = 1.0f / r;
-    Real sig_over_r = sigma_ij * inv_r;
-    Real s6 = sig_over_r * sig_over_r * sig_over_r;
+template<class T>
+SCOPE_INLINE T ff_lj(std::common_type_t<T> r, Real sigma_ij, Real eps_ij, T* dE_dr) {
+    T inv_r = 1.0f / r;
+    T sig_over_r = sigma_ij * inv_r;
+    T s6 = sig_over_r * sig_over_r * sig_over_r;
     s6 = s6 * s6;  // (sig/r)^6
-    Real s12 = s6 * s6;
+    T s12 = s6 * s6;
 
-    Real e4 = 4.0f * eps_ij;
+    T e4 = 4.0f * eps_ij;
     *dE_dr = e4 * (-12.0f * s12 + 6.0f * s6) * inv_r;
     return e4 * (s12 - s6);
 }
@@ -64,10 +70,11 @@ SCOPE_INLINE Real ff_lj(Real r, Real sigma_ij, Real eps_ij, Real* dE_dr) {
  * @param dE_dr  [out] derivative dE/dr
  * @return energy (kcal/mol)
  */
-SCOPE_INLINE Real ff_coulomb(Real r, Real qi, Real qj, Real* dE_dr) {
-    Real inv_r = 1.0f / r;
-    Real inv_r2 = inv_r * inv_r;
-    Real prefactor = COULOMB_CONST * qi * qj / DDD_FACTOR;
+template<class T>
+SCOPE_INLINE T ff_coulomb(std::common_type_t<T> r, Real qi, Real qj, T* dE_dr) {
+    T inv_r = 1.0f / r;
+    T inv_r2 = inv_r * inv_r;
+    T prefactor = COULOMB_CONST * qi * qj / DDD_FACTOR;
 
     *dE_dr = -2.0f * prefactor * inv_r * inv_r2;
     return prefactor * inv_r2;
@@ -91,18 +98,19 @@ SCOPE_INLINE Real ff_coulomb(Real r, Real qi, Real qj, Real* dE_dr) {
  * @param dE_dr  [out] derivative dE/dr
  * @return energy (kcal/mol)
  */
-SCOPE_INLINE Real ff_pair14(Real r, Real aij, Real bij, Real qij, Real* dE_dr) {
-    Real inv_r = 1.0f / r;
-    Real inv_r2 = inv_r * inv_r;
-    Real inv_r6 = inv_r2 * inv_r2 * inv_r2;
-    Real inv_r12 = inv_r6 * inv_r6;
+template<class T>
+SCOPE_INLINE T ff_pair14(std::common_type_t<T> r, Real aij, Real bij, Real qij, T* dE_dr) {
+    T inv_r = 1.0f / r;
+    T inv_r2 = inv_r * inv_r;
+    T inv_r6 = inv_r2 * inv_r2 * inv_r2;
+    T inv_r12 = inv_r6 * inv_r6;
 
-    Real e_lj = aij * inv_r12 - bij * inv_r6;
-    Real de_lj = (-12.0f * aij * inv_r12 + 6.0f * bij * inv_r6) * inv_r;
+    T e_lj = aij * inv_r12 - bij * inv_r6;
+    T de_lj = (-12.0f * aij * inv_r12 + 6.0f * bij * inv_r6) * inv_r;
 
-    Real coul_pre = COULOMB_CONST * qij / DDD_FACTOR;
-    Real e_coul = coul_pre * inv_r2;
-    Real de_coul = -2.0f * coul_pre * inv_r * inv_r2;
+    T coul_pre = COULOMB_CONST * qij / DDD_FACTOR;
+    T e_coul = coul_pre * inv_r2;
+    T de_coul = -2.0f * coul_pre * inv_r * inv_r2;
 
     *dE_dr = de_lj + de_coul;
     return e_lj + e_coul;
@@ -121,15 +129,16 @@ SCOPE_INLINE Real ff_pair14(Real r, Real aij, Real bij, Real qij, Real* dE_dr) {
  * @param dE_dphi   [out] derivative dE/dphi
  * @return energy (kcal/mol)
  */
-SCOPE_INLINE Real ff_torsion(Real phi, Real phi0, const Real* fc, Real* dE_dphi) {
-    Real e = fc[0];  // constant term (fc0)
-    Real de = 0;
+template<class T>
+SCOPE_INLINE T ff_torsion(std::common_type_t<T> phi, Real phi0, const Real* fc, T* dE_dphi) {
+    T e = fc[0];  // constant term (fc0)
+    T de = 0;
 
     for (int n = 1; n <= 6; n++) {
         if (fc[n] == 0) continue;
-        Real angle = n * phi - phi0;
+        T angle = n * phi - phi0;
         e  += fc[n] * (1.0f + cos(angle));
-        de += -static_cast<Real>(n) * fc[n] * sin(angle);
+        de += -static_cast<T>(n) * fc[n] * sin(angle);
     }
 
     *dE_dphi = de;
@@ -143,8 +152,9 @@ SCOPE_INLINE Real ff_torsion(Real phi, Real phi0, const Real* fc, Real* dE_dphi)
  * E = fc * (r - r0)^2     (fc already absorbs the 1/2 prefactor)
  * dE/dr = 2 * fc * (r - r0)
  */
-SCOPE_INLINE Real ff_bond(Real r, Real r0, Real fc, Real* dE_dr) {
-    Real dr = r - r0;
+template<class T>
+SCOPE_INLINE T ff_bond(std::common_type_t<T> r, Real r0, Real fc, T* dE_dr) {
+    T dr = r - r0;
     *dE_dr = 2.0f * fc * dr;
     return fc * dr * dr;
 }
@@ -156,8 +166,9 @@ SCOPE_INLINE Real ff_bond(Real r, Real r0, Real fc, Real* dE_dr) {
  * E = fc * (theta - theta0)^2     (theta in radians, fc absorbs 1/2)
  * dE/dtheta = 2 * fc * (theta - theta0)
  */
-SCOPE_INLINE Real ff_angle(Real theta, Real theta0, Real fc, Real* dE_dtheta) {
-    Real dt = theta - theta0;
+template<class T>
+SCOPE_INLINE T ff_angle(std::common_type_t<T> theta, Real theta0, Real fc, T* dE_dtheta) {
+    T dt = theta - theta0;
     *dE_dtheta = 2.0f * fc * dt;
     return fc * dt * dt;
 }

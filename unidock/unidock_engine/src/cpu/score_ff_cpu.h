@@ -34,9 +34,9 @@
  * @param aux_f      [out] Energy gradient ∂E/∂x on ligand atoms (size: natom*3)
  * @return Total energy (kcal/mol)
  */
-Real cal_e_f_ff_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
+double cal_e_f_ff_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
                     const FixMol& fix_mol, const FFMinData& ff,
-                    Real* aux_f);
+                    Real* aux_f, FFMinimizeMode mode = FFMIN_INTERNAL);
 
 /**
  * @brief Project Cartesian gradients into internal coordinates (FF version, includes H atoms).
@@ -67,9 +67,9 @@ Real cal_e_grad_ff_cpu(const FlexPose* pose, FlexPoseGradient* out_g,
  * Writes g[k] = +dE/dx_k = aux_f[k] (the existing aux_f convention matches dE/dx).
  * Returns total energy.
  */
-Real cal_e_grad_cartesian_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
+double cal_e_grad_cartesian_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
                               const FixMol& fix_mol, const FFMinData& ff,
-                              Real* grad, Real* aux_f);
+                              Real* grad, Real* aux_f, bool precise = false);
 
 /**
  * @brief Per-atom FF energy decomposition (analogous to Vina's score_decomp).
@@ -85,6 +85,6 @@ Real cal_e_grad_cartesian_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
  * @param ff    Force field parameters from DMS (includes receptor coords)
  * @return vector of FFAtomTerms, one per ligand atom
  */
-std::vector<FFAtomTerms> score_decomp_ff(const FlexPose* pose, const FFMinData& ff);
+std::vector<FFAtomTerms> score_decomp_ff(const FlexPose* pose, const FFMinData& ff, FFMinimizeMode mode = FFMIN_INTERNAL);
 
 #endif // SCORE_FF_CPU_H

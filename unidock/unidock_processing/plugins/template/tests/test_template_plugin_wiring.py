@@ -5,9 +5,11 @@ graph), the CLI options, the utils re-exports and the entry point. No engine run
 import argparse
 import logging
 import os
+import sqlite3
 from copy import deepcopy
 
 import dill
+import numpy as np
 import pytest
 from rdkit import Chem
 
@@ -159,6 +161,80 @@ def test_builder_compat_kwargs_build_the_hook(tmp_path):
     with pytest.raises(ValueError, match='core atom mapping'):
         UnidockLigandTopologyBuilder([CAT4A_SDF], core_atom_mapping_dict_list=[None, None], n_cpu=1,
                                      working_dir_name=str(tmp_path))
+
+
+@needs_bace
+def test_template_worker_retains_placed_core_for_cartesian_minimization(tmp_path):
+    from unidock_processing.unidocktools.unidock_ligand_topology_builder import (
+        UnidockLigandTopologyBuilder, batch_topology_builder_process,
+    )
+    mol = Chem.SDMolSupplier(CAT4A_SDF, removeHs=False)[0]
+    assert mol is not None
+    heavy = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1]
+    conf = mol.GetConformer()
+    reference_xyz = conf.GetPositions()
+    for i, xyz in enumerate(reference_xyz):
+        conf.SetAtomPosition(i, xyz + [30., 0., 0.])
+    mol.SetProp('ud2_molecule_name', 'MOL_0')
+    query = str(tmp_path / 'query.sdf')
+    with Chem.SDWriter(query) as writer:
+        writer.write(mol)
+    builder = UnidockLigandTopologyBuilder(
+        [query], template_docking=True, reference_sdf_file_name=CAT4A_SDF, n_cpu=1,
+        core_atom_mapping_dict_list=[{i: i for i in heavy}], working_dir_name=str(tmp_path),
+    )
+    builder.total_ligand_info_dict_list = batch_topology_builder_process(
+        query, working_dir_name=str(tmp_path), skip_gaff2=True, hooks=builder.hooks,
+    )
+    builder.get_summary_ligand_info_dict()
+    data = builder.total_ligand_info_summary_dict['MOL_0']
+    assert data['template_core_atoms'] == heavy
+    xyz = np.array([atom[:3] for atom in data['atoms']])
+    assert np.linalg.norm((xyz - reference_xyz)[heavy], axis=1).max() < 1.
+
+
+@pytest.mark.parametrize('merged', [False, True])
+def test_template_enrichment_rebases_placed_atoms_and_core(tmp_path, merged):
+    from unidock_processing.core.dms import (
+        create_merged_enrichment_tables, enrich_ligand_dms, insert_merged_ligand_data,
+    )
+    mol = Chem.MolFromSmiles('C[CH-]CC')
+    mol.SetProp('_Name', 'partial_core')
+    conf = Chem.Conformer(4)
+    for i in range(4):
+        conf.SetAtomPosition(i, (i + 20., 0., 0.))
+    mol.AddConformer(conf)
+    # The root includes one extra atom. The DMS also swaps two carbons.
+    data = dict(atoms=[[float(i), 0., 0., 10 + i, 0.] for i in range(4)],
+                torsions=[[[0, 1, 2, 3], 0., [], [2, 3], []]],
+                root_atoms=[0, 1, 2], template_core_atoms=[0, 1])
+    path = str(tmp_path / 'ligand.dms')
+    off = 7 if merged else 0
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE particle (id INTEGER PRIMARY KEY, anum INTEGER, x REAL, y REAL, z REAL)')
+        db.executemany('INSERT INTO particle VALUES (?, 6, ?, 0., 0.)',
+                       [(off + i, x) for i, x in enumerate([20., 22., 21., 23.])])
+        if merged:
+            cur = db.cursor()
+            create_merged_enrichment_tables(cur)
+            insert_merged_ligand_data(cur, path, 1, off, 'MOL_1', data, mol, 0)
+    if not merged:
+        enrich_ligand_dms(path, data['atoms'], data['torsions'], data['root_atoms'],
+                          rdkit_mol=mol, template_core_atoms=data['template_core_atoms'])
+    with sqlite3.connect(path) as db:
+        assert db.execute('SELECT atom_id FROM ud2_template_core ORDER BY atom_id').fetchall() == [
+            (off,), (off + 2,),
+        ]
+        assert db.execute('SELECT x FROM particle ORDER BY id').fetchall() == [(0.,), (2.,), (1.,), (3.,)]
+        assert db.execute('SELECT vina_type FROM ud2_atom_props ORDER BY atom_id').fetchall() == [
+            (10,), (12,), (11,), (13,),
+        ]
+        assert db.execute('SELECT atom_j, atom_k, mobile_atoms FROM ud2_torsions').fetchone() == (
+            off + 2, off + 1, f'{off + 1},{off + 3}',
+        )
+        assert db.execute('SELECT atom_id, formal_charge FROM ud2_formal_charges').fetchall() == [(off + 2, -1)]
+        assert db.execute("SELECT value FROM ud2_metadata WHERE key = 'original_name'").fetchone() == ('partial_core',)
+    assert mol.GetConformer().GetAtomPosition(0).x == 20.
 
 
 @needs_bace

@@ -31,6 +31,7 @@
 #include <limits>
 #include <map>
 #include <sstream>
+#include <sqlite3.h>
 #include <string>
 #include <vector>
 #include <unistd.h>
@@ -42,6 +43,7 @@
 #include "constants/constants.h"
 #include "task/DockTask.h"
 #include "config/parse.h"
+#include "screening/screening.h"
 
 extern thread_local Vina SF;
 void score(FlexPose* out_pose, const Real* flex_coords, const UDFixMol& udfix_mol, const UDFlexMol& udflex_mol,
@@ -733,6 +735,10 @@ TEST_CASE("DockTask: FF minimisation leaves a ligand without a loaded FF alone",
 
     const auto pre = sdf_props(reference[0]).at(0);
     const auto post = sdf_props(minimised[0]).at(0);
+    REQUIRE(pre.count("ff_minimize_status") == 0);
+    REQUIRE(post.at("ff_minimize_status") == "step limit");
+    REQUIRE(post.at("ff_minimize_steps") == "20");
+    REQUIRE(std::stod(post.at("ff_minimize_gradient_norm")) > .1);
     REQUIRE(pre.count("opt_ff_vina_affinity_score") == 0);
     REQUIRE(sdf_props(minimised[1]).at(0).count("opt_ff_vina_affinity_score") == 0);
     REQUIRE(post.at("vina_affinity_score") == pre.at("vina_affinity_score"));
@@ -744,6 +750,115 @@ TEST_CASE("DockTask: FF minimisation leaves a ligand without a loaded FF alone",
     const auto rescored = sdf_props(run_task(t, score_only_param(t.box), {relaxed})).at(0);
     REQUIRE(std::abs(std::stod(post.at("opt_ff_vina_affinity_score"))
                      - std::stod(rescored.at("vina_affinity_score"))) <= 0.002);
+}
+
+
+TEST_CASE("DockTask: Cartesian FF distinguishes an initially stationary pose from a failed step", "[docktask][ff_status]"){
+    Tyk2 t;
+    SFWeightsGuard guard;
+    read_receptor_dms(TYK2_DIR + "receptor_enriched.dms", t.ff_lig);
+    REQUIRE(t.ff_lig.loaded);
+    auto dp = score_only_param(t.box);
+    dp.ff_minimize_steps = 1;
+    dp.ff_minimize_mode = FFMIN_CARTESIAN;
+
+    SECTION("all atoms fixed") {
+        dp.constrained_atom_indices_per_flex.resize(1);
+        for (int i = 0; i < t.lig.natom; ++i)
+            dp.constrained_atom_indices_per_flex[0].push_back(i);
+        const auto result = sdf_props(run_task(t, dp, {t.lig}, {t.ff_lig})).at(0);
+        CHECK(result.at("ff_minimize_status") == "gradient converged");
+        CHECK(result.at("ff_minimize_steps") == "0");
+        CHECK(std::stod(result.at("ff_minimize_gradient_norm")) == 0);
+        CHECK(result.at("opt_ff_vina_affinity_score") == result.at("vina_affinity_score"));
+    }
+    SECTION("the first selected pose fails and remains the affinity reference for the next") {
+        // The first pose has a stretched bond that no trial step can repair. Rank 1 starts intact.
+        const TmpFile selected("ff_selected", ".sqlite");
+        SDFMolData sdf;
+        read_sdf_mol_data(TYK2_DIR + "ligand_ejm42_enriched.dms", sdf);
+        std::ostringstream sql;
+        sql.precision(10);
+        sql << "CREATE TABLE selected_poses(name TEXT, rank INTEGER, xyz TEXT);";
+        for (int rank = 0; rank < 2; ++rank) {
+            auto xyz = t.lig.coords;
+            if (rank == 0) xyz[0] += 3;
+            sql << "INSERT INTO selected_poses VALUES ('" << sdf.mol_name << "', " << rank << ", '";
+            for (Real x : xyz) sql << x << " ";
+            sql << "');";
+        }
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open(selected.path.c_str(), &db) == SQLITE_OK);
+        const int rc = sqlite3_exec(db, sql.str().c_str(), nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+        REQUIRE(rc == SQLITE_OK);
+        dp.selected_poses = selected.path;
+        dp.num_pose = dp.exhaustiveness = 2;
+        const auto text = run_task(t, dp, {t.lig}, {t.ff_lig});
+        const auto result = sdf_props(text);
+        REQUIRE(result.size() == 2);
+        CHECK(result[0].at("ff_minimize_status") == "bond length limit");
+        CHECK(result[0].at("ff_minimize_steps") == "0");
+        CHECK(result[0].count("opt_ff_vina_affinity_score") == 0);
+        CHECK(result[1].at("ff_minimize_steps") == "1");
+        auto relaxed = t.lig;
+        const auto xyz = record_coords(sdf_records(text).at(1), relaxed.natom);
+        relaxed.coords.assign(xyz.begin(), xyz.end());
+        const auto rescored = sdf_props(run_task(t, score_only_param(t.box), {relaxed})).at(0);
+        const Real inter = std::stod(rescored.at("vina_intra_inter")) - std::stod(result[0].at("vina_intra"));
+        const Real expected = SF.vina_conf_indep(inter, t.lig.torsions.size() + t.lig.ff_only_torsions.size());
+        CHECK(std::stod(result[1].at("opt_ff_vina_affinity_score")) == Catch::Approx(expected).margin(.003));
+    }
+}
+
+
+TEST_CASE("DockTask: Cartesian FF preserves each template core and explicit mask", "[docktask][template_core]"){
+    Tyk2 t;
+    SFWeightsGuard guard;
+    read_receptor_dms(TYK2_DIR + "receptor_enriched.dms", t.ff_lig);
+    REQUIRE(t.ff_lig.loaded);
+    UDFlexMolList ligands{t.lig, t.lig};
+    ligands[0].template_core_atoms = {0, 1};
+    ligands[1].template_core_atoms = {2, 3};
+    auto dp = score_only_param(t.box);
+    set_constraint_docking(dp, true);
+    dp.ff_minimize_mode = FFMIN_CARTESIAN;
+    dp.constrained_atom_indices_per_flex = {{4}, {5}};
+    const auto before = sdf_records(run_task(t, dp, ligands, {t.ff_lig, t.ff_lig}));
+    REQUIRE(before.size() == 2);
+    dp.ff_minimize_steps = 20;
+    std::vector<std::string> after;
+    SECTION("same batch") {
+        after = sdf_records(run_task(t, dp, ligands, {t.ff_lig, t.ff_lig}));
+    }
+    SECTION("different batches") {
+        SDFMolData sdf;
+        read_sdf_mol_data(TYK2_DIR + "ligand_ejm42_enriched.dms", sdf);
+        const std::vector<Real> radii(VN_VDW_RADII, VN_VDW_RADII + 21);
+        const TmpFile base("test_core", ""), first("test_core", "_1.sdf"), second("test_core", "_2.sdf"),
+                      third("test_core", "_3.sdf"), fourth("test_core", "_4.sdf");
+        // A small memory budget forces a split. Every later batch starts with the second mask.
+        ligands.resize(4, ligands[1]);
+        dp.constrained_atom_indices_per_flex.resize(4, {5});
+        run_screening(t.rec, ligands, {"first", "second", "third", "fourth"}, "", dp, 2, radii, t.atp,
+                      base.path, std::vector<FFMinData>(4, t.ff_lig), std::vector<SDFMolData>(4, sdf));
+        for (const auto& file : {first.path, second.path}){
+            const auto records = sdf_records(read_text(file));
+            REQUIRE_FALSE(records.empty());
+            after.push_back(records.front());
+        }
+    }
+    REQUIRE(after.size() == 2);
+    for (int i = 0; i < 2; ++i) {
+        const auto input = record_coords(before[i], t.lig.natom);
+        const auto output = record_coords(after[i], t.lig.natom);
+        for (int atom : {2 * i, 2 * i + 1, 4 + i})
+            for (int axis = 0; axis < 3; ++axis)
+                CHECK(input[3 * atom + axis] == output[3 * atom + axis]);
+        // A coordinate fixed only on the other ligand must still be able to move.
+        const int start = 3 * (2 - 2 * i);
+        CHECK_FALSE(std::equal(input.begin() + start, input.begin() + start + 3, output.begin() + start));
+    }
 }
 
 

@@ -47,23 +47,6 @@ static void line_search_ff_cpu(const FixMol& fix_mol, const FFMinData& ff,
 }
 
 
-/// Copy ligand cartesian coords + energy only (Cartesian BFGS path).
-static inline void duplicate_pose_cartesian_cpu(FlexPose* dst, const FlexPose* src, int natom) {
-    std::memcpy(dst->coords, src->coords, natom * 3 * sizeof(Real));
-    dst->energy = src->energy;
-}
-
-
-/// Update pose coordinates by a Cartesian step: coords += alpha * p.
-static inline void apply_grad_update_pose_cartesian_cpu(FlexPose* pose, const Real* p,
-                                                       Real alpha, int natom) {
-    int n = natom * 3;
-    for (int k = 0; k < n; k++) {
-        pose->coords[k] += alpha * p[k];
-    }
-}
-
-
 /// Dot product over a flat real vector of length dim.
 static inline Real dot_flat_cpu(const Real* a, const Real* b, int dim) {
     Real s = 0;
@@ -104,190 +87,160 @@ static void bfgs_update_hessian_flat_cpu(Real* out_h, int dim, const Real* p, co
 }
 
 
-static inline void apply_atom_mask_to_grad(Real* grad,
-                                           const std::vector<bool>* mask,
-                                           int natom) {
-    if (!mask || mask->empty()) return;
-    for (int a = 0; a < natom; a++) {
-        if ((*mask)[a]) {
-            grad[a*3+0] = 0;
-            grad[a*3+1] = 0;
-            grad[a*3+2] = 0;
-        }
+static bool ff_bond_drift(const FFMinData& ff, const Real* xyz, const std::vector<bool>* mask) {
+    for (const auto& b : ff.lig_bonds) {
+        // A fixed pair has constant length and cannot be repaired by a trial.
+        if (mask && !mask->empty() && (*mask)[b.i] && (*mask)[b.j]) continue;
+        Real d[3];
+        for (int k = 0; k < 3; k++)
+            d[k] = xyz[3 * b.i + k] - xyz[3 * b.j + k];
+        if (b.r0 > 1e-6f && std::fabs(cal_norm(d) - b.r0) > Real(.2) * b.r0)
+            return true;
     }
+    return false;
 }
 
-
-/// Line search for Cartesian-DOF FF BFGS.
-/// First-step cap: clamp initial alpha so max_k |alpha * p[k]| <= 0.1 A.
-static void line_search_ff_cartesian_cpu(const FixMol& fix_mol, const FFMinData& ff,
-                                         const FlexPose* x, const Real* g,
-                                         const FlexTopo& flex_topo, const Real* p,
-                                         Real* aux_f, Real* grad_new,
-                                         FlexPose* out_x_new,
-                                         Real e0, int dim, Real* out_e, Real* out_alpha,
-                                         const std::vector<bool>* mask) {
-    Real p_inf = 0;
-    for (int k = 0; k < dim; k++) {
-        Real ap = std::fabs(p[k]);
-        if (ap > p_inf) p_inf = ap;
-    }
-    Real alpha = (p_inf > 1e-6f) ? std::min<Real>(1.0f, 0.1f / p_inf) : 1.0f;
-
-    Real e_new = 0;
-    Real pg = dot_flat_cpu(p, g, dim);
-    int natom = flex_topo.natom;
-
-    for (int trial = 0; trial < LINE_SEARCH_STEPS_CPU; trial++) {
-        if (pose_deadline_exceeded()) break;
-        duplicate_pose_cartesian_cpu(out_x_new, x, natom);
-        apply_grad_update_pose_cartesian_cpu(out_x_new, p, alpha, natom);
-        e_new = cal_e_grad_cartesian_cpu(out_x_new, flex_topo, fix_mol, ff, grad_new, aux_f);
-        apply_atom_mask_to_grad(grad_new, mask, natom);
-
-        if (e_new - e0 < LINE_SEARCH_C0_CPU * alpha * pg) break;
-        alpha *= LINE_SEARCH_MULTIPLIER_CPU;
-    }
-    *out_e = e_new;
-    *out_alpha = alpha;
-}
-
-
-/// Cartesian-DOF BFGS optimizer for FF scoring (3N DOF, full ligand Cartesian).
-/// Pose center/rot_vec/dihedrals are left stale; only pose->coords is the optimization variable.
-void bfgs_ff_cartesian_cpu(FlexPose* out_x, const FlexTopo& flex_topo,
-                                  const FixMol& fix_mol, const FFMinData& ff,
-                                  int max_steps, BFGSThreadMemory& mem,
-                                  const std::vector<bool>* constrained_atom_mask) {
-    int natom = flex_topo.natom;
-    int dim = 3 * natom;
-    mem.resize_cartesian(natom);
-
-    FlexPose aux_x_new, aux_x_ori;
-    aux_x_new.coords = mem.coords_new.data();
-    aux_x_ori.coords = mem.coords_ori.data();
-
-    Real* grad      = mem.grad.data();
-    Real* grad_new  = mem.grad_new.data();
-    Real* p         = mem.p.data();
-    Real* y         = mem.y.data();
-    Real* minus_hy  = mem.minus_hy.data();
-    Real* h         = mem.h_matrix.data();
-    Real* aux_f     = mem.forces.data();
-
-    Real E_ori = cal_e_grad_cartesian_cpu(out_x, flex_topo, fix_mol, ff, grad, aux_f);
-    apply_atom_mask_to_grad(grad, constrained_atom_mask, natom);
-    Real E = E_ori;
-    Real E1 = 0, alpha = 0;
-
-    // Initial Hessian: scaled identity. Target per-atom RMS displacement = 0.05 A.
-    Real g_sumsq = 0;
-    for (int k = 0; k < dim; k++) g_sumsq += grad[k] * grad[k];
-    Real g_rms_per_atom = std::sqrt(g_sumsq / std::max(1, natom)) / std::sqrt(static_cast<Real>(3));
-    Real h_scale = 0.05f / std::max(g_rms_per_atom, static_cast<Real>(1e-6));
-
-    int h_size = dim * (dim + 1) / 2;
-    std::memset(h, 0, h_size * sizeof(Real));
-    for (int i = 0; i < dim; i++) {
-        h[tri_mat_index(i, i)] = h_scale;
-    }
-
-    // Save originals for rollback.
-    duplicate_pose_cartesian_cpu(&aux_x_ori, out_x, natom);
-    duplicate_pose_cartesian_cpu(&aux_x_new, out_x, natom);
-    std::memcpy(grad_new, grad, dim * sizeof(Real));
-
-    int consecutive_rejects = 0;
-    constexpr int MAX_CONSECUTIVE_REJECTS = 2;
-
+/// Cartesian derivatives use the same flat order as pose->coords.
+/// Each trial must descend and satisfy the bond guard before it can replace the pose.
+FFMinimizeResult bfgs_ff_cartesian_cpu(FlexPose* pose, const FlexTopo& topo, const FixMol& receptor, const FFMinData& ff,
+                           int max_steps, BFGSThreadMemory& mem, const std::vector<bool>* mask) {
+    const int n = topo.natom, dim = 3 * n;
+    mem.resize_cartesian(n);
+    Real* g = mem.grad.data();
+    Real* gn = mem.grad_new.data();
+    Real* p = mem.p.data();
+    Real* h = mem.h_matrix.data();
+    Real* y = mem.y.data();
+    FlexPose trial = *pose;
+    trial.coords = mem.coords_new.data();
+    const auto fixed = [mask](int i) { return mask && !mask->empty() && (*mask)[i]; };
+    const auto& c = g_cpu_constants;
+    const FFBoxAxis box[] = {{c.BOX_X_LO, c.BOX_X_HI, c.PENALTY_SLOPE},
+                             {c.BOX_Y_LO, c.BOX_Y_HI, c.PENALTY_SLOPE},
+                             {c.BOX_Z_LO, c.BOX_Z_HI, c.PENALTY_SLOPE}};
+    bool precise = false, retry_precise = false;
+    const auto evaluate = [&](const FlexPose* x, Real* grad) {
+        double e = cal_e_grad_cartesian_cpu(x, topo, receptor, ff, grad, mem.forces.data(), precise);
+        for (int k = 0; k < dim; k++)
+            grad[k] = fixed(k / 3) ? 0 : box[k % 3].gradient(x->coords[k], grad[k]);
+        return e;
+    };
+    double energy = evaluate(pose, g);
+    const bool project_bonds = !ff_bond_drift(ff, pose->coords, mask);
+    Real scale = 0;
+    const auto reset_hessian = [&](Real gg) {
+        std::fill_n(h, size_t(dim) * (dim + 1) / 2, Real(0));
+        scale = Real(.05) / std::max(std::sqrt(gg / dim), Real(1e-6));
+        for (int k = 0; k < dim; k++)
+            h[tri_mat_index(k, k)] = scale;
+    };
+    bool restart = false;
+    int accepted = 0;
+    CartesianStop stop = CartesianStop::step_limit;
+    // This stage has its own iteration budget. A worker's MC deadline belongs
+    // to a previous search and may already have expired.
     for (int step = 0; step < max_steps; step++) {
-        if (pose_deadline_exceeded()) break;
-
-        // Gradient sanity: detect unphysical states.
-        Real g_inf = 0;
-        for (int k = 0; k < dim; k++) {
-            Real ag = std::fabs(grad[k]);
-            if (ag > g_inf) g_inf = ag;
+        Real gg = dot_flat_cpu(g, g, dim);
+        if (!precise && (gg < FF_CONVERGED_GRAD_SQ || retry_precise) && std::isfinite(energy)) {
+            // Compare both ends of every Armijo test at the same precision.
+            precise = true;
+            energy = evaluate(pose, g);
+            gg = dot_flat_cpu(g, g, dim);
         }
-        if (!std::isfinite(g_inf) || g_inf > 1e6f) {
-            spdlog::warn("FF Cartesian BFGS: |grad|_inf={:.2e} at step {}; rolling back.", g_inf, step);
-            duplicate_pose_cartesian_cpu(out_x, &aux_x_ori, natom);
-            E = E_ori;
+        if (!std::isfinite(gg) || !std::isfinite(energy)) {
+            stop = CartesianStop::nonfinite;
             break;
         }
-
-        // Search direction p = -H * g
-        minus_mat_vec_product_flat_cpu(p, h, grad, dim);
-
-        line_search_ff_cartesian_cpu(fix_mol, ff, out_x, grad, flex_topo,
-                                     p, aux_f, grad_new, &aux_x_new,
-                                     E, dim, &E1, &alpha, constrained_atom_mask);
-
-        // Reject step if line search did not actually descend.
-        if (E1 >= E - 1e-6f) {
-            consecutive_rejects++;
-            if (consecutive_rejects >= MAX_CONSECUTIVE_REJECTS) {
-                spdlog::info("FF Cartesian BFGS: no descent in {} consecutive line searches at step {}; stopping.",
-                             consecutive_rejects, step);
+        if (gg < FF_CONVERGED_GRAD_SQ) {
+            stop = CartesianStop::gradient;
+            break;
+        }
+        const bool clash_relaxed = scale < Real(1e-4) && scale * std::sqrt(gg / dim) < Real(.0005);
+        bool steepest = step == 0 || restart || clash_relaxed;
+        if (steepest)
+            reset_hessian(gg);
+        minus_mat_vec_product_flat_cpu(p, h, g, dim);
+        const Real pg = dot_flat_cpu(p, g, dim);
+        if (!std::isfinite(pg) || pg >= 0) {
+            reset_hessian(gg);
+            minus_mat_vec_product_flat_cpu(p, h, g, dim);
+            steepest = true;
+        }
+        Real largest = 0;
+        for (int k = 0; k < dim; k++)
+            largest = std::max(largest, std::fabs(p[k]));
+        Real alpha = largest > Real(.1) ? Real(.1) / largest : Real(1);
+        bool success = false, found_feasible = false;
+        for (int attempt = 0; attempt < FF_CARTESIAN_LINE_SEARCH_TRIALS; attempt++, alpha *= Real(.5)) {
+            bool moved = false;
+            for (int k = 0; k < dim; k++) {
+                const Real x = pose->coords[k];
+                trial.coords[k] = fixed(k / 3) ? x : box[k % 3].trial(x, x + alpha * p[k], g[k]);
+                moved |= trial.coords[k] != pose->coords[k];
+            }
+            if (!moved) {
+                found_feasible |= project_bonds;
                 break;
             }
-            for (int i = 0; i < dim; i++) {
-                h[tri_mat_index(i, i)] *= 0.5f;
+            if (ff_bond_drift(ff, trial.coords, mask)) {
+                bool drift = true;
+                for (int sweep = 0; project_bonds && drift && sweep < 4; sweep++) {
+                    for (const auto& b : ff.lig_bonds)
+                        project_ff_trial_bond(trial.coords + 3 * b.i, trial.coords + 3 * b.j, b.r0,
+                                              fixed(b.i), fixed(b.j));
+                    drift = ff_bond_drift(ff, trial.coords, mask);
+                }
+                if (drift)
+                    continue;
             }
+            found_feasible = true;
+            // Use the actual displacement after coordinate rounding and bond projection.
+            Real predicted = 0;
+            for (int k = 0; k < dim; k++)
+                predicted += (trial.coords[k] - pose->coords[k]) * g[k];
+            if (!(predicted < 0))
+                continue;
+            double next = evaluate(&trial, gn);
+            if (std::isfinite(next) && next - energy < LINE_SEARCH_C0_CPU * predicted &&
+                std::isfinite(dot_flat_cpu(gn, gn, dim))) {
+                energy = next;
+                success = true;
+                break;
+            }
+        }
+        if (!success) {
+            // Backtrack from the same point in double before declaring a stall.
+            if (!precise && ff_retry_precise(gg, steepest, found_feasible)) {
+                retry_precise = true;
+                restart = steepest;
+                --step;  // Retry this iteration without charging a second step.
+                continue;
+            }
+            if (steepest) {
+                stop = found_feasible ? CartesianStop::line_search : CartesianStop::bond_limit;
+                break;
+            }
+            restart = true;
             continue;
         }
-        consecutive_rejects = 0;
-
-        // y = grad_new - grad
-        for (int k = 0; k < dim; k++) y[k] = grad_new[k] - grad[k];
-
-        // Accept step: copy coords from aux_x_new to out_x.
-        E = E1;
-        std::memcpy(out_x->coords, aux_x_new.coords, natom * 3 * sizeof(Real));
-
-        // Bond drift guard: rollback if any |r - r0| / r0 > 0.20.
-        bool drift_violated = false;
-        for (const auto& b : ff.lig_bonds) {
-            int i = b.i, j = b.j;
-            Real dx = out_x->coords[j*3]   - out_x->coords[i*3];
-            Real dy = out_x->coords[j*3+1] - out_x->coords[i*3+1];
-            Real dz = out_x->coords[j*3+2] - out_x->coords[i*3+2];
-            Real r = std::sqrt(dx*dx + dy*dy + dz*dz);
-            if (b.r0 > 1e-6f && std::fabs(r - b.r0) / b.r0 > 0.20f) {
-                spdlog::warn("FF Cartesian BFGS: bond ({},{}) drifted r={:.3f} A vs r0={:.3f} A "
-                             "(ratio={:.2f}) at step {}; rolling back.",
-                             i, j, r, b.r0, std::fabs(r - b.r0) / b.r0, step);
-                drift_violated = true;
-                break;
-            }
+        accepted++;
+        restart = false;
+        for (int k = 0; k < dim; k++) {
+            p[k] = trial.coords[k] - pose->coords[k];
+            y[k] = gn[k] - g[k];
+            pose->coords[k] = trial.coords[k];
+            g[k] = gn[k];
         }
-        if (drift_violated) {
-            duplicate_pose_cartesian_cpu(out_x, &aux_x_ori, natom);
-            E = E_ori;
-            break;
-        }
-
-        // Convergence check (per-atom RMS gradient).
-        Real gg = 0;
-        for (int k = 0; k < dim; k++) gg += grad[k] * grad[k];
-        if (std::sqrt(gg) < 0.1f) {
-            std::memcpy(grad, grad_new, dim * sizeof(Real));
-            break;
-        }
-
-        bfgs_update_hessian_flat_cpu(h, dim, p, y, minus_hy, alpha);
-
-        // Promote grad_new -> grad for next iteration.
-        std::memcpy(grad, grad_new, dim * sizeof(Real));
+        bfgs_update_hessian_flat_cpu(h, dim, p, y, mem.minus_hy.data(), Real(1));
     }
-
-    if (E > E_ori) {
-        E = E_ori;
-        duplicate_pose_cartesian_cpu(out_x, &aux_x_ori, natom);
-    }
-    out_x->energy = E;
+    const Real norm = std::sqrt(dot_flat_cpu(g, g, dim));
+    if (!std::isfinite(energy) || !std::isfinite(norm)) stop = CartesianStop::nonfinite;
+    else if (norm < Real(.1)) stop = (project_bonds || accepted) ? CartesianStop::gradient : CartesianStop::bond_limit;
+    FFMinimizeResult result{stop, accepted, norm};
+    spdlog::info("Cartesian FF: {} accepted steps, |grad|={:.4g}, stop={}", accepted, norm, result.status());
+    pose->energy = energy;
+    return result;
 }
-
 
 /// BFGS optimizer for FF scoring (mirrors bfgs_cpu but uses FF energy functions)
 void bfgs_ff_cpu(FlexPose* out_x, const FlexTopo& flex_topo,
@@ -472,15 +425,20 @@ void DockTask::run_ff_minimize() {
         if (filtered_inds.empty()) continue;
         ff_minimized[i] = true;
 
-#if USE_CUDA
-        FFCudaLigand ligand{&ff_ref, &udflex_mols[i], {}};
+        // The template mapping follows the molecule through batch regrouping. Explicit
+        // per-flex constraints can additionally pin atoms outside the mapped core.
+        std::vector<int> frozen_atoms;
         const auto& constrained = dock_param.constrained_atom_indices_per_flex;
+        if (dock_param.ff_minimize_mode == FFMIN_CARTESIAN && dock_param.policy.static_root)
+            frozen_atoms = udflex_mols[i].template_core_atoms;
         if (dock_param.ff_minimize_mode == FFMIN_CARTESIAN && size_t(i) < constrained.size()) {
             for (int atom : constrained[i]) {
-                if (atom >= 0 && atom < ff_ref.lig_atoms.natom) ligand.frozen_atoms.push_back(atom);
+                if (atom >= 0 && atom < ff_ref.lig_atoms.natom) frozen_atoms.push_back(atom);
                 else spdlog::warn("constrained_atom_indices[{}] index {} out of range", i, atom);
             }
         }
+#if USE_CUDA
+        FFCudaLigand ligand{&ff_ref, &udflex_mols[i], std::move(frozen_atoms)};
         for (int j : filtered_inds)
             gpu_poses.push_back({int(gpu_ligands.size()), &flex_pose_list_res[j]});
         gpu_ligands.push_back(std::move(ligand));
@@ -500,23 +458,10 @@ void DockTask::run_ff_minimize() {
         std::vector<BFGSThreadMemory> thread_mems(get_num_threads());
 
         // Build per-ligand position-constraint mask once (read-only inside parallel region).
-        const int natom_i_outer = topo_at(i).natom;
         std::vector<bool> ff_mask;
-        const auto& cap = dock_param.constrained_atom_indices_per_flex;
-        if (dock_param.ff_minimize_mode == FFMIN_CARTESIAN &&
-            i < static_cast<int>(cap.size()) && !cap[i].empty()) {
-            ff_mask.assign(natom_i_outer, false);
-            for (int idx : cap[i]) {
-                if (idx < 0 || idx >= natom_i_outer) {
-                    spdlog::warn("constrained_atom_indices[{}] idx {} out of [0,{}) -- ignored",
-                                 i, idx, natom_i_outer);
-                    continue;
-                }
-                ff_mask[idx] = true;
-            }
-        }
-        if (!ff_mask.empty() && dock_param.ff_minimize_mode != FFMIN_CARTESIAN) {
-            spdlog::warn("constrained_atom_indices ignored: only Cartesian FF mode honors mask");
+        if (!frozen_atoms.empty()) {
+            ff_mask.assign(topo_at(i).natom, false);
+            for (int atom : frozen_atoms) ff_mask.at(atom) = true;
         }
         const std::vector<bool>* mask_ptr = ff_mask.empty() ? nullptr : &ff_mask;
         const std::vector<Real>& ff_only_dihedrals = udflex_mols[i].ff_only_dihedrals;
@@ -546,11 +491,12 @@ void DockTask::run_ff_minimize() {
             int natom_i = topo_at(i).natom;
             std::vector<Real> coords_before(pose->coords, pose->coords + natom_i * 3);
             std::vector<Real> tmp_f(natom_i * 3, 0);
-            Real ff_e_before = cal_e_f_ff_cpu(pose, topo_at(i), fix_mol, ff_ref, tmp_f.data());
+            Real ff_e_before = cal_e_f_ff_cpu(pose, topo_at(i), fix_mol, ff_ref, tmp_f.data(),
+                                                dock_param.ff_minimize_mode);
 
             if (dock_param.ff_minimize_mode == FFMIN_CARTESIAN) {
-                bfgs_ff_cartesian_cpu(pose, topo_at(i), fix_mol, ff_ref,
-                                      dock_param.ff_minimize_steps, mem, mask_ptr);
+                pose_diag[i][k].ff_minimize = bfgs_ff_cartesian_cpu(
+                    pose, topo_at(i), fix_mol, ff_ref, dock_param.ff_minimize_steps, mem, mask_ptr);
             } else {
                 bfgs_ff_cpu(pose, topo_at(i), fix_mol, ff_ref,
                             dock_param.ff_minimize_steps, mem);
@@ -580,14 +526,15 @@ void DockTask::run_ff_minimize() {
 #if USE_CUDA
     spdlog::info("CUDA FF minimization: {} retained poses", gpu_poses.size());
     minimize_ff_cuda(gpu_ligands, gpu_poses, dock_param.ff_minimize_mode, dock_param.ff_minimize_steps);
-    int previous = -1, rank = 0;
+    int previous = -1, rank = 0, flex = -1;
     for (const auto& result : gpu_poses) {
         if (result.ligand != previous) {
-            const auto flex = gpu_ligands[result.ligand].molecule - udflex_mols.data();
+            flex = gpu_ligands[result.ligand].molecule - udflex_mols.data();
             spdlog::info("  Flex {}: {} poses to minimize", flex, filtered_pose_inds_list[flex].size());
             previous = result.ligand;
             rank = 0;
         }
+        pose_diag[flex][rank].ff_minimize = result.result;
         const Real delta = result.pose->energy - result.initial_energy;
         spdlog::info("    Pose {}: FF E {:.3f} -> {:.3f} (delta={:.3f}), RMSD={:.4f}{}",
                      rank++, result.initial_energy, result.pose->energy, delta, result.rmsd,
