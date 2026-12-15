@@ -31,6 +31,7 @@ def run_docking_pipeline(
     bias: str = "no",
     bias_k: float = 0.0,
     gpu_device_id: int = 0,
+    selected_poses: str = "",
 ) -> None:
     """
     Run docking pipeline using the Uni-Dock2 engine.

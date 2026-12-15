@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <set>
 #include <numeric>
+#include <sstream>
 #include <algorithm>
 #include <unordered_map>
 
@@ -1979,4 +1980,28 @@ void read_sdf_mol_data(const std::string& dms_path, SDFMolData& out) {
     out.loaded = true;
     spdlog::info("  SDF mol data loaded: {} atoms, {} bonds, {} properties",
                  out.natom, out.bonds.size(), out.properties.size());
+}
+
+std::vector<std::vector<std::vector<Real>>> read_selected_poses(
+    const std::string& path, const std::vector<std::string>& names) {
+    SqliteDB db(path);
+    SqliteStmt query(db.db, "SELECT rank, xyz FROM selected_poses WHERE name = ? ORDER BY rank");
+    std::vector<std::vector<std::vector<Real>>> result(names.size());
+    for (size_t i = 0; i < names.size(); ++i) {
+        sqlite3_bind_text(query.stmt, 1, names[i].c_str(), -1, SQLITE_TRANSIENT);
+        int rc;
+        while ((rc = sqlite3_step(query.stmt)) == SQLITE_ROW) {
+            if (query.col_int(0) != static_cast<int>(result[i].size()))
+                throw std::runtime_error("Nonconsecutive selected pose ranks for " + names[i]);
+            std::istringstream input(query.col_str(1));
+            std::vector<Real> xyz;
+            Real x;
+            while (input >> x) xyz.push_back(x);
+            if (!input.eof()) throw std::runtime_error("Invalid selected coordinates for " + names[i]);
+            result[i].push_back(std::move(xyz));
+        }
+        if (rc != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db.db));
+        sqlite3_reset(query.stmt);
+    }
+    return result;
 }

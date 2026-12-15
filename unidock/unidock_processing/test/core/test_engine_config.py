@@ -317,7 +317,7 @@ def _fake_ud2_run(commands, probes, version='0.4.5', returncode=0):
 def _run_engine_capturing_yaml(monkeypatch, runner, probes=None):
     commands = []
     monkeypatch.setattr(engine_mod, 'find_ud2_binary', lambda: '/fake/ud2')
-    monkeypatch.setattr(engine_mod.subprocess, 'run', _fake_ud2_run(commands, [] if probes is None else probes))
+    monkeypatch.setattr(engine_mod.subprocess, 'run', _fake_ud2_run(commands, [] if probes is None else probes, version='0.4.7'))
     monkeypatch.setattr(os, 'cpu_count', lambda: 8)
     runner._run_engine()
     config_path = os.path.join(runner.working_dir_name, '_ud2_engine_config.yaml')

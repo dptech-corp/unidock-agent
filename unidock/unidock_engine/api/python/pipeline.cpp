@@ -65,7 +65,8 @@ void RunDockingPipeline(
     Real bias_k = 0.0,
 
     // Hardware parameters
-    int gpu_device_id = 0
+    int gpu_device_id = 0,
+    std::string selected_poses = ""
 ) {
     auto start = std::chrono::high_resolution_clock::now();
 
@@ -112,6 +113,7 @@ void RunDockingPipeline(
     args.bias_k = bias_k;
     args.gpu_device_id = gpu_device_id;
     DockParam dock_param = param_from_args(args);
+    dock_param.selected_poses = selected_poses;
 
     // Real cutoff for protein box
     Real cutoff = 8.0;
@@ -242,11 +244,11 @@ void RunDockingPipeline(
     } else if (task == "score"){
         spdlog::info("----------------------- RUN Only Scoring -----------------------");
         set_randomize(dock_param, false);
-        dock_param.exhaustiveness = 1;
+        dock_param.exhaustiveness = dock_param.selected_poses.empty() ? 1 : dock_param.num_pose;
         dock_param.mc_steps = 0;
         dock_param.opt_steps = 0;
         dock_param.refine_steps = 0;
-        dock_param.num_pose = 1;
+        dock_param.num_pose = dock_param.exhaustiveness;
         dock_param.energy_range = 999;
         dock_param.rmsd_limit = 999;
         run_screening(fix_mol, flex_mol_list, fns_flex, output_dir, dock_param, max_memory, vdw_radii, type_props, name_base, ff_data_list, sdf_data_list);
@@ -311,6 +313,7 @@ PYBIND11_MODULE(pipeline, m) {
         py::arg("ff_minimize_mode") = 0,
         py::arg("bias") = "no",
         py::arg("bias_k") = 0.0,
-        py::arg("gpu_device_id") = 0
+        py::arg("gpu_device_id") = 0,
+        py::arg("selected_poses") = ""
     );
 }

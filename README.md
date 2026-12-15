@@ -218,7 +218,7 @@ unidock2 docking -r receptor.dms -lb ligand_list.txt -cf config.yaml      # one 
 | `-cf`, `--configurations` | the YAML file with every other option |
 | `--cnn_rescore` | rescore each ligand's poses with the gnina pose-CNN ensemble |
 | `--decomp` | per-atom and per-residue energy decomposition |
-| `--ff_minimize_steps N` | force-field minimisation steps per retained pose (default 0, off). CUDA builds minimise poses in parallel on the GPU. |
+| `--ff_minimize_steps N` | force-field minimisation steps per selected output pose (default 0, off). With CNN ranking, minimisation follows CNN selection. |
 | `--template_docking`, `--reference_sdf_file_name`, `--core_atom_mapping_dict_list` | template plugin |
 | `--covalent_ligand`, `--covalent_residue_atom_info_list` | covalent plugin |
 | `--bias_template_sdf`, `--bias_aligner`, `--bias_k`, `--bias_type`, `--bias_ring`, ... | external bias plugin (`ud2align` installed separately) |
@@ -287,9 +287,10 @@ Each ligand's poses are written in rank order.
 
 | tag | use it for |
 |---|---|
-| `vina_pose_score` | ranking the poses of one ligand (the written order) |
-| `vina_affinity_score` | comparing ligands (plain Vina weights); rank a virtual screen on this |
-| `vina_binding_free_energy` | reporting; it is relative to the intra energy of the run's first pose, so do not sort poses from several runs by it |
+| `vina_pose_score` | Vina pose ranking before optional CNN selection and FF minimisation |
+| `vina_affinity_score` | Vina affinity of the selected pose before FF minimisation, in kcal/mol |
+| `opt_ff_vina_affinity_score` | Vina affinity of the FF-minimised coordinates written to the SDF, in kcal/mol. Present when FF minimisation ran for that ligand. |
+| `vina_binding_free_energy` | legacy alias of `vina_affinity_score` |
 | `ud2_cnn_pose_score`, `ud2_cnn_blend_score` | the CNN stage, when it ran |
 | `ud2_bias_energy` | the bias energy of a biased run (the bias never enters the scores above) |
 

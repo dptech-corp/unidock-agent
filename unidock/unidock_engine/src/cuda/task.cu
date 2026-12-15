@@ -604,7 +604,7 @@ void DockTask::free_device(){
     spdlog::info("Memory free on GPU is done.");
 
     spdlog::info("Memory free on CPU...");
-    checkCUDA(cudaFreeHost(flex_pose_list_res));
-    checkCUDA(cudaFreeHost(flex_pose_list_real_res));
+    if (flex_pose_list_res) checkCUDA(cudaFreeHost(flex_pose_list_res));
+    if (flex_pose_list_real_res) checkCUDA(cudaFreeHost(flex_pose_list_real_res));
     spdlog::info("Memory free on CPU is done.");
 }

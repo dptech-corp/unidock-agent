@@ -243,6 +243,22 @@ std::vector<std::string> sdf_records(const std::string& text){
     return out;
 }
 
+/// Coordinates of the first natom atoms of an SDF record (4 header lines, then the V2000 atom block)
+std::vector<double> record_coords(const std::string& record, int natom){
+    std::istringstream in(record);
+    std::string line;
+    for (int k = 0; k < 4; k++) std::getline(in, line);
+    std::vector<double> c;
+    for (int a = 0; a < natom; a++){
+        std::getline(in, line);
+        std::istringstream ls(line);
+        double x, y, z;
+        ls >> x >> y >> z;
+        c.insert(c.end(), {x, y, z});
+    }
+    return c;
+}
+
 using Record = std::map<std::string, std::string>;
 
 std::vector<Record> sdf_props(const std::string& text){
@@ -714,6 +730,20 @@ TEST_CASE("DockTask: FF minimisation leaves a ligand without a loaded FF alone",
     REQUIRE(minimised[0] != reference[0]);
     REQUIRE(minimised[1] == reference[1]);
     REQUIRE(minimised[1].find("ff_total_energy") == std::string::npos);
+
+    const auto pre = sdf_props(reference[0]).at(0);
+    const auto post = sdf_props(minimised[0]).at(0);
+    REQUIRE(pre.count("opt_ff_vina_affinity_score") == 0);
+    REQUIRE(sdf_props(minimised[1]).at(0).count("opt_ff_vina_affinity_score") == 0);
+    REQUIRE(post.at("vina_affinity_score") == pre.at("vina_affinity_score"));
+    REQUIRE(post.at("vina_binding_free_energy") == pre.at("vina_affinity_score"));
+
+    auto relaxed = t.lig;
+    const auto written = record_coords(minimised[0], relaxed.natom);
+    relaxed.coords.assign(written.begin(), written.end());
+    const auto rescored = sdf_props(run_task(t, score_only_param(t.box), {relaxed})).at(0);
+    REQUIRE(std::abs(std::stod(post.at("opt_ff_vina_affinity_score"))
+                     - std::stod(rescored.at("vina_affinity_score"))) <= 0.002);
 }
 
 
@@ -721,21 +751,6 @@ TEST_CASE("DockTask: FF minimisation leaves a ligand without a loaded FF alone",
 
 namespace {
 
-/// Coordinates of the first natom atoms of an SDF record (4 header lines, then the V2000 atom block)
-std::vector<double> record_coords(const std::string& record, int natom){
-    std::istringstream in(record);
-    std::string line;
-    for (int k = 0; k < 4; k++) std::getline(in, line);
-    std::vector<double> c;
-    for (int a = 0; a < natom; a++){
-        std::getline(in, line);
-        std::istringstream ls(line);
-        double x, y, z;
-        ls >> x >> y >> z;
-        c.insert(c.end(), {x, y, z});
-    }
-    return c;
-}
 
 /// Dihedral i-j-k-l in degrees
 template <typename T>

@@ -302,11 +302,11 @@ int main(int argc, char* argv[])
     } else if (task == "score"){
         spdlog::info("----------------------- RUN Only Scoring -----------------------");
         set_randomize(dock_param, false);
-        dock_param.exhaustiveness = 1;
+        dock_param.exhaustiveness = dock_param.selected_poses.empty() ? 1 : dock_param.num_pose;
         dock_param.mc_steps = 0;
         dock_param.opt_steps = 0;
         dock_param.refine_steps = 0;
-        dock_param.num_pose = 1;
+        dock_param.num_pose = dock_param.exhaustiveness;
         dock_param.energy_range = 999;
         dock_param.rmsd_limit = 999;
         run_screening(fix_mol, flex_mol_list, fns_flex, dp_out, dock_param, max_memory, vdw_radii, type_props, name_base, ff_data_list, sdf_data_list);

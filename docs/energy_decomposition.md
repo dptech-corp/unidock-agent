@@ -43,6 +43,10 @@ The `ud2` engine binary has no flag; it reads `Settings.decomp` from its YAML.
 
 ## Which Energy Is Decomposed
 
+With final FF minimization enabled, Vina decomposition describes the pose at selection. FF
+energies and their atom contributions describe the coordinates written to the SDF. The relaxed
+pose also carries a Vina affinity in `opt_ff_vina_affinity_score` (kcal/mol).
+
 The Vina decomposition splits the **inter part of `vina_pose_score`**, the score that
 orders the poses of a ligand. It uses:
 
@@ -317,8 +321,11 @@ Scoring pipeline (DockTask::run_score), per ligand:
                                      order of step 3), also in a biased run
   5. per output pose:
        score() with diagnostics   →  vina_inter / vina_intra / vina_affinity_score, ud2_*
-       score_decomp_ff()          →  per-atom FFAtomTerms (when FF data loaded)
        score_decomp(sf_pose)      →  per-atom and per-residue VinaTerms (--decomp)
+  6. optional CNN selection, then FF minimization on selected poses
+  7. score_final_ff_poses() on the output coordinates
+       score()                    →  opt_ff_vina_affinity_score for minimized poses
+       score_decomp_ff()          →  per-atom FFAtomTerms and FF totals when FF data are loaded
 
 SDF writer (sdf_writer.cpp):
   Writes the pose parts and all decomposition arrays as SDF data items,

@@ -73,8 +73,9 @@ from raw input files through the C++ engine to final output poses.
 │          ├── run_refine()        (optional BFGS on clusters)     │
 │          ├── run_filter()        top-N by energy_range           │
 │          ├── run_place_h()       cone-donor H toward acceptors   │
-│          ├── run_ff_minimize()   (optional force-field)          │
-│          ├── run_score()         final Vina + decomposition      │
+│          ├── run_score()         rank pool and keep output poses │
+│          ├── run_ff_minimize()   optional, on selected poses     │
+│          ├── score_final_ff_poses()  final FF and Vina affinity  │
 │          └── dump_poses()        write SDF                       │
 └───────────────────────────────┬──────────────────────────────────┘
                                 │
@@ -584,9 +585,9 @@ DockTask::run()
  │                       (CUDA with receptor maps: at least (25 + natom_max) / 3 steps)
  ├── run_filter()        Keep the re-ranking pool: max(rescore_pool, num_pose) within energy_range
  ├── run_place_h()       Turn cone-donor H (-OH, -NH3+, pyramidal -NH2) toward the credited acceptors (H only)
- ├── run_ff_minimize()   Optional: force-field minimization (GAFF2/ff14SB)
- ├── run_score()         Final Vina scoring with per-atom decomposition; re-ranks the pool
- │                       and keeps num_pose
+ ├── run_score()         Vina pose ranking, affinity and optional decomposition
+ ├── run_ff_minimize()   Optional GAFF2/ff14SB minimization of selected output poses
+ ├── score_final_ff_poses()  FF energies and Vina affinity on the relaxed coordinates
  │
  └── dump_poses()        Write SDF output
 ```
@@ -865,10 +866,11 @@ Each SDF record contains these properties (as `> <tag>` lines):
 | Property | Description |
 |----------|-------------|
 | `ud2_molecule_name` | Original molecule name from input |
-| `ud2_pose_index` | Pose rank (0-based) |
+| `ud2_pose_index` | Original engine pose rank (0-based), retained after CNN selection |
 | `vina_pose_score` | Score of the pose pass (pose weights), used to order the poses |
-| `vina_affinity_score` | Same value as `vina_binding_free_energy` |
-| `vina_binding_free_energy` | Final Vina affinity (kcal/mol) |
+| `vina_affinity_score` | Vina affinity before optional FF minimization (kcal/mol) |
+| `opt_ff_vina_affinity_score` | Vina affinity after FF minimization, when run (kcal/mol) |
+| `vina_binding_free_energy` | Legacy alias of `vina_affinity_score` |
 | `vina_intra_inter` | Inter + intra + box penalty (this tag and the next three use the affinity weights) |
 | `vina_inter` | Ligand-receptor interaction |
 | `vina_intra` | Ligand internal strain |
@@ -959,7 +961,13 @@ have legitimately high initial energies that need optimizing down).
 ### 10.4 Force-Field Minimization
 
 - **Activation:** `ff_minimize_steps > 0` and DMS files with FF parameters
-- CUDA builds minimize the filtered poses in parallel after donor-hydrogen placement. Both
+- The engine ranks poses after donor-hydrogen placement. With CNN ranking, the runner sends only the
+  CNN-selected SDF coordinates back to the engine using the same enriched DMS topology.
+  `num_pose` caps the poses minimized per ligand. Their selected order is preserved.
+- `vina_affinity_score` records the original affinity. `opt_ff_vina_affinity_score` scores the written
+  coordinates with the same affinity weights. Its intramolecular reference is the first optimized
+  pose for that ligand. Ligands skipped by FF have only the original affinity.
+- CUDA builds minimize the selected poses in parallel. Both
   internal and Cartesian BFGS use the full FF receptor and a 12 Å nonbonded cutoff.
   CPU builds run the host BFGS implementation.
 - **Hydrogen-only torsions** (-OH, -NH2, -NH3+, -SH rotors) are left out of the Vina search at DMS

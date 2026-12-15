@@ -91,90 +91,63 @@ void DockTask::run(){
     }
 
     try {
-        run_search();
-    } catch (const std::exception& e) {
-        spdlog::critical("Failed to run search: {}", e.what());
-        throw;  // the device state is unusable after this; a later stage would read missing buffers
-    }
-#if USE_CUDA
-    // GRID path: the chains were minimised on the receptor maps; the clustering and the shortlist
-    // must order analytic energies
-    if (use_grid_now){
-        try {
-            run_rescore();
-        } catch (const std::exception& e) {
-            spdlog::critical("Failed to run rescore: {}", e.what());
+        if (dock_param.selected_poses.empty()) {
+            select_search_candidates();
+        } else {
+            load_selected_poses();
         }
-    }
-#endif
-    // todo: free some unnecessary data
-
-
-    try {
-        run_cluster();
-    } catch (const std::exception& e) {
-        spdlog::critical("Failed to run cluster: {}", e.what());
-    }
-
-    // todo: free some unnecessary data
-
-
-    if (dock_param.refine_steps > 0){
-        try {
-            run_refine();
-        } catch (const std::exception& e) {
-            spdlog::critical("Failed to run refine: {}", e.what());
-        }
-    }
-
-    // Move to CPU
-    try{
-        run_filter();
-    } catch (const std::exception& e) {
-        spdlog::critical("Failed to copy results from GPU to CPU: {}", e.what());
-    }
-
-    // Cone-donor hydrogens toward the receptor acceptors: H coordinates only, so the Vina scores stay
-    // unchanged unless an FF minimisation follows; FF energies see the placed H
-    try {
-        run_place_h();
-    } catch (const std::exception& e) {
-        spdlog::critical("Failed to place donor hydrogens: {}", e.what());
-    }
-
-    // FF Minimization (optional, after filter, before Vina rescore)
-    try {
-        run_ff_minimize();
-    } catch (const std::exception& e) {
-        spdlog::critical("Failed to run FF minimize: {}", e.what());
-    }
-
-    // Run on CPU
-    // todo: if not cluster or not refine?
-    try {
         run_score();
-    } catch (const std::exception& e) {
-        spdlog::critical("Failed to run score: {}", e.what());
-    }
-
-    // Run on CPU
-    try {
+        run_ff_minimize();
+        score_final_ff_poses();
         spdlog::info("Dumping the poses...");
         dump_poses();
         spdlog::info("Dumping is done.");
-    } catch (const std::exception& e) {
-        spdlog::critical("Failed to dump poses: {}", e.what());
-    }
-
-    // Run on CPU
-    try {
+    } catch (...) {
         free_device();
-    } catch (const std::exception& e) {
-        spdlog::critical("Failed to free device memory: {}", e.what());
+        throw;
     }
+    free_device();
 }
 
+void DockTask::select_search_candidates(){
+    run_search();
+#if USE_CUDA
+    // Rank the grid search results by their analytic energies before clustering.
+    if (use_grid_now) run_rescore();
+#endif
+    run_cluster();
+    if (dock_param.refine_steps > 0) run_refine();
+    run_filter();
+    run_place_h();
+}
 
+void DockTask::load_selected_poses(){
+    cp_to_cpu();
+    std::vector<std::string> names;
+    for (int i = 0; i < nflex; ++i)
+        names.push_back(sdf_mol_list.empty() ? sdf_mol.mol_name : sdf_mol_list.at(i).mol_name);
+    const auto selected = read_selected_poses(dock_param.selected_poses, names);
+    filtered_pose_inds_list.resize(nflex);
+    for (int i = 0; i < nflex; ++i) {
+        const int natom = udflex_mols[i].natom;
+        if (selected[i].size() > static_cast<size_t>(dock_param.exhaustiveness))
+            throw std::runtime_error("Too many selected poses for " + names[i]);
+        for (size_t rank = 0; rank < selected[i].size(); ++rank) {
+            const auto& xyz = selected[i][rank];
+            if (natom == 0 || xyz.size() != 3 * size_t(natom))
+                throw std::runtime_error("Selected pose atom count differs from DMS for " + names[i]);
+            const int j = i * dock_param.exhaustiveness + rank;
+            auto& pose = flex_pose_list_res[j];
+            std::copy(xyz.begin(), xyz.end(), pose.coords);
+            for (int axis = 0; axis < 3; ++axis) {
+                Real sum = 0;
+                for (int a = 0; a < natom; ++a) sum += xyz[3 * a + axis];
+                pose.center[axis] = sum / natom;
+            }
+            filtered_pose_inds_list[i].push_back(j);
+        }
+    }
+}
 
 void DockTask::prepare_vina(){
     // compute r1 + r2 values for acceleration
@@ -283,6 +256,11 @@ void DockTask::run_filter(){
     for (int i = 0; i < nflex; i ++){ // for each flex
         auto& clustered_inds = clustered_pose_inds_list[i];
 
+        if (clustered_inds.empty()) {
+            filtered_pose_inds_list.emplace_back();
+            continue;
+        }
+
         // prepare indices
         std::vector<int> sorted_indices(clustered_inds.size()); // find the best num_modes poses for each flex
         std::iota(sorted_indices.begin(), sorted_indices.end(), 0); // 填充0,1,2,...
@@ -386,47 +364,13 @@ void DockTask::run_place_h(){
 
 
 
-void DockTask::run_score(){
-    spdlog::info("Scoring...");
-    // only score once
-    Vina v;
-    std::string show_format = "{:<10}{:<20}";
-
-    // Determine if we have FF data (either per-ligand list or single)
-    bool has_ff = !ff_min_data_list.empty() || ff_min_data.loaded;
-
-    pose_diag.assign(nflex, {});
-
-    if (dock_param.decomp){
-        decomp_data.resize(nflex);
-        residue_decomp_data.resize(nflex);
-        pose_score_parts.resize(nflex);
-        spdlog::info("Energy decomposition enabled: per-atom Vina term breakdown");
-        if (has_ff) {
-            ff_decomp_data.resize(nflex);
-            spdlog::info("FF per-atom decomposition also enabled (DMS data loaded)");
-        }
-    }
-
-    // Always compute per-pose FF energy summary when DMS data is loaded
-    if (has_ff) {
-        ff_pose_energies.resize(nflex);
-    }
-
-    // Pass 1: the scores, in parallel over ligands. Ligand i reads its own topology and poses and
-    // writes only its own slots (flex_pose_list_res[j] for j in filtered_pose_inds_list[i], and the
-    // [i] entries of pose_diag / ff_pose_energies / decomp_data / residue_decomp_data /
-    // pose_score_parts / ff_decomp_data, all sized before the loop), and the scorer SF is
-    // thread-local and re-weighted at the start of every ligand. No sum crosses ligands and the
-    // loops inside a ligand are the serial ones, so every ligand performs the serial sequence of
-    // floating-point operations whatever the thread count. Pass 2 writes the log in ligand order.
-    // Threads: Hardware.ncpu caps the team (the CUDA build compiles main.cpp without OpenMP, so the
-    // cap is applied here), and batches under 8 ligands per thread run serially: a re-docking task
-    // or an MPS worker scores one ligand, where spawning a team only adds latency and, with eight
-    // workers on one host, contention.
+// Each ligand has independent poses and thread-local scoring weights. Small batches
+// stay serial to avoid spawning a CPU team for each single-ligand GPU worker.
+template<class ScoreLigand>
+static void score_ligands(int nflex, int ncpu, ScoreLigand score_ligand) {
     int nthreads = 1;
 #ifdef _OPENMP
-    if (dock_param.ncpu > 0) omp_set_num_threads(std::max(1, std::min(dock_param.ncpu, omp_get_num_procs())));
+    if (ncpu > 0) omp_set_num_threads(std::max(1, std::min(ncpu, omp_get_num_procs())));
     nthreads = omp_get_max_threads();
     nthreads = std::max(1, std::min(nthreads, nflex / 8));
     spdlog::debug("Scoring with {} OpenMP threads", nthreads);
@@ -435,13 +379,44 @@ void DockTask::run_score(){
 #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic) num_threads(nthreads) if(nthreads > 1)
 #endif
-    for (int i = 0; i < nflex; i ++){
-      try {
+    for (int i = 0; i < nflex; ++i) {
+        try {
+            score_ligand(i);
+        } catch (const std::exception& e) {
+            // an exception must not leave the parallel region; the first one is rethrown below
+#ifdef _OPENMP
+        #pragma omp critical(run_score_error)
+#endif
+            if (first_error.empty()) first_error = e.what();
+        }
+    }
+    if (!first_error.empty()){
+        throw std::runtime_error(first_error);
+    }
+}
+
+void DockTask::run_score(){
+    spdlog::info("Scoring...");
+    // only score once
+    Vina v;
+    std::string show_format = "{:<10}{:<20}";
+
+    // score() stores energy components in center/rot_vec. Keep those fields separate
+    // from the physical transform used by the subsequent FF optimization.
+    if (dock_param.ff_minimize_steps > 0) scored_poses.resize(nflex * dock_param.exhaustiveness);
+    FlexPose* scores = scored_poses.empty() ? flex_pose_list_res : scored_poses.data();
+    pose_diag.assign(nflex, {});
+    if (dock_param.decomp){
+        decomp_data.resize(nflex);
+        residue_decomp_data.resize(nflex);
+        pose_score_parts.resize(nflex);
+    }
+
+    score_ligands(nflex, dock_param.ncpu, [&](int i) {
         const auto& mol = udflex_mols[i];
         int n_tors = mol.torsions.size() + mol.ff_only_torsions.size();
 
-        // Select per-ligand or single FF data
-        const FFMinData& ff_ref = !ff_min_data_list.empty() ? ff_min_data_list[i] : ff_min_data;
+        if (filtered_pose_inds_list[i].empty()) return;
 
         // use center[3] to record intra, inter, penalty
         // then use orientation[4] to record Predicted Free Energy of Binding, Total score, inter(contains penalty) score, conf_independent part
@@ -458,9 +433,9 @@ void DockTask::run_score(){
         const RecDonorHTopo* rh_topo = &udfix_mol.rec_donor_h;
 
         int j_r1 = filtered_pose_inds_list[i][0];
-        score(flex_pose_list_res + j_r1, flex_pose_list_real_res + list_i_real[j_r1 * 2], udfix_mol, mol, dock_param.box, type_props,
+        score(scores + j_r1, flex_pose_list_real_res + list_i_real[j_r1 * 2], udfix_mol, mol, dock_param.box, type_props,
               dock_param.angular_hbond, &h_topo, rh_topo);
-        Real e_intra_rank1 = flex_pose_list_res[j_r1].center[0];
+        Real e_intra_rank1 = scores[j_r1].center[0];
 
         // Order the output poses by the pose-selection score, so the first pose is the chosen one
         // even when the reported affinity comes from a different function.
@@ -478,25 +453,19 @@ void DockTask::run_score(){
         std::map<int, Real> pose_bias;  // pose -> its bias energy (biased runs)
         std::map<int, std::array<Real, 3>> pose_pass_parts;  // pose -> center[0..2] of this pass (--decomp)
         for (auto& j: filtered_pose_inds_list[i]){
-            score(flex_pose_list_res + j, flex_pose_list_real_res + list_i_real[j * 2], udfix_mol, mol, dock_param.box, type_props,
+            score(scores + j, flex_pose_list_real_res + list_i_real[j * 2], udfix_mol, mol, dock_param.box, type_props,
                   dock_param.angular_hbond, &h_topo, rh_topo);
-            flex_pose_list_res[j].rot_vec[2] = flex_pose_list_res[j].center[0] + flex_pose_list_res[j].center[1]
-                                             + flex_pose_list_res[j].center[2];
-            if (biased){
-                pose_bias[j] = host_terms->energy(flex_pose_list_real_res + list_i_real[j * 2]);
-            }
-            if (dock_param.decomp){
-                pose_pass_parts[j] = {flex_pose_list_res[j].center[0], flex_pose_list_res[j].center[1],
-                                      flex_pose_list_res[j].center[2]};
-            }
+            scores[j].rot_vec[2] = scores[j].center[0] + scores[j].center[1] + scores[j].center[2];
+            if (biased) pose_bias[j] = host_terms->energy(flex_pose_list_real_res + list_i_real[j * 2]);
+            if (dock_param.decomp)
+                pose_pass_parts[j] = {scores[j].center[0], scores[j].center[1], scores[j].center[2]};
         }
-        if (biased){
+        if (dock_param.selected_poses.empty()) {
+            auto selection_score = [&](int j) {
+                return biased ? scores[j].rot_vec[2] + pose_bias.at(j) : scores[j].rot_vec[2];
+            };
             std::stable_sort(filtered_pose_inds_list[i].begin(), filtered_pose_inds_list[i].end(),
-                             [&](int a, int b){ return flex_pose_list_res[a].rot_vec[2] + pose_bias.at(a)
-                                                       < flex_pose_list_res[b].rot_vec[2] + pose_bias.at(b); });
-        } else {
-            std::stable_sort(filtered_pose_inds_list[i].begin(), filtered_pose_inds_list[i].end(),
-                             [&](int a, int b){ return flex_pose_list_res[a].rot_vec[2] < flex_pose_list_res[b].rot_vec[2]; });
+                             [&](int a, int b){ return selection_score(a) < selection_score(b); });
         }
         // The pose pass chose among the pool (rescore_pool); only the first num_pose are labelled and written
         if (static_cast<int>(filtered_pose_inds_list[i].size()) > dock_param.num_pose){
@@ -506,16 +475,16 @@ void DockTask::run_score(){
             // the reported number is a cross-ligand quantity and gets its own weight set
             SF.set_weights(dock_param.affinity_weights);
             j_r1 = filtered_pose_inds_list[i][0];
-            score(flex_pose_list_res + j_r1, flex_pose_list_real_res + list_i_real[j_r1 * 2], udfix_mol, mol, dock_param.box, type_props,
+            score(scores + j_r1, flex_pose_list_real_res + list_i_real[j_r1 * 2], udfix_mol, mol, dock_param.box, type_props,
                   dock_param.angular_hbond, &h_topo, rh_topo);
-            e_intra_rank1 = flex_pose_list_res[j_r1].center[0];
+            e_intra_rank1 = scores[j_r1].center[0];
         }
 
         pose_diag[i].assign(filtered_pose_inds_list[i].size(), ScoreDiag{});
         int diag_slot = 0;
         for (auto& j: filtered_pose_inds_list[i]){
             ScoreDiag& dg = pose_diag[i][diag_slot++];
-            score(flex_pose_list_res + j, flex_pose_list_real_res + list_i_real[j * 2], udfix_mol, mol, dock_param.box, type_props,
+            score(scores + j, flex_pose_list_real_res + list_i_real[j * 2], udfix_mol, mol, dock_param.box, type_props,
                   dock_param.angular_hbond, &h_topo, rh_topo, &dg);
             if (!mol.ring.rows.empty()){
                 // the search's ring term on the written pose (ext/bias/ring_term.h), reported as ud2_ring_bias_raw
@@ -528,32 +497,13 @@ void DockTask::run_score(){
                 dg.bias_energy = pose_bias.at(j);
                 dg.has_bias_energy = true;
             }
-            flex_pose_list_res[j].rot_vec[1] = flex_pose_list_res[j].center[0] + flex_pose_list_res[j].center[1] +
-                flex_pose_list_res[j].center[2]; // Total
+            scores[j].rot_vec[1] = scores[j].center[0] + scores[j].center[1] +
+                scores[j].center[2]; // Total
 
-            Real e_inter = flex_pose_list_res[j].rot_vec[1] - e_intra_rank1; // Real adopted inter
+            Real e_inter = scores[j].rot_vec[1] - e_intra_rank1; // Real adopted inter
             // Free Energy of Binding
-            flex_pose_list_res[j].rot_vec[0] = v.vina_conf_indep(e_inter, n_tors);  // Affinity
-            flex_pose_list_res[j].rot_vec[3] = flex_pose_list_res[j].rot_vec[0] - e_inter;  // Conf-Independent
-
-            // FF energy computation (when DMS data loaded, regardless of --decomp)
-            if (ff_ref.loaded) {
-                auto ff_terms = score_decomp_ff(flex_pose_list_res + j, ff_ref);
-
-                // Sum per-atom terms to get molecule-level energies
-                Real ff_total = 0, ff_inter_sum = 0, ff_intra_sum = 0;
-                for (const auto& t : ff_terms) {
-                    ff_inter_sum += t.inter_lj + t.inter_coulomb;
-                    ff_intra_sum += t.intra_lj + t.intra_coulomb + t.torsion + t.bond + t.angle;
-                    ff_total     += t.total;
-                }
-                ff_pose_energies[i].push_back({ff_total, ff_inter_sum, ff_intra_sum});
-
-                // Per-atom decomp data (only when --decomp is enabled)
-                if (dock_param.decomp) {
-                    ff_decomp_data[i].push_back(std::move(ff_terms));
-                }
-            }
+            scores[j].rot_vec[0] = v.vina_conf_indep(e_inter, n_tors);  // Affinity
+            scores[j].rot_vec[3] = scores[j].rot_vec[0] - e_inter;  // Conf-Independent
 
             // Per-atom / per-residue decomposition of the inter part of vina_pose_score
             // (only when --decomp is enabled)
@@ -572,17 +522,7 @@ void DockTask::run_score(){
         if (h_topo.h_start != nullptr){
             free_bonded_h_topo(h_topo);
         }
-      } catch (const std::exception& e) {
-        // an exception must not leave the parallel region; the first one is rethrown below
-#ifdef _OPENMP
-        #pragma omp critical(run_score_error)
-#endif
-        if (first_error.empty()) first_error = e.what();
-      }
-    }
-    if (!first_error.empty()){
-        throw std::runtime_error(first_error);
-    }
+    });
 
     // Pass 2: the per-ligand affinity table, serial and in ligand order (same lines as before)
     for (int i = 0; i < nflex; i ++){
@@ -595,7 +535,7 @@ void DockTask::run_score(){
         for (auto& j: filtered_pose_inds_list[i]){
             pose_num ++;
             if(show_score){
-                spdlog::info(show_format, pose_num, flex_pose_list_res[j].rot_vec[0]);
+                spdlog::info(show_format, pose_num, scores[j].rot_vec[0]);
             }
         }
         if(show_score){
@@ -608,11 +548,51 @@ void DockTask::run_score(){
 
 
 
+void DockTask::score_final_ff_poses(){
+    if (ff_min_data_list.empty() && !ff_min_data.loaded) return;
+    ff_pose_energies.resize(nflex);
+    if (dock_param.decomp) ff_decomp_data.resize(nflex);
+    score_ligands(nflex, dock_param.ncpu, [&](int i) {
+        const FFMinData& ff = ff_min_data_list.empty() ? ff_min_data : ff_min_data_list[i];
+        if (!ff.loaded || filtered_pose_inds_list[i].empty()) return;
+        const auto& mol = udflex_mols[i];
+        BondedHTopo h_topo = {};
+        if (ff_minimized[i] && dock_param.angular_hbond)
+            build_bonded_h_topo(h_topo, mol.coords.data(), mol.vina_types.data(), mol.natom);
+        SF.set_weights(dock_param.has_affinity_weights ? dock_param.affinity_weights : dock_param.pose_weights());
+        Real top_intra = 0;
+        for (size_t rank = 0; rank < filtered_pose_inds_list[i].size(); ++rank) {
+            auto& pose = flex_pose_list_res[filtered_pose_inds_list[i][rank]];
+            if (ff_minimized[i]) {
+                FlexPose energies{};
+                score(&energies, pose.coords, udfix_mol, mol, dock_param.box, type_props,
+                      dock_param.angular_hbond, &h_topo, &udfix_mol.rec_donor_h);
+                if (rank == 0) top_intra = energies.center[0];
+                const Real total = energies.center[0] + energies.center[1] + energies.center[2];
+                auto& diag = pose_diag[i][rank];
+                diag.opt_ff_affinity = SF.vina_conf_indep(total - top_intra, mol.torsions.size() + mol.ff_only_torsions.size());
+                diag.has_opt_ff_affinity = true;
+            }
+            auto terms = score_decomp_ff(&pose, ff);
+            std::array<Real, 3> sums{};
+            for (const auto& atom : terms) {
+                sums[0] += atom.total;
+                sums[1] += atom.inter_lj + atom.inter_coulomb;
+                sums[2] += atom.intra_lj + atom.intra_coulomb + atom.torsion + atom.bond + atom.angle;
+            }
+            ff_pose_energies[i].push_back(sums);
+            if (dock_param.decomp) ff_decomp_data[i].push_back(std::move(terms));
+        }
+        if (h_topo.h_start) free_bonded_h_topo(h_topo);
+    });
+}
+
 void DockTask::dump_poses(){
+    const FlexPose* scores = scored_poses.empty() ? flex_pose_list_res : scored_poses.data();
     if (!sdf_mol_list.empty() && !fp_sdf.empty()) {
         // Multi-ligand: per-ligand SDF data
         write_poses_to_sdf(fp_sdf, sdf_mol_list, fns_flex, filtered_pose_inds_list,
-            flex_pose_list_res, flex_pose_list_real_res, list_i_real,
+            scores, flex_pose_list_real_res, list_i_real,
             decomp_data, ff_decomp_data, ff_pose_energies,
             residue_decomp_data, udfix_mol.residues, pose_diag,
             pose_score_parts, dock_param.pose_weights());
@@ -620,7 +600,7 @@ void DockTask::dump_poses(){
         // Single-ligand: wrap in a vector
         write_poses_to_sdf(fp_sdf, std::vector<SDFMolData>{sdf_mol}, fns_flex,
             filtered_pose_inds_list,
-            flex_pose_list_res, flex_pose_list_real_res, list_i_real,
+            scores, flex_pose_list_real_res, list_i_real,
             decomp_data, ff_decomp_data, ff_pose_energies,
             residue_decomp_data, udfix_mol.residues, pose_diag,
             pose_score_parts, dock_param.pose_weights());

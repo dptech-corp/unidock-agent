@@ -15,7 +15,7 @@ option(USE_CUDA "Build with CUDA GPU support" OFF)
 option(USE_OPENMP "Build with OpenMP parallelization (for CPU backend)" ON)
 
 # ------------------------------ Options for Developers
-set(VERSION_NUMBER 0.4.6)
+set(VERSION_NUMBER 0.4.7)
 
 # For Building Stage
 link_directories(${CMAKE_SOURCE_DIR}/lib)

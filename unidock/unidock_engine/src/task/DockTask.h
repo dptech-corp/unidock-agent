@@ -65,11 +65,11 @@ private:
     int n_atom_all_flex = 0;
     int n_dihe_all_flex = 0;
     std::vector<int> list_i_real; // record indices/ranges of coords & dihedrals in Real data, size: nflex * exhaustiveness
-    FlexPose* flex_pose_list_res; // size: nflex * exhaustiveness todo: add a member score instead of these usurpers
+    FlexPose* flex_pose_list_res = nullptr; // size: nflex * exhaustiveness todo: add a member score instead of these usurpers
     // Finally, use center[3] to record intra, inter, penalty
     // then use orientation[4] to record Predicted Free Energy of Binding, Total score, inter(contains penalty) score, conf_independent part
 
-    Real* flex_pose_list_real_res;
+    Real* flex_pose_list_real_res = nullptr;
     std::vector<std::vector<int>> clustered_pose_inds_list; // global ind
     std::vector<std::vector<int>> filtered_pose_inds_list; // global ind
 
@@ -134,6 +134,11 @@ private:
 
     // -------------------- Functions
     void prepare_vina();
+    std::vector<FlexPose> scored_poses;
+    std::vector<bool> ff_minimized;  // per ligand, set only for poses submitted to the minimizer
+    void select_search_candidates();
+    void load_selected_poses();
+    void score_final_ff_poses();
     void run_search();
     void run_rescore();   // CUDA GRID path: analytic energies of the search outputs before clustering
     void run_cluster();

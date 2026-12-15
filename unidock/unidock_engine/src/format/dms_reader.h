@@ -244,4 +244,8 @@ void read_multi_ligand_dms_full(const std::string& dms_path,
                                 const AtomTypeProps& type_props,
                                 bool use_tor_lib);
 
+/// External ranker output in SDF atom order. Missing ligands have zero selected poses.
+std::vector<std::vector<std::vector<Real>>> read_selected_poses(
+    const std::string& path, const std::vector<std::string>& names);
+
 #endif // DMS_READER_H

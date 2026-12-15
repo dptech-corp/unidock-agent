@@ -179,6 +179,9 @@ DockParam parse_config(const YAML::Node& config, RunConfig& run){
     run.ligand_dms_full = get_config_with_err<std::string>(config, "Inputs", "ligand_dms_full", std::string(""));
     run.receptor_dms_full = get_config_with_err<std::string>(config, "Inputs", "receptor_dms_full", std::string(""));
 
+    if (config["Inputs"]["selected_poses"])
+        dock_param.selected_poses = config["Inputs"]["selected_poses"].as<std::string>();
+
     bool use_tor_lib = get_config_with_err<bool>(config, "Advanced", "tor_lib", true);
     if (not use_tor_lib){
         spdlog::warn("Torsion Library is NOT used.");

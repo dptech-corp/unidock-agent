@@ -427,6 +427,7 @@ static UDFlexMol ff_torsion_mol(const UDFlexMol& m) {
 #endif
 
 void DockTask::run_ff_minimize() {
+    ff_minimized.assign(nflex, false);
     bool has_ff = !ff_min_data_list.empty() || ff_min_data.loaded;
     if (!has_ff || dock_param.ff_minimize_steps <= 0) {
         return;
@@ -468,9 +469,10 @@ void DockTask::run_ff_minimize() {
         }
 
         auto& filtered_inds = filtered_pose_inds_list[i];
+        if (filtered_inds.empty()) continue;
+        ff_minimized[i] = true;
 
 #if USE_CUDA
-        if (filtered_inds.empty()) continue;
         FFCudaLigand ligand{&ff_ref, &udflex_mols[i], {}};
         const auto& constrained = dock_param.constrained_atom_indices_per_flex;
         if (dock_param.ff_minimize_mode == FFMIN_CARTESIAN && size_t(i) < constrained.size()) {

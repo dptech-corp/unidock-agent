@@ -154,6 +154,8 @@ struct BondedHTopo {
  * be swept in Python against a single docking run.
  */
 struct ScoreDiag {
+    bool has_opt_ff_affinity = false;
+    Real opt_ff_affinity = 0;
     Real polar_env = 0;      ///< sum over class atoms of 1 - exp(-n_a / POLAR_ENV_CAP)
     Real arom_contact = 0;   ///< sum of the hydrophobic ramp over aromatic C x ring C pairs
     Real torsion_strain = 0; ///< sum of the per-quadruple torsional penalties
@@ -350,6 +352,7 @@ struct DockParam{
 
     // FF parameters: DMS paths enable FF energy scoring; ff_minimize_steps controls optimization
     int ff_minimize_steps = 0;       // 0 = FF disabled, >0 = FF minimize with N steps
+    std::string selected_poses;       // optional SQLite input of externally ranked coordinates
     std::string ligand_dms_path;     // DMS file for ligand (GAFF2)
     std::string protein_dms_path;    // DMS file for protein (ff14SB)
     FFMinimizeMode ff_minimize_mode = FFMIN_INTERNAL;

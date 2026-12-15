@@ -284,6 +284,8 @@ def run_engine_subprocess(
     """Run engine via ud2 binary as subprocess (avoids msys library conflict). A top-level plugin block the binary
     predates, or ring-bias input it predates (the bias block's ring sub-block, the ring tables of the ligand DMS), is
     refused before anything is written (require_engine_blocks)."""
+    if cfg.ff_minimize_steps > 0 and ud2_version(ud2_bin) < (0, 4, 7):
+        raise RuntimeError("Final-pose FF minimization with pre/post Vina affinities requires ud2 >= 0.4.7")
     require_engine_blocks(ud2_bin, extra_blocks, cfg.inputs.get('ligand_dms_full'))
     config_yaml_path = os.path.join(cfg.working_dir, '_ud2_engine_config.yaml')
     with open(config_yaml_path, 'w') as f:
@@ -341,6 +343,10 @@ def run_engine_pybind11(cfg: EngineConfig, extra_blocks: Optional[Dict[str, Dict
             "Ensure DMS enrichment succeeded."
         )
     pipeline = importlib.import_module('unidock_engine.api.python.pipeline')
+    if cfg.ff_minimize_steps > 0 and (pipeline_version(pipeline) or ()) < (0, 4, 7):
+        raise RuntimeError("Final-pose FF minimization with pre/post Vina affinities requires ud2 >= 0.4.7")
+    if 'selected_poses' in cfg.inputs:
+        extra_kwargs['selected_poses'] = cfg.inputs['selected_poses']
     if dms_has_ring_bias(ligand_dms):
         version = pipeline_version(pipeline)
         if version is None or version < RING_BIAS_MIN_VERSION:

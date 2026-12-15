@@ -167,6 +167,12 @@ void write_poses_to_sdf(
 
             // --- Properties block ---
             for (const auto& p : sdf_mol.properties) {
+                // These fields belong to this docking run even if the input was a previously scored SDF.
+                if (p.key == "vina_pose_score" || p.key == "vina_affinity_score" ||
+                    p.key == "opt_ff_vina_affinity_score" || p.key == "vina_binding_free_energy" ||
+                    p.key == "ff_total_energy" || p.key == "ff_interaction_energy" ||
+                    p.key == "ff_intra_ligand_energy" || p.key.rfind("atom_ff_", 0) == 0 ||
+                    p.key.rfind("decomp_unwritten_ff_", 0) == 0) continue;
                 write_prop(f, p.key.c_str(), p.value.c_str());
             }
 
@@ -201,6 +207,7 @@ void write_poses_to_sdf(
             if (i < static_cast<int>(pose_diag.size())
                 && pose_local_idx < static_cast<int>(pose_diag[i].size())) {
                 const ScoreDiag& dg = pose_diag[i][pose_local_idx];
+                if (dg.has_opt_ff_affinity) write_prop_real(f, "opt_ff_vina_affinity_score", dg.opt_ff_affinity);
                 write_prop_real(f, "ud2_polar_env_raw", dg.polar_env);
                 write_prop_real(f, "ud2_arom_contact_raw", dg.arom_contact);
                 write_prop_real(f, "ud2_torsion_strain_raw", dg.torsion_strain);
