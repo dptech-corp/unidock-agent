@@ -263,6 +263,10 @@ Preprocessing:
 The values shown are the defaults. `search_mode` presets are CUDA 128/20, 256/30 and 512/40 (exhaustiveness /
 mc_steps) and half the exhaustiveness on CPU; write `search_mode: free` to use your own values.
 
+For fixed-pose scoring without a GPU, set `Settings.task` to `score`, keep `cnn_rescore: false`
+and leave `ff_minimize_steps` at 0. Both engine builds score the input coordinates on the CPU.
+Requesting FF minimization uses the configured engine backend and requires a GPU in a CUDA build.
+
 Plugin blocks go next to these:
 
 ```yaml

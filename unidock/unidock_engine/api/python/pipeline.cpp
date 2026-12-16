@@ -2,9 +2,6 @@
 #include <vector>
 #include <filesystem>
 
-#if USE_CUDA
-#include <cuda_runtime.h>
-#endif
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -195,29 +192,8 @@ void RunDockingPipeline(
         spdlog::error("No flexible molecules found");
     }
 
-    // get total memory in MB and leave 5%
-    float max_memory = sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGE_SIZE) / 1024 / 1024 * 0.95;
-#if USE_CUDA
-    int deviceCount = 0;
-    checkCUDA(cudaGetDeviceCount(&deviceCount));
-    if (deviceCount == 0) {
-        spdlog::critical("No CUDA device is found!");
-        exit(1);
-    }
-    checkCUDA(cudaSetDevice(gpu_device_id));
-    spdlog::info("Set GPU device id to {:d}", gpu_device_id);
-    size_t avail, total;
-    cudaMemGetInfo(&avail, &total);
-    spdlog::info("Available Memory = {:d} MB   Total Memory = {:d} MB",
-        avail / 1024 / 1024, total / 1024 / 1024);
-    int max_gpu_memory = avail / 1024 / 1024 * 0.95; // leave 5%
-    if (max_gpu_memory > 0 && max_gpu_memory < max_memory) {
-        max_memory = (float) max_gpu_memory;
-    }
-#else
-    spdlog::info("Running on CPU backend");
-    spdlog::info("Available Memory = {:.0f} MB", max_memory);
-#endif
+    if (task == "score") set_score_task(dock_param);
+    const int max_memory = setup_screening_backend(dock_param, gpu_device_id);
 
     if (!dock_param.constrained_atom_indices_per_flex.empty() &&
         dock_param.constrained_atom_indices_per_flex.size() != flex_mol_list.size()) {
@@ -243,14 +219,6 @@ void RunDockingPipeline(
 
     } else if (task == "score"){
         spdlog::info("----------------------- RUN Only Scoring -----------------------");
-        set_randomize(dock_param, false);
-        dock_param.exhaustiveness = dock_param.selected_poses.empty() ? 1 : dock_param.num_pose;
-        dock_param.mc_steps = 0;
-        dock_param.opt_steps = 0;
-        dock_param.refine_steps = 0;
-        dock_param.num_pose = dock_param.exhaustiveness;
-        dock_param.energy_range = 999;
-        dock_param.rmsd_limit = 999;
         run_screening(fix_mol, flex_mol_list, fns_flex, output_dir, dock_param, max_memory, vdw_radii, type_props, name_base, ff_data_list, sdf_data_list);
 
     } else if (task == "benchmark_one"){

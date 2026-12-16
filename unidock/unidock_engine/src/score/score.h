@@ -232,8 +232,6 @@ void score(FlexPose* out_pose, const Real* flex_coords, const UDFixMol& udfix_mo
     }
 
     // -- Compute inter-molecular energy: flex-protein
-    int atom_id = udflex_mol.inter_pairs[0]; // begin from
-    Real atom_e = 0;
     // Apolar-environment credit: soft count of receptor hydrophobic carbons around every weakly
     // polar ligand atom, saturated per atom. Accumulated in the pair loop, reduced afterwards.
     const Real w_polar_env = sf.weight_polar_env_val();
@@ -260,11 +258,6 @@ void score(FlexPose* out_pose, const Real* flex_coords, const UDFixMol& udfix_mo
     Real elec_neu = 0, elec_chg = 0;
     for (int i = 0; i < udflex_mol.inter_pairs.size() / 2; i ++){
         int i1 = udflex_mol.inter_pairs[i * 2], i2 = udflex_mol.inter_pairs[i * 2 + 1];
-        if (i1 > atom_id){
-            // DPrintCPU("Atom %d e_inter = %f\n", atom_id, atom_e);
-            atom_e = 0;
-            atom_id ++;
-        }
         // Cartesian distances won't be saved
         Real r_vec[3] = {
             udfix_mol.coords[i2 * 3] - flex_coords[i1 * 3],
@@ -321,10 +314,8 @@ void score(FlexPose* out_pose, const Real* flex_coords, const UDFixMol& udfix_mo
             }
             // printf("Atom %d %d e=%f\n", i1, i2, e);
             e_inter += e;
-            atom_e += e;
         }
     }
-    // DPrintCPU("Atom %d e_inter = %f\n", atom_id, atom_e);
 
     if (use_polar_env){
         Real credit = 0;

@@ -377,6 +377,8 @@ struct DockParam{
     // Empty inner vector for a given ligand = no constraint for that ligand.
     std::vector<std::vector<int>> constrained_atom_indices_per_flex;
 
+    // Only the score task without minimization can bypass the search backend.
+    bool fixed_pose_scoring = false;
     // FF parameters: DMS paths enable FF energy scoring; ff_minimize_steps controls optimization
     int ff_minimize_steps = 0;       // 0 = FF disabled, >0 = FF minimize with N steps
     std::string selected_poses;       // optional SQLite input of externally ranked coordinates

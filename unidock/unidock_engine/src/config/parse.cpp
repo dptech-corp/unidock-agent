@@ -43,6 +43,18 @@ void set_randomize(DockParam& dp, bool randomize){
     dp.policy.randomize = randomize;
 }
 
+void set_score_task(DockParam& dp){
+    dp.fixed_pose_scoring = dp.ff_minimize_steps == 0;
+    set_randomize(dp, false);
+    dp.exhaustiveness = dp.selected_poses.empty() ? 1 : dp.num_pose;
+    dp.mc_steps = 0;
+    dp.opt_steps = 0;
+    dp.refine_steps = 0;
+    dp.num_pose = dp.exhaustiveness;
+    dp.energy_range = 999;
+    dp.rmsd_limit = 999;
+}
+
 void set_tor_lib(DockParam& dp, bool use_tor_lib){
     dp.policy.use_torsion_ranges = use_tor_lib;
 }

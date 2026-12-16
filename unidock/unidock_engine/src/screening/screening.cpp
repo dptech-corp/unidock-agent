@@ -6,6 +6,7 @@
 #include "myutils/myio.h"
 #include "task/DockTask.h"
 #include <stdexcept>
+#include <unistd.h>
 #include "screening.h"
 #if USE_CUDA
 #include "cuda/common.cuh"
@@ -15,6 +16,34 @@ static const int STRIDE_POSE = 4;
 static const int STRIDE_G = 6;   // task.cu allocates STRIDE_G (common.cuh) gradient slots per pose
 #endif
 #include <spdlog/spdlog.h>
+
+int setup_screening_backend(const DockParam& params, int gpu_device_id) {
+    const int host_mb = sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGE_SIZE) / 1024 / 1024 * 0.95;
+    if (params.fixed_pose_scoring) {
+        spdlog::info("Scoring fixed poses on CPU");
+        return host_mb;
+    }
+#if USE_CUDA
+    int count = 0;
+    checkCUDA(cudaGetDeviceCount(&count));
+    if (count == 0) {
+        spdlog::critical("No CUDA device is found!");
+        exit(1);
+    }
+    checkCUDA(cudaSetDevice(gpu_device_id));
+    spdlog::info("Set GPU device id to {:d}", gpu_device_id);
+    size_t avail, total;
+    checkCUDA(cudaMemGetInfo(&avail, &total));
+    spdlog::info("Available Memory = {:d} MB   Total Memory = {:d} MB",
+                 avail / 1024 / 1024, total / 1024 / 1024);
+    const int gpu_mb = avail / 1024 / 1024 * 0.95;
+    return gpu_mb > 0 ? std::min(host_mb, gpu_mb) : host_mb;
+#else
+    spdlog::info("Running on CPU backend");
+    spdlog::info("Available Memory = {} MB", host_mb);
+    return host_mb;
+#endif
+}
 
 /**
  * @brief Group ligands into groups, for better managing cuda kernels and optimizing performances

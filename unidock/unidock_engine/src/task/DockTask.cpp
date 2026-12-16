@@ -9,6 +9,7 @@
 #include <cstdlib>  // std::getenv
 #include <map>
 #include <memory>
+#include <limits>
 #include <stdexcept>
 #ifdef _OPENMP
 #include <omp.h>
@@ -71,10 +72,8 @@ void DockTask::run(){
         }
     }
 
-#if USE_CUDA
-    // FF scoring in run_score reads the CPU constants on CUDA builds.
+    // The host scoring path is shared by both builds, including runs without device allocation.
     init_constants_cpu(dock_param, type_props, vdw_radii);
-#endif
 
     try {
         // compute necessary sizes
@@ -82,6 +81,12 @@ void DockTask::run(){
     } catch (const std::exception& e) {
         spdlog::critical("Failed to prepare Vina: {}", e.what());
         throw;  // the device state is unusable after this; a later stage would read missing buffers
+    }
+
+    if (dock_param.fixed_pose_scoring) {
+        prepare_fixed_poses();
+        score_and_dump();
+        return;
     }
 
     try {
@@ -95,19 +100,60 @@ void DockTask::run(){
         if (dock_param.selected_poses.empty()) {
             select_search_candidates();
         } else {
+            cp_to_cpu();
             load_selected_poses();
         }
-        run_score();
-        run_ff_minimize();
-        score_final_ff_poses();
-        spdlog::info("Dumping the poses...");
-        dump_poses();
-        spdlog::info("Dumping is done.");
+        score_and_dump();
     } catch (...) {
         free_device();
         throw;
     }
     free_device();
+}
+
+void DockTask::score_and_dump(){
+    run_score();
+    run_ff_minimize();
+    score_final_ff_poses();
+    spdlog::info("Dumping the poses...");
+    dump_poses();
+    spdlog::info("Dumping is done.");
+}
+
+void DockTask::prepare_fixed_poses(){
+    // The scorer and SDF writer index a flat array of (XYZ, dihedral) blocks.
+    // Fixed coordinates need no dihedrals, search topology, maps or device buffers.
+    const int slots = dock_param.exhaustiveness;
+    if (slots < 1) throw std::invalid_argument("Fixed-pose scoring needs a positive pose count");
+    const bool selected = !dock_param.selected_poses.empty();
+    list_i_real = {0};
+    for (const auto& mol : udflex_mols) {
+        if (mol.natom <= 0 || mol.coords.size() != 3 * size_t(mol.natom))
+            throw std::runtime_error("Invalid fixed-pose coordinates for " + mol.name);
+        if (mol.coords.size() > size_t(std::numeric_limits<int>::max() - list_i_real.back()) / slots)
+            throw std::overflow_error("Fixed-pose coordinates exceed the SDF offset range");
+        for (int rank = 0; rank < slots; ++rank) {
+            const int end = list_i_real.back() + mol.coords.size();
+            list_i_real.push_back(end);
+            list_i_real.push_back(end);
+        }
+    }
+    fixed_coords.resize(list_i_real.back());
+    scored_poses.resize(size_t(nflex) * slots);
+    flex_pose_list_real_res = fixed_coords.data();
+    flex_pose_list_res = scored_poses.data();
+    for (size_t j = 0; j < scored_poses.size(); ++j)
+        scored_poses[j].coords = fixed_coords.data() + list_i_real[2 * j];
+    if (selected) {
+        load_selected_poses();
+        return;
+    }
+    filtered_pose_inds_list.resize(nflex);
+    for (int i = 0; i < nflex; ++i) {
+        const auto& xyz = udflex_mols[i].coords;
+        std::copy(xyz.begin(), xyz.end(), scored_poses[i].coords);
+        filtered_pose_inds_list[i].push_back(i);
+    }
 }
 
 void DockTask::select_search_candidates(){
@@ -123,7 +169,6 @@ void DockTask::select_search_candidates(){
 }
 
 void DockTask::load_selected_poses(){
-    cp_to_cpu();
     std::vector<std::string> names;
     for (int i = 0; i < nflex; ++i)
         names.push_back(sdf_mol_list.empty() ? sdf_mol.mol_name : sdf_mol_list.at(i).mol_name);

@@ -135,7 +135,10 @@ private:
     // -------------------- Functions
     void prepare_vina();
     std::vector<FlexPose> scored_poses;
+    std::vector<Real> fixed_coords;  // host-owned XYZ for the score task without minimization
     std::vector<bool> ff_minimized;  // per ligand, set only for poses submitted to the minimizer
+    void prepare_fixed_poses();
+    void score_and_dump();
     void select_search_candidates();
     void load_selected_poses();
     void score_final_ff_poses();

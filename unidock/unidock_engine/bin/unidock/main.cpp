@@ -4,12 +4,8 @@
 #include <fstream>
 #include <vector> // ligand paths
 #include <algorithm> // std::any_of
-#if USE_CUDA
-#include <cuda_runtime.h>
-#endif
 #include <yaml-cpp/yaml.h>
 
-#include <unistd.h>
 #if USE_OPENMP
 #include <omp.h>
 #endif
@@ -249,33 +245,8 @@ int main(int argc, char* argv[])
         spdlog::error("No flexible molecules found");
     }
 
-    // get total memory in MB and leave 5%
-    float max_memory = sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGE_SIZE) / 1024 / 1024 * 0.95;
-    
-#if USE_CUDA
-    int deviceCount = 0;
-    checkCUDA(cudaGetDeviceCount(&deviceCount));
-    if (deviceCount > 0) {
-        const int device_id = run.gpu_device_id;
-        checkCUDA(cudaSetDevice(device_id));
-        spdlog::info("Set GPU device id to {:d}", device_id);
-        size_t avail, total;
-        cudaMemGetInfo(&avail, &total);
-        spdlog::info("Available Memory = {:d} MB   Total Memory = {:d} MB",
-            avail / 1024 / 1024, total / 1024 / 1024);
-        int max_gpu_memory = avail / 1024 / 1024 * 0.95; // leave 5%
-        if (max_gpu_memory > 0 && max_gpu_memory < max_memory) {
-            max_memory = (float) max_gpu_memory;
-        }
-    } else{
-        spdlog::critical("No CUDA device is found!");
-        exit(1);
-    }
-#else
-    // CPU backend - use system memory
-    spdlog::info("Running on CPU backend");
-    spdlog::info("Available Memory = {:.0f} MB", max_memory);
-#endif
+    if (task == "score") set_score_task(dock_param);
+    const int max_memory = setup_screening_backend(dock_param, run.gpu_device_id);
 
     // Merged multi-ligand input: the per-ligand FF was read from the Inputs files above
     if (std::any_of(ff_data_list.begin(), ff_data_list.end(), [](const FFMinData& ff) { return ff.loaded; })) {
@@ -301,14 +272,6 @@ int main(int argc, char* argv[])
 
     } else if (task == "score"){
         spdlog::info("----------------------- RUN Only Scoring -----------------------");
-        set_randomize(dock_param, false);
-        dock_param.exhaustiveness = dock_param.selected_poses.empty() ? 1 : dock_param.num_pose;
-        dock_param.mc_steps = 0;
-        dock_param.opt_steps = 0;
-        dock_param.refine_steps = 0;
-        dock_param.num_pose = dock_param.exhaustiveness;
-        dock_param.energy_range = 999;
-        dock_param.rmsd_limit = 999;
         run_screening(fix_mol, flex_mol_list, fns_flex, dp_out, dock_param, max_memory, vdw_radii, type_props, name_base, ff_data_list, sdf_data_list);
 
     } else if (task == "benchmark_one"){
