@@ -54,6 +54,16 @@ class CovalentPlugin(Plugin):
         if hook not in hooks:
             hooks.append(hook)
 
+    def ligand_for_dms(self, mol):
+        if not self.enabled:
+            return mol
+        # The Vina topology omits the attachment markers. Keeping them in the
+        # DMS shifts the atom indices of every subsequent FF and SDF atom.
+        from rdkit import Chem
+        prepared = Chem.DeleteSubstructs(mol, Chem.MolFromSmarts('[#0]'))
+        Chem.SanitizeMol(prepared)
+        return prepared
+
     def search_policy(self) -> Dict[str, Any]:
         """Constraint docking: the engine keeps the ligand root (the covalent anchor fragment) where the input puts
         it. The engine binary forces randomize off under constraint docking itself (main.cpp), so the YAML's

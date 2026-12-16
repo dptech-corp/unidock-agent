@@ -114,7 +114,7 @@ class CLICommand:
             '--cnn_rescore',
             action='store_true',
             default=False,
-            help='Reorder each ligand\'s poses by the engine score blended with the gnina pose-CNN ensemble '
+            help='Reorder each ligand\'s poses by the gnina pose-CNN ensemble score (default) or the configured blend '
                  '(torch, and molgrid in the CUDA builds, come with unidock2; UD2_CNN_PYTHON runs the stage in another '
                  'interpreter; '
                  'equivalent to Settings: cnn_rescore: true)',
@@ -123,10 +123,13 @@ class CLICommand:
         parser.add_argument(
             '--ff_minimize_steps',
             type=int,
-            default=0,
+            default=None,
             help='Number of FF minimization steps after filtering (default 0 = disabled). '
                  'Requires receptor and ligand inputs in DMS format.',
         )
+
+        parser.add_argument('--ff_minimize_mode', choices=('internal', 'cartesian'),
+                            help='Coordinates used for final force-field minimization')
 
         for plugin_cls in plugin_classes():            # each installed plugin's options (plugins.registry)
             plugin_cls.cli_options(parser)
@@ -255,7 +258,10 @@ class CLICommand:
         ## Handle --decomp flag
         decomp = getattr(args, 'decomp', False)
 
-        ff_minimize_steps = getattr(args, 'ff_minimize_steps', 0)
+        for name in ('ff_minimize_steps', 'ff_minimize_mode'):
+            value = getattr(args, name, None)
+            if value is not None:
+                kwargs_dict[name] = value
 
         if getattr(args, 'cnn_rescore', False):
             kwargs_dict['cnn_rescore'] = True
@@ -277,7 +283,6 @@ class CLICommand:
                 working_dir_name=temp_dir_name,
                 docking_pose_sdf_file_name=docking_pose_sdf_file_name,
                 decomp=decomp,
-                ff_minimize_steps=ff_minimize_steps,
                 **kwargs_dict,
             )
 

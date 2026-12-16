@@ -49,9 +49,14 @@ Total Score, Intra-molecular Score, Inter-molecular Score, Conformation-independ
 Penalty Score]`.
 
 #### score
-Just provide score for the current pose of each providing ligand. No 
-randomization/searching/optimization/clustering/filtering/refinement will be performed.
-Only the given pose and its energy terms will be saved to the result SDF file.
+With `Advanced.ff_minimize_steps: 0` (the default), both the executable and the Python binding
+score fixed coordinates on the CPU, even in CUDA builds. This bypasses CUDA initialization,
+grid generation, search, clustering and refinement. The engine scores one input pose per
+ligand or preserves the supplied order when `Inputs.selected_poses` is set. FF energy
+reporting and decomposition remain available with parameterized inputs.
+
+Positive `ff_minimize_steps` requests relaxation and uses the compiled backend, which
+requires a GPU for CUDA builds.
 
 #### optimize
 Just optimize the input ligand pose. No randomization/searching/optimization/clustering/filtering will be performed.

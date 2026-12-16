@@ -9,6 +9,7 @@
 #include <sstream>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 #include <string>
 
@@ -278,6 +279,48 @@ TEST_CASE("write_poses_to_sdf: multiple poses produce multiple records", "[sdf_w
     }
 
     std::remove(tmp.c_str());
+}
+
+
+TEST_CASE("write_poses_to_sdf: Cartesian diagnostics follow rank and replace stale fields", "[sdf_writer][ff_status]") {
+    auto mol = make_h2o_sdf_mol();
+    for (const char* key : {"ff_minimize_status", "ff_minimize_steps", "ff_minimize_gradient_norm",
+                            "ff_total_energy", "atom_ff_bond", "opt_ff_vina_affinity_score",
+                            "vina_affinity_score", "vina_inter", "vina_pose_intra", "ud2_pose_index",
+                            "atom_inter_energy", "residue_labels", "residue_gauss1"})
+        mol.properties.push_back({key, "stale"});
+    mol.properties.push_back({"atom_annotation", "keep"});
+    PoseFixture fix(3, 2);
+    fix.filtered_pose_inds[0] = {1, 0};
+    const auto tmp = make_tmp_path("ff_status");
+    std::vector<std::vector<ScoreDiag>> diag(1, std::vector<ScoreDiag>(2));
+    const Real nan = std::numeric_limits<Real>::quiet_NaN();
+    diag[0][0].ff_minimize = {CartesianStop::nonfinite, 0, nan};
+    diag[0][1].ff_minimize = {CartesianStop::gradient, 7, Real(.09999)};
+    diag[0][1].has_opt_ff_affinity = true;
+    diag[0][1].opt_ff_affinity = Real(-8.5);
+    std::vector<std::vector<std::array<Real, 3>>> energies{{{nan, 0, nan}, {1, 2, -1}}};
+    write_poses_to_sdf(tmp, {mol}, fix.flex_names, fix.filtered_pose_inds, fix.poses.data(), fix.coords.data(),
+                       fix.list_i_real, {}, {}, energies, {}, {}, diag);
+    const auto text = read_file(tmp);
+    std::remove(tmp.c_str());
+    CHECK(text.find("stale") == std::string::npos);
+    CHECK(text.find("nan") == std::string::npos);
+    REQUIRE(text.find("$$$$") != std::string::npos);
+    const auto failed = text.substr(0, text.find("$$$$")), ok = text.substr(text.find("$$$$"));
+    CHECK(prop_value(failed, "atom_annotation") == "keep");
+    CHECK(prop_value(failed, "vina_affinity_score") == "-8.000");
+    CHECK(prop_value(failed, "ff_minimize_status") == "nonfinite energy or gradient");
+    CHECK(prop_value(failed, "ff_minimize_steps") == "0");
+    CHECK(prop_value(failed, "ff_minimize_gradient_norm").empty());
+    CHECK(prop_value(failed, "opt_ff_vina_affinity_score").empty());
+    CHECK(prop_value(failed, "ff_total_energy").empty());
+    CHECK(prop_value(ok, "vina_affinity_score") == "-7.000");
+    CHECK(prop_value(ok, "ff_minimize_status") == "gradient converged");
+    CHECK(prop_value(ok, "ff_minimize_steps") == "7");
+    CHECK(std::stod(prop_value(ok, "ff_minimize_gradient_norm")) == Catch::Approx(.09999).margin(1e-7));
+    CHECK(prop_value(ok, "opt_ff_vina_affinity_score") == "-8.500");
+    CHECK(prop_value(ok, "ff_total_energy") == "1.000");
 }
 
 

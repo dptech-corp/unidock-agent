@@ -11,7 +11,7 @@ void bfgs_ff_cpu(FlexPose* out_x, const FlexTopo& flex_topo,
                  int max_steps, BFGSThreadMemory& mem);
 
 
-void bfgs_ff_cartesian_cpu(FlexPose* out_x, const FlexTopo& flex_topo,
+FFMinimizeResult bfgs_ff_cartesian_cpu(FlexPose* out_x, const FlexTopo& flex_topo,
                            const FixMol& fix_mol, const FFMinData& ff,
                            int max_steps, BFGSThreadMemory& mem,
                            const std::vector<bool>* constrained_atom_mask = nullptr);

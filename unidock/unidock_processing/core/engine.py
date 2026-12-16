@@ -229,19 +229,32 @@ def ud2_version(ud2_bin: str) -> Tuple[int, ...]:
     return tuple(int(part) for part in match.groups())
 
 
-def dms_has_ring_bias(dms_path: Optional[str]) -> bool:
-    """Whether the DMS file carries one of the ring-bias tables (RING_BIAS_TABLES); False for no path or a path
-    that is not an SQLite file."""
+def _dms_has_any_table(dms_path: Optional[str], tables: Tuple[str, ...]) -> bool:
     if not dms_path or not os.path.isfile(dms_path):
         return False
     try:
         with closing(sqlite3.connect(dms_path)) as conn:
+            params = ','.join('?' for _ in tables)
             found = conn.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN (?, ?)", RING_BIAS_TABLES
+                f"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ({params})", tables
             ).fetchone()[0]
     except sqlite3.DatabaseError:
         return False                        # not a DMS: the engine reports the file itself
     return found > 0
+
+
+def dms_has_ring_bias(dms_path: Optional[str]) -> bool:
+    return _dms_has_any_table(dms_path, RING_BIAS_TABLES)
+
+
+def _require_ff_version(cfg: EngineConfig, extra_blocks, version: Tuple[int, ...]) -> None:
+    if version < (0, 4, 7):
+        raise RuntimeError("Final-pose FF minimization with pre/post Vina affinities requires ud2 >= 0.4.7")
+    # Older engines silently ignore the mapped core when switching to Cartesian DOFs.
+    mode = (extra_blocks or {}).get('Advanced', {}).get('ff_minimize_mode')
+    if (version < (0, 4, 8) and cfg.constraint_docking and mode in (1, 'cartesian')
+            and _dms_has_any_table(cfg.inputs.get('ligand_dms_full'), ('ud2_template_core',))):
+        raise RuntimeError("Keeping the mapped template core fixed during Cartesian FF requires ud2 >= 0.4.8")
 
 
 def require_engine_blocks(
@@ -284,6 +297,8 @@ def run_engine_subprocess(
     """Run engine via ud2 binary as subprocess (avoids msys library conflict). A top-level plugin block the binary
     predates, or ring-bias input it predates (the bias block's ring sub-block, the ring tables of the ligand DMS), is
     refused before anything is written (require_engine_blocks)."""
+    if cfg.ff_minimize_steps > 0:
+        _require_ff_version(cfg, extra_blocks, ud2_version(ud2_bin))
     require_engine_blocks(ud2_bin, extra_blocks, cfg.inputs.get('ligand_dms_full'))
     config_yaml_path = os.path.join(cfg.working_dir, '_ud2_engine_config.yaml')
     with open(config_yaml_path, 'w') as f:
@@ -341,6 +356,10 @@ def run_engine_pybind11(cfg: EngineConfig, extra_blocks: Optional[Dict[str, Dict
             "Ensure DMS enrichment succeeded."
         )
     pipeline = importlib.import_module('unidock_engine.api.python.pipeline')
+    if cfg.ff_minimize_steps > 0:
+        _require_ff_version(cfg, extra_blocks, pipeline_version(pipeline) or ())
+    if 'selected_poses' in cfg.inputs:
+        extra_kwargs['selected_poses'] = cfg.inputs['selected_poses']
     if dms_has_ring_bias(ligand_dms):
         version = pipeline_version(pipeline)
         if version is None or version < RING_BIAS_MIN_VERSION:

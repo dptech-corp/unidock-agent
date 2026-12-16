@@ -8,6 +8,7 @@ import os
 import logging
 import shutil
 import signal
+import tempfile
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,7 @@ from unidock_processing.core.dms import (
     ligand_atom_offsets,
 )
 from unidock_processing.core.engine import EngineConfig, find_ud2_binary, run_engine
+from unidock_processing.core.final_ff import minimize_selected_sdf
 from unidock_processing.core.rescore import engine_num_pose, run_cnn_rescore
 from unidock_processing.plugins.base import Plugin, write_skipped_ligands
 from unidock_processing.plugins.registry import load_plugins
@@ -91,6 +93,8 @@ class UnidockProtocolRunner(object):
         cluster_atom_indices_list: Optional[List[Optional[List[int]]]] = None,
         cnn_rescore: bool = False,
         plugins: Optional[List[Plugin]] = None,
+        cnn_ranking: Optional[str] = None,
+        ff_minimize_mode: str | int = "internal",
     ) -> None:
         """*plugins*: configured plugin instances for this run (``Plugin.from_config`` builds them from the YAML
         blocks), each taking the place of the registry's instance of the same name. The template and covalent
@@ -140,9 +144,18 @@ class UnidockProtocolRunner(object):
         self.seed = seed
         self.use_tor_lib = use_tor_lib
         self.decomp = decomp
+        if ff_minimize_mode not in ("internal", "cartesian", 0, 1):
+            raise ValueError("ff_minimize_mode must be internal (0) or cartesian (1)")
+        if ff_minimize_steps < 0:
+            raise ValueError("ff_minimize_steps must be nonnegative")
+        self.ff_minimize_mode = int(ff_minimize_mode in ("cartesian", 1))
         self.ff_minimize_steps = ff_minimize_steps
         self.cluster_atom_indices_list = cluster_atom_indices_list
         self.cnn_rescore = cnn_rescore
+        if cnn_ranking not in (None, "blend", "raw"):
+            raise ValueError("cnn_ranking must be blend or raw")
+        self.cnn_ranking = cnn_ranking or "raw"
+        self._require_raw_cnn = cnn_ranking == "raw"
 
         self.working_dir_name = os.path.abspath(working_dir_name)
         self.unidock2_output_dir_name = os.path.join(
@@ -398,6 +411,12 @@ with open("{atom_info_json_path}", "w") as f:
                 logger.warning("%s plugin: %s; nothing is docked", plugin.name, reason)
                 return
 
+        raw_cnn = self.cnn_rescore and self.cnn_ranking == "raw"
+        if raw_cnn and (self._constraint_docking() or self._engine_order_keepers()):
+            if self._require_raw_cnn:
+                raise ValueError("Raw CNN ranking requires a docking mode that permits CNN rescoring")
+            raw_cnn = False  # The plugin keeps engine order, so publish the engine output directly.
+
         ## leave out the ligands a plugin cannot process, before any of them is prepared
         if self.ligand_dms is None and not self._drop_skipped_ligands():
             return
@@ -422,6 +441,8 @@ with open("{atom_info_json_path}", "w") as f:
                         continue
                     if Descriptors.NumRadicalElectrons(mol) > 0:
                         continue
+                    for plugin in self.plugins:
+                        mol = plugin.ligand_for_dms(mol)
                     mol_name = f'MOL_{len(ligand_items)}'
                     temp_sdf = os.path.join(
                         self.working_dir_name, f'_dms_input_{mol_name}.sdf'
@@ -442,7 +463,7 @@ with open("{atom_info_json_path}", "w") as f:
                     writer.write(mol)
                     writer.close()
                     dms_result = build_ligand_dms_from_sdf(
-                        temp_sdf, self.working_dir_name
+                        temp_sdf, self.working_dir_name, cartesian=bool(self.ff_minimize_mode)
                     )
                 if dms_result:
                     self.ligand_dms_dict[mol_name] = dms_result
@@ -500,34 +521,35 @@ with open("{atom_info_json_path}", "w") as f:
             for plugin in self.plugins:
                 plugin.annotate_ligand_dms(self.enriched_ligand_dms, offsets)
 
-        ## run ud2 engine
-        self._run_engine()
-
-        ## generate output ud2 pose sdf
-        # Check if C++ engine produced SDF output directly (DMS path was set)
-        sdf_files = [
-            os.path.join(self.unidock2_output_dir_name, f)
-            for f in os.listdir(self.unidock2_output_dir_name)
-            if f.endswith('.sdf')
-        ]
-        if sdf_files:
-            # C++ engine wrote SDF directly — concatenate batch files into
-            # the final output SDF, skip Python PoseWriter entirely.
-            logger.info(
-                "C++ SDF output found (%d files), skipping PoseWriter",
-                len(sdf_files),
-            )
-            sdf_files.sort()
-            with open(self.docking_pose_sdf_file_name, 'w') as out:
-                for sdf_f in sdf_files:
-                    with open(sdf_f) as inp:
-                        out.write(inp.read())
-
-        if self.cnn_rescore:
-            self._run_cnn_rescore()
+        defer_ff = (self.ff_minimize_steps > 0 and self.cnn_rescore
+                    and not self._constraint_docking() and not self._engine_order_keepers())
+        if defer_ff:
+            with tempfile.TemporaryDirectory(dir=self.working_dir_name, prefix="cnn_pool_") as pool:
+                self._run_engine(defer_ff=True, output_dir=pool)
+                selected = os.path.join(pool, "selected.sdf")
+                if not raw_cnn:
+                    self._collect_engine_poses(pool, selected)
+                self._run_cnn_rescore(source=pool if raw_cnn else selected, output=selected)
+                minimize_selected_sdf(selected, self.docking_pose_sdf_file_name,
+                                      self.working_dir_name, self._run_engine)
+        else:
+            self._run_engine()
+            if not raw_cnn:
+                self._collect_engine_poses(self.unidock2_output_dir_name, self.docking_pose_sdf_file_name)
+            if self.cnn_rescore:
+                self._run_cnn_rescore()
 
         for plugin in self.plugins:
             plugin.post_process(self.docking_pose_sdf_file_name)
+
+    @staticmethod
+    def _collect_engine_poses(directory, destination):
+        files = sorted(name for name in os.listdir(directory) if name.endswith(".sdf"))
+        if files:
+            with open(destination, "w") as out:
+                for name in files:
+                    with open(os.path.join(directory, name)) as inp:
+                        shutil.copyfileobj(inp, out)
 
     def _prepare_receptor(self) -> 'UnidockReceptorTopologyBuilder':
         """The receptor topology builder, prepared: the plugins' annotate_receptor runs on the constructed builder
@@ -595,8 +617,8 @@ with open("{atom_info_json_path}", "w") as f:
             keeps_engine_order=bool(self._engine_order_keepers()),
         )
 
-    def _run_cnn_rescore(self) -> None:
-        """Reorder each ligand's poses with the gnina pose-CNN blend (core.rescore.run_cnn_rescore); skipped under
+    def _run_cnn_rescore(self, source=None, output=None) -> None:
+        """Reorder each ligand's poses with the selected gnina pose-CNN ranking (core.rescore.run_cnn_rescore); skipped under
         constraint docking and when a plugin keeps the engine order (a biased run)."""
         if self._constraint_docking():
             logger.info("CNN rescoring skipped: constraint / template / covalent runs keep the engine order")
@@ -606,9 +628,13 @@ with open("{atom_info_json_path}", "w") as f:
             logger.info("CNN rescoring skipped: plugin %s keeps the engine order (Plugin.keeps_engine_order)",
                         ', '.join(keepers))
             return
+        # Raw ranking reads the engine batches directly and writes only the selected poses.
+        if source is None:
+            source = self.unidock2_output_dir_name if self.cnn_ranking == "raw" else self.docking_pose_sdf_file_name
         run_cnn_rescore(
-            self.docking_pose_sdf_file_name, self.enriched_ligand_dms, self.enriched_receptor_dms,
+            source, self.enriched_ligand_dms, self.enriched_receptor_dms,
             keep=self.num_pose, gpu_device_id=self.gpu_device_id, pool_written=self._engine_num_pose(),
+            ranking=self.cnn_ranking, out=output or self.docking_pose_sdf_file_name,
         )
 
     def _produce_enriched_dms(
@@ -649,6 +675,7 @@ with open("{atom_info_json_path}", "w") as f:
                         lig_data['root_atoms'],
                         molecule_name=lig_names[0],
                         rdkit_mol=rdkit_mol,
+                        template_core_atoms=lig_data.get('template_core_atoms'),
                     )
                     self.enriched_ligand_dms = enriched_path
                     logger.info("Enriched ligand DMS: %s", enriched_path)
@@ -694,7 +721,7 @@ with open("{atom_info_json_path}", "w") as f:
         """Find the ud2 binary (core.engine.find_ud2_binary)."""
         return find_ud2_binary()
 
-    def _run_engine(self):
+    def _run_engine(self, *, defer_ff=False, selected_poses=None, output_dir=None):
         """Render the engine configuration and run ud2 (core.engine.run_engine): the ud2 binary as a
         subprocess when one is found, else the pybind11 in-process call. The plugins' search policies
         update the configuration and their YAML blocks follow the core blocks.
@@ -734,7 +761,7 @@ with open("{atom_info_json_path}", "w") as f:
             decomp=self.decomp,
             center=self.target_center,
             box_size=self.box_size,
-            output_dir=self.unidock2_output_dir_name,
+            output_dir=output_dir or self.unidock2_output_dir_name,
             inputs=inputs,
             working_dir=self.working_dir_name,
             gpu_device_id=self.gpu_device_id,
@@ -745,4 +772,17 @@ with open("{atom_info_json_path}", "w") as f:
             extra_blocks.update(plugin.yaml_block())
         cfg.update(self._search_policy())
 
+        if self.ff_minimize_mode and cfg.ff_minimize_steps and not defer_ff:
+            extra_blocks.setdefault("Advanced", {})["ff_minimize_mode"] = self.ff_minimize_mode
+        if defer_ff:
+            cfg.ff_minimize_steps = 0
+            advanced = extra_blocks.get("Advanced", {})
+            if "ff_minimize_mode" in advanced or "ff_minimize_steps" in advanced:
+                extra_blocks["Advanced"] = {k: v for k, v in advanced.items()
+                                            if k not in ("ff_minimize_mode", "ff_minimize_steps")}
+        if selected_poses:
+            cfg.inputs["selected_poses"] = selected_poses
+            cfg.task = "score"
+            cfg.num_pose = self.num_pose
+            cfg.working_dir = output_dir
         run_engine(cfg, extra_blocks)

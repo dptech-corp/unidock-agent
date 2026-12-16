@@ -68,9 +68,6 @@ static void alloc_cpu_flex_pose_list(FlexPose** flex_pose_list, Real** flex_pose
 void DockTask::alloc_device() {
     spdlog::info("Memory Allocation on CPU...");
     
-    // Initialize CPU constants
-    init_constants_cpu(dock_param, type_props, vdw_radii);
-    
     int npose = nflex * dock_param.exhaustiveness;
     
     // Calculate sizes

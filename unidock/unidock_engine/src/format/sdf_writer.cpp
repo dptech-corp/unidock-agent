@@ -14,6 +14,8 @@
 #include <omp.h>
 #endif
 #include <string>
+#include <string_view>
+#include <unordered_set>
 
 namespace {
 
@@ -46,6 +48,24 @@ void write_prop_real(FILE* f, const char* key, Real value) {
     char buf[64];
     snprintf(buf, sizeof(buf), "%.3f", static_cast<double>(value));
     write_prop(f, key, buf);
+}
+
+/// Re-docking a scored SDF must not copy old scores or diagnostics into the next run.
+bool is_docking_property(std::string_view key) {
+    static const std::unordered_set<std::string_view> fields = {
+        "vina_pose_score", "vina_affinity_score", "vina_binding_free_energy", "vina_intra_inter",
+        "vina_intra", "vina_inter", "vina_box_penalty", "vina_torsion_number_energy",
+        "vina_pose_inter", "vina_pose_intra", "vina_pose_penalty", "residue_labels",
+        "opt_ff_vina_affinity_score", "ff_total_energy", "ff_interaction_energy", "ff_intra_ligand_energy",
+        "ff_minimize_status", "ff_minimize_steps", "ff_minimize_gradient_norm",
+    };
+    if (fields.count(key) || key.rfind("ud2_", 0) == 0 || key.rfind("atom_ff_", 0) == 0 ||
+        key.rfind("decomp_unwritten_", 0) == 0) return true;
+    static const std::unordered_set<std::string_view> terms = {
+        "inter_energy", "gauss1", "gauss2", "repulsion", "hydrophobic", "hbond", "elec", "arom_contact", "polar_env",
+    };
+    return (key.rfind("atom_", 0) == 0 && terms.count(key.substr(5))) ||
+           (key.rfind("residue_", 0) == 0 && terms.count(key.substr(8)));
 }
 
 /// Write a space-separated array of floats as a property.
@@ -167,6 +187,7 @@ void write_poses_to_sdf(
 
             // --- Properties block ---
             for (const auto& p : sdf_mol.properties) {
+                if (is_docking_property(p.key)) continue;
                 write_prop(f, p.key.c_str(), p.value.c_str());
             }
 
@@ -201,6 +222,15 @@ void write_poses_to_sdf(
             if (i < static_cast<int>(pose_diag.size())
                 && pose_local_idx < static_cast<int>(pose_diag[i].size())) {
                 const ScoreDiag& dg = pose_diag[i][pose_local_idx];
+                if (const char* status = dg.ff_minimize.status()) {
+                    write_prop(f, "ff_minimize_status", status);
+                    write_prop(f, "ff_minimize_steps", std::to_string(dg.ff_minimize.accepted).c_str());
+                    // Three-decimal score formatting can round a converged gradient up to the threshold.
+                    if (std::isfinite(dg.ff_minimize.gradient_norm))
+                        fprintf(f, ">  <ff_minimize_gradient_norm>\n%.9g\n\n",
+                                static_cast<double>(dg.ff_minimize.gradient_norm));
+                }
+                if (dg.has_opt_ff_affinity) write_prop_real(f, "opt_ff_vina_affinity_score", dg.opt_ff_affinity);
                 write_prop_real(f, "ud2_polar_env_raw", dg.polar_env);
                 write_prop_real(f, "ud2_arom_contact_raw", dg.arom_contact);
                 write_prop_real(f, "ud2_torsion_strain_raw", dg.torsion_strain);
@@ -228,12 +258,16 @@ void write_poses_to_sdf(
             }
 
             // FF energy summary
+            bool finite_ff = true;
             if (has_ff_energies && i < static_cast<int>(ff_pose_energies.size())
                 && pose_local_idx < static_cast<int>(ff_pose_energies[i].size())) {
                 const auto& ffe = ff_pose_energies[i][pose_local_idx];
-                write_prop_real(f, "ff_total_energy", ffe[0]);
-                write_prop_real(f, "ff_interaction_energy", ffe[1]);
-                write_prop_real(f, "ff_intra_ligand_energy", ffe[2]);
+                finite_ff = std::all_of(ffe.begin(), ffe.end(), [](Real e) { return std::isfinite(e); });
+                if (finite_ff) {
+                    write_prop_real(f, "ff_total_energy", ffe[0]);
+                    write_prop_real(f, "ff_interaction_energy", ffe[1]);
+                    write_prop_real(f, "ff_intra_ligand_energy", ffe[2]);
+                }
             }
 
             // Parts of vina_pose_score: inter + intra + penalty == vina_pose_score
@@ -315,7 +349,7 @@ void write_poses_to_sdf(
             }
 
             // Per-atom FF decomposition
-            if (has_ff_decomp && i < static_cast<int>(ff_decomp_data.size())
+            if (finite_ff && has_ff_decomp && i < static_cast<int>(ff_decomp_data.size())
                 && pose_local_idx < static_cast<int>(ff_decomp_data[i].size())) {
                 const auto& ft = ff_decomp_data[i][pose_local_idx];
                 int n = static_cast<int>(ft.size());

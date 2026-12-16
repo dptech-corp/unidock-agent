@@ -29,6 +29,9 @@ RDLogger.DisableLog("rdApp.*")
 logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 logger = logging.getLogger(__name__)
 
+DEFAULT_EXHAUSTIVENESS = 1024
+DEFAULT_MC_STEPS = 40
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
 ENGINE_API = os.path.join(REPO_ROOT, "unidock", "unidock_engine", "api", "python")
@@ -110,8 +113,8 @@ def run_docking(
     output_dir: str,
     center: tuple[float, float, float],
     box_size: tuple[float, float, float] = (100.0, 100.0, 100.0),
-    exhaustiveness: int = 128,
-    mc_steps: int = 20,
+    exhaustiveness: int = DEFAULT_EXHAUSTIVENESS,
+    mc_steps: int = DEFAULT_MC_STEPS,
     opt_steps: int = 15,
     refine_steps: int = 5,
     num_pose: int = 1000,
@@ -939,8 +942,8 @@ def main():
         "--box-size", nargs=3, type=float, default=[100.0, 100.0, 100.0],
         metavar=("X", "Y", "Z"), help="Box size (Angstrom)",
     )
-    parser.add_argument("--exhaustiveness", type=int, default=128)
-    parser.add_argument("--mc-steps", type=int, default=20)
+    parser.add_argument("--exhaustiveness", type=int, default=DEFAULT_EXHAUSTIVENESS)
+    parser.add_argument("--mc-steps", type=int, default=DEFAULT_MC_STEPS)
     parser.add_argument("--opt-steps", type=int, default=15)
     parser.add_argument("--refine-steps", type=int, default=5)
     parser.add_argument("--num-pose", type=int, default=1000,
@@ -1044,8 +1047,8 @@ def main():
     # Step 2: run multi-seed docking
     if not args.skip_dock:
         logger.info("=" * 60)
-        logger.info("STEP 2: Running %d docking jobs (exhaustiveness=%d)",
-                     args.n_runs, args.exhaustiveness)
+        logger.info("STEP 2: Running %d docking jobs (exhaustiveness=%d, mc_steps=%d)",
+                     args.n_runs, args.exhaustiveness, args.mc_steps)
         logger.info("=" * 60)
 
         # Stride must be 1, not 1000: the engine seeds pose j of a run with

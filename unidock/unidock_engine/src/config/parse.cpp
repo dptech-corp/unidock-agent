@@ -43,6 +43,18 @@ void set_randomize(DockParam& dp, bool randomize){
     dp.policy.randomize = randomize;
 }
 
+void set_score_task(DockParam& dp){
+    dp.fixed_pose_scoring = dp.ff_minimize_steps == 0;
+    set_randomize(dp, false);
+    dp.exhaustiveness = dp.selected_poses.empty() ? 1 : dp.num_pose;
+    dp.mc_steps = 0;
+    dp.opt_steps = 0;
+    dp.refine_steps = 0;
+    dp.num_pose = dp.exhaustiveness;
+    dp.energy_range = 999;
+    dp.rmsd_limit = 999;
+}
+
 void set_tor_lib(DockParam& dp, bool use_tor_lib){
     dp.policy.use_torsion_ranges = use_tor_lib;
 }
@@ -178,6 +190,9 @@ DockParam parse_config(const YAML::Node& config, RunConfig& run){
     // Input
     run.ligand_dms_full = get_config_with_err<std::string>(config, "Inputs", "ligand_dms_full", std::string(""));
     run.receptor_dms_full = get_config_with_err<std::string>(config, "Inputs", "receptor_dms_full", std::string(""));
+
+    if (config["Inputs"]["selected_poses"])
+        dock_param.selected_poses = config["Inputs"]["selected_poses"].as<std::string>();
 
     bool use_tor_lib = get_config_with_err<bool>(config, "Advanced", "tor_lib", true);
     if (not use_tor_lib){

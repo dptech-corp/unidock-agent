@@ -77,6 +77,8 @@ void set_bias(DockParam& dp, BiasType type, Real k);
 void set_constraint_docking(DockParam& dp, bool constraint_docking);
 /// randomize and policy.randomize.
 void set_randomize(DockParam& dp, bool randomize);
+/// Apply the score task after selected_poses and FF options are known, before backend setup.
+void set_score_task(DockParam& dp);
 /// policy.use_torsion_ranges (Advanced.tor_lib / use_tor_lib).
 void set_tor_lib(DockParam& dp, bool use_tor_lib);
 

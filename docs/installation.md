@@ -38,7 +38,13 @@ UD2_CHANNEL=<channel URL> bash scripts/install.sh                     # CPU, env
 UD2_CHANNEL=<channel URL> bash scripts/install.sh --profile gpu --name unidock-agent-gpu
 ```
 
-The script runs steps 3.1–3.3 below, never overwrites an existing env, and ends with a short start-up check. Run the
+For RTX 4090 docking with CNN rescoring, run `bash scripts/install.sh --profile rtx4090` from
+this checkout. It uses the Baymax channel by default, builds the engine for sm_89 with system nvcc
+12.0, and installs the CUDA molgrid and PyTorch runtime packages. Activate `ud2-4090` and run
+`unidock2 docking -cf config.yaml --cnn_rescore` in the same shell.
+[RTX 4090 prerequisites and benchmark](../README.md#rtx-4090-installation-for-docking-with-cnn-rescoring)
+
+The CPU and general GPU profiles run steps 3.1–3.3 below, never overwrite an existing env, and end with a short start-up check. Run the
 checks of section 5 afterwards for a full test.
 
 ## 3. Step by step
@@ -84,7 +90,8 @@ pip install --no-deps --no-build-isolation ./unidock/unidock_engine -C cmake.def
   link. `scripts/install.sh` adds the flag by itself.
 - `CMAKE_BUILD_PARALLEL_LEVEL=<N>` sets the build parallelism. A CUDA build takes several minutes.
 
-The `ud2` binary lands inside site-packages, not on PATH. The CLI and the runner look for `ud2` on PATH first:
+The `ud2` binary lands inside site-packages, not on PATH. The CLI and the runner need it on PATH; without it a run
+currently stops with `TypeError: expected str, bytes or os.PathLike object, not NoneType`:
 
 ```sh
 export PATH="$(python -c 'import sysconfig, os; print(os.path.join(sysconfig.get_paths()["purelib"], "unidock_engine/api/python/bin"))'):$PATH"
@@ -114,7 +121,9 @@ conda deactivate && conda activate unidock-agent    # the compilers' activation 
 bash scripts/build_molgrid.sh                       # downloads the 36 MB source archive from GitHub
 ```
 
-- **Do not install the conda package `molgrid`.** conda-forge's build holds GPU machine code for sm_52 only plus PTX
+- For the RTX 4090 profile, the [installer](../README.md#rtx-4090-installation-for-docking-with-cnn-rescoring)
+  installs the tested CUDA build of `molgrid` with OpenBabel 3.1. For older drivers, use the source build above.
+  The tested conda-forge build holds GPU machine code for sm_52 only plus PTX
   (ISA 8.5). On a driver older than CUDA 12.5/12.6 the PTX cannot be compiled, and `--cnn_rescore` stops with
   `the provided PTX was compiled with an unsupported toolchain`. `scripts/build_molgrid.sh` builds the same upstream
   source (v0.5.5, with conda-forge's two patches in `scripts/molgrid/`) with machine code for every card in
@@ -166,7 +175,8 @@ test suites are listed in `.claude/skills/ud2-verify-change/SKILL.md`.
 ### 5.3 Smoke docking
 
 The following copies the bundled 1G9V example to a temporary directory, gives the config absolute paths, lowers the
-search effort for a smoke test, and checks that poses were written:
+search effort for a smoke test (`search_mode: free` is needed, because the other modes overwrite `exhaustiveness`), and
+checks that poses were written:
 
 ```sh
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/unidock-agent-smoke.XXXXXX")
@@ -178,6 +188,7 @@ sed \
   -e "s|^  ligand:.*|  ligand: $WORK/ligand_prepared.sdf|" \
   -e "s|  temp_dir_name:.*|  temp_dir_name: $WORK/tmp|" \
   -e "s|exhaustiveness: .*|exhaustiveness: 64|" \
+  -e "s|search_mode: .*|search_mode: free|" \
   examples/free_docking/molecular_docking/unidock_configurations.yaml > "$WORK/config.yaml"
 
 unidock2 docking -cf "$WORK/config.yaml" -o "$WORK/poses.sdf"
@@ -255,7 +266,7 @@ export OPENMM_PLUGIN_DIR="$CPU_PLUGINS"
 | conda cannot solve | Check that `$UD2_CHANNEL` serves `msys_viparr_lpsolve55` and `ambertools_stable`; retry the `conda create` command with `--dry-run`. |
 | CMake cannot find a CUDA compiler | Install `cuda-nvcc`, `cuda-cudart-dev` and `libcurand-dev` in the active env; do not rely on pytorch's partial toolkit. |
 | engine link fails at `dlclose` | On glibc older than 2.34, rebuild with `-C cmake.define.CMAKE_CXX_STANDARD_LIBRARIES=-ldl`. |
-| `ud2` is not found | Add the engine's `site-packages/unidock_engine/api/python/bin` directory to PATH as shown in section 3.2. |
+| `ud2` is not found, or a run stops with `TypeError: expected str, bytes or os.PathLike object, not NoneType` | Add the engine's `site-packages/unidock_engine/api/python/bin` directory to PATH as shown in section 3.2. |
 | `unidock_processing` has version `0.0.0` | The source tree has no git metadata. This is the configured fallback version and does not change runtime behaviour. |
 | `mkdtemp` or temporary-directory error | `Preprocessing.temp_dir_name` or `$TMPDIR` does not exist; create it first. |
 | CNN rescoring raises `getpwuid(): uid not found` in a container | The CNN socket lookup uses the current username. Give the container user a passwd entry or set `USER` to its username. |

@@ -141,11 +141,32 @@ struct BondedHTopo {
                                        // their cone gradients land on the same atom from two GPU lanes (bfgs.cuh cand_pass)
 };
 
-/**
- * @brief Term weights of the Vina-type scoring function. Defaults are AutoDock Vina's; the
- * search, the host rescoring and the GPU kernels all read the same set (DockParam::weights).
- * intra scales the whole intramolecular pair energy (1 = Vina).
- */
+enum class CartesianStop { not_run, step_limit, gradient, line_search, bond_limit, nonfinite };
+
+struct FFMinimizeResult {
+    CartesianStop stop = CartesianStop::not_run;
+    int accepted = 0;
+    Real gradient_norm = 0;
+
+    const char* status() const {
+        switch (stop) {
+        case CartesianStop::gradient: return "gradient converged";
+        case CartesianStop::step_limit: return "step limit";
+        case CartesianStop::line_search: return "line search stalled";
+        case CartesianStop::bond_limit: return "bond length limit";
+        case CartesianStop::nonfinite: return "nonfinite energy or gradient";
+        case CartesianStop::not_run: return nullptr;
+        }
+        return nullptr;
+    }
+
+    // An already stationary pose is valid. A rejected first step is not.
+    bool optimized() const {
+        return stop == CartesianStop::gradient ||
+               (accepted > 0 && stop != CartesianStop::nonfinite && stop != CartesianStop::not_run);
+    }
+};
+
 /**
  * @brief Raw, unweighted accumulators of the rescoring terms, for offline weight fitting.
  *
@@ -154,6 +175,9 @@ struct BondedHTopo {
  * be swept in Python against a single docking run.
  */
 struct ScoreDiag {
+    FFMinimizeResult ff_minimize;
+    bool has_opt_ff_affinity = false;
+    Real opt_ff_affinity = 0;
     Real polar_env = 0;      ///< sum over class atoms of 1 - exp(-n_a / POLAR_ENV_CAP)
     Real arom_contact = 0;   ///< sum of the hydrophobic ramp over aromatic C x ring C pairs
     Real torsion_strain = 0; ///< sum of the per-quadruple torsional penalties
@@ -185,6 +209,11 @@ struct ScoreDiag {
 };
 
 
+/**
+ * @brief Term weights of the Vina-type scoring function. Defaults are AutoDock Vina's; the
+ * search, the host rescoring and the GPU kernels all read the same set (DockParam::weights).
+ * intra scales the whole intramolecular pair energy (1 = Vina).
+ */
 struct VinaWeights {
     Real gauss1 = -0.035579;
     Real gauss2 = -0.005156;
@@ -348,8 +377,11 @@ struct DockParam{
     // Empty inner vector for a given ligand = no constraint for that ligand.
     std::vector<std::vector<int>> constrained_atom_indices_per_flex;
 
+    // Only the score task without minimization can bypass the search backend.
+    bool fixed_pose_scoring = false;
     // FF parameters: DMS paths enable FF energy scoring; ff_minimize_steps controls optimization
     int ff_minimize_steps = 0;       // 0 = FF disabled, >0 = FF minimize with N steps
+    std::string selected_poses;       // optional SQLite input of externally ranked coordinates
     std::string ligand_dms_path;     // DMS file for ligand (GAFF2)
     std::string protein_dms_path;    // DMS file for protein (ff14SB)
     FFMinimizeMode ff_minimize_mode = FFMIN_INTERNAL;
@@ -501,6 +533,7 @@ struct UDFlexMol{
     std::vector<Real> dihedrals;
     std::vector<UDTorsion> ff_only_torsions; // hydrogen-only torsions removed from the search, rotated by FF minimisation only
     std::vector<Real> ff_only_dihedrals; // input dihedral of each (radian)
+    std::vector<int> template_core_atoms; // local DMS indices held fixed during Cartesian template minimization
     std::vector<int> intra_pairs; // each in ligand x each in ligand, except 1-2, 1-3, 1-4
     std::vector<int> inter_pairs; // each in ligand x each in protein (they both count their own atoms from zero)
     std::vector<Real> r1_plus_r2_intra; // vdW radii summations of each pair, intra part

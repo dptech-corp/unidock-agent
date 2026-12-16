@@ -118,7 +118,53 @@ def read_gaff2_types_from_dms(dms_path: str) -> Tuple[List[str], List[float]]:
     return atom_type_list, partial_charge_list
 
 
-def write_sdf_tables_from_mol(cur, dms_path: str, rdkit_mol) -> None:
+def _match_dms_positions(rdkit_mol, dms_rows):
+    """Match each DMS particle to the nearest input atom of its element."""
+    xyz = rdkit_mol.GetConformer().GetPositions()
+    elements = np.array([a.GetAtomicNum() for a in rdkit_mol.GetAtoms()])
+    indices = {}
+    for atom_id, element, x, y, z in dms_rows:
+        distances = np.linalg.norm(xyz - (x, y, z), axis=1)
+        distances[elements != element] = np.inf
+        idx = int(np.argmin(distances))
+        if distances[idx] < 0.05:
+            indices[atom_id] = idx
+    return indices
+
+
+def _place_template(cur, rdkit_mol, atoms, torsions, roots, core, offset=0):
+    """Write the placed conformer and its exact fixed subset into the derived DMS."""
+    n = len(atoms)
+    if rdkit_mol is None or rdkit_mol.GetNumAtoms() != n or not core:
+        raise ValueError(f"Missing template core or mismatched molecule at DMS offset {offset}")
+    rows = cur.execute(
+        "SELECT id, anum, x, y, z FROM particle WHERE id >= ? AND id < ? ORDER BY id",
+        (offset, offset + n),
+    )
+    # Amber can reorder atoms. Match the original conformer before overwriting coordinates.
+    order = _match_dms_positions(rdkit_mol, rows)
+    if len(order) != n or set(order.values()) != set(range(n)):
+        raise ValueError(f"Cannot map template core to DMS particles at offset {offset}")
+    local = {idx: atom_id - offset for atom_id, idx in order.items()}
+    cur.execute("CREATE TABLE IF NOT EXISTS ud2_template_core (atom_id INTEGER PRIMARY KEY)")
+    cur.executemany("INSERT INTO ud2_template_core VALUES (?)", [(local[i] + offset,) for i in core])
+    cur.executemany("UPDATE particle SET x=?, y=?, z=? WHERE id=?",
+                    [(*atoms[idx][:3], atom_id) for atom_id, idx in order.items()])
+
+    # The SDF and scoring annotation writers use this conformer for coordinate matching.
+    placed = Chem.Mol(rdkit_mol)
+    conf = placed.GetConformer()
+    for idx, atom in enumerate(atoms):
+        conf.SetAtomPosition(idx, atom[:3])
+    mapped_atoms = [atoms[idx] for idx in order.values()]
+    mapped_torsions = [
+        [[local[i] for i in axis], angle, ranges, [local[i] for i in mobile], params]
+        for axis, angle, ranges, mobile, params in torsions
+    ]
+    return mapped_atoms, mapped_torsions, [local[i] for i in roots], placed
+
+
+def write_sdf_tables_from_mol(cur, dms_path: str, rdkit_mol, *, match_by_position=False) -> None:
     """Write ud2_sdf_properties, ud2_formal_charges, ud2_bond_stereo tables.
 
     These tables store the information needed for the C++ engine to write
@@ -137,20 +183,12 @@ def write_sdf_tables_from_mol(cur, dms_path: str, rdkit_mol) -> None:
     # reorders atoms). Exact rounded-coordinate matching is not enough: an SDF written with 4
     # decimals from a 6-decimal mol lands on the other side of a rounding boundary for some atoms,
     # the mapping fails silently, and charged ligands then come out of the engine unparsable.
-    conf = rdkit_mol.GetConformer()
-    rdkit_xyz = conf.GetPositions()
     rdkit_z = [a.GetAtomicNum() for a in rdkit_mol.GetAtoms()]
     dms_rows = list(cur.execute("SELECT id, anum, x, y, z FROM particle ORDER BY id"))
-    dms_to_rdkit = {}
-    if len(dms_rows) == num_atoms and all(r[1] == rdkit_z[i] for i, r in enumerate(dms_rows)):
+    if not match_by_position and len(dms_rows) == num_atoms and all(r[1] == rdkit_z[i] for i, r in enumerate(dms_rows)):
         dms_to_rdkit = {r[0]: i for i, r in enumerate(dms_rows)}
     else:
-        for r in dms_rows:
-            d = np.linalg.norm(rdkit_xyz - np.array(r[2:5]), axis=1)
-            d[[z != r[1] for z in rdkit_z]] = np.inf
-            j = int(np.argmin(d))
-            if d[j] < 0.05:
-                dms_to_rdkit[r[0]] = j
+        dms_to_rdkit = _match_dms_positions(rdkit_mol, dms_rows)
 
     mapping_ok = len(dms_to_rdkit) == num_atoms and len(set(dms_to_rdkit.values())) == num_atoms
     if not mapping_ok:
@@ -227,6 +265,7 @@ def enrich_ligand_dms(
     root_atom_idx_list: list,
     molecule_name: str = '',
     rdkit_mol=None,
+    template_core_atoms=None,
 ) -> None:
     """Write ud2 topology tables into a ligand DMS file (modified in place).
 
@@ -236,6 +275,7 @@ def enrich_ligand_dms(
                        dihedral_value, mobile_atoms)
       - ud2_torsion_ranges (torsion_id, range_lo, range_hi)
       - ud2_root_atoms (atom_id)
+      - ud2_template_core (atom_id) -- optional, mapped atoms only
       - ud2_metadata (key, value) -- molecule_name for C++ output keying
       - ud2_sdf_properties (key, value) -- original SDF tags for C++ SDF output
       - ud2_formal_charges (atom_id, formal_charge) -- for M CHG in SDF
@@ -246,9 +286,14 @@ def enrich_ligand_dms(
 
     # Drop existing ud2 tables if present (idempotent enrichment)
     for tbl in ['ud2_atom_props', 'ud2_torsions', 'ud2_torsion_ranges',
-                'ud2_root_atoms', 'ud2_metadata',
+                'ud2_root_atoms', 'ud2_metadata', 'ud2_template_core',
                 'ud2_sdf_properties', 'ud2_formal_charges', 'ud2_bond_stereo']:
         cur.execute(f"DROP TABLE IF EXISTS [{tbl}]")
+
+    if template_core_atoms is not None:
+        atom_info_nested_list, torsion_info_nested_list, root_atom_idx_list, rdkit_mol = _place_template(
+            cur, rdkit_mol, atom_info_nested_list, torsion_info_nested_list, root_atom_idx_list, template_core_atoms
+        )
 
     # ud2_atom_props
     cur.execute(
@@ -313,7 +358,7 @@ def enrich_ligand_dms(
 
     # --- SDF-output tables (populated from RDKit mol when available) ---
     if rdkit_mol is not None:
-        write_sdf_tables_from_mol(cur, dms_path, rdkit_mol)
+        write_sdf_tables_from_mol(cur, dms_path, rdkit_mol, match_by_position=template_core_atoms is not None)
 
     conn.commit()
     conn.close()
@@ -491,7 +536,7 @@ def create_merged_enrichment_tables(cur) -> None:
     """
     for tbl in [
         'ud2_atom_props', 'ud2_torsions', 'ud2_torsion_ranges',
-        'ud2_root_atoms', 'ud2_metadata',
+        'ud2_root_atoms', 'ud2_metadata', 'ud2_template_core',
         'ud2_sdf_properties', 'ud2_formal_charges', 'ud2_bond_stereo',
         'ud2_atom_aromatic', 'ud2_torsion_penalties',
     ]:
@@ -550,7 +595,12 @@ def insert_merged_ligand_data(
 
     Returns the updated ``global_torsion_id``.
     """
-    for local_id, atom_info in enumerate(lig_data['atoms']):
+    atom_info_list, torsions, roots = lig_data['atoms'], lig_data['torsions'], lig_data['root_atoms']
+    if 'template_core_atoms' in lig_data:
+        atom_info_list, torsions, roots, rdkit_mol = _place_template(
+            cur, rdkit_mol, atom_info_list, torsions, roots, lig_data['template_core_atoms'], atom_offset
+        )
+    for local_id, atom_info in enumerate(atom_info_list):
         vina_type = atom_info[3]
         ff_type = atom_info[4]
         cur.execute(
@@ -558,7 +608,7 @@ def insert_merged_ligand_data(
             (local_id + atom_offset, mol_id, vina_type, ff_type),
         )
 
-    for tor_info in lig_data['torsions']:
+    for tor_info in torsions:
         atoms = tor_info[0]  # [i, j, k, l]
         dihedral_value = tor_info[1]
         mobile_atoms_list = tor_info[3]
@@ -587,7 +637,7 @@ def insert_merged_ligand_data(
 
         global_torsion_id += 1
 
-    for atom_id in lig_data['root_atoms']:
+    for atom_id in roots:
         cur.execute(
             "INSERT INTO ud2_root_atoms VALUES (?,?)",
             (atom_id + atom_offset, mol_id),
@@ -956,7 +1006,7 @@ def build_ligand_dms_minimal(
     return dms_path
 
 
-def build_ligand_dms_from_sdf(sdf_path: str, working_dir: str) -> Optional[str]:
+def build_ligand_dms_from_sdf(sdf_path: str, working_dir: str, *, cartesian: bool = False) -> Optional[str]:
     """Build a DMS file with GAFF2 FF parameters from an SDF file.
 
     Pipeline: SDF -> antechamber -> mol2 -> parmchk2 -> frcmod
@@ -1061,36 +1111,24 @@ def build_ligand_dms_from_sdf(sdf_path: str, working_dir: str) -> Optional[str]:
     except Exception:
         kek_mol = mol
 
-    conf = kek_mol.GetConformer()
-    rdkit_pos_to_idx = {}
-    for i in range(num_atoms):
-        pos = conf.GetAtomPosition(i)
-        rdkit_pos_to_idx[
-            (round(pos.x, 3), round(pos.y, 3), round(pos.z, 3))
-        ] = i
-
-    parm_to_rdkit = {}
-    for a in parm.atoms:
-        key = (round(a.xx, 3), round(a.xy, 3), round(a.xz, 3))
-        if key in rdkit_pos_to_idx:
-            parm_to_rdkit[a.idx] = rdkit_pos_to_idx[key]
-
-    if len(parm_to_rdkit) == num_atoms:
+    # Amber can reorder atoms and round the SDF coordinates during conversion.
+    sdf_xyz = kek_mol.GetConformer().GetPositions()
+    elements = np.array([a.GetAtomicNum() for a in mol.GetAtoms()])
+    order = []
+    for atom, pos in zip(parm.atoms, positions):
+        matches = np.flatnonzero((elements == atom.atomic_number) &
+                                 (np.linalg.norm(sdf_xyz - pos, axis=1) < 0.02))
+        if len(matches) != 1:
+            break
+        order.append(int(matches[0]))
+    mapped = len(order) == len(parm.atoms) == num_atoms and len(set(order)) == num_atoms
+    if mapped:
         for bond in sys_mol.bonds:
-            p0, p1 = bond.first.id, bond.second.id
-            ri = parm_to_rdkit.get(p0)
-            rj = parm_to_rdkit.get(p1)
-            if ri is not None and rj is not None:
-                rb = kek_mol.GetBondBetweenAtoms(ri, rj)
-                if rb is not None:
-                    bond.order = int(rb.GetBondTypeAsDouble())
-        logger.info("Bond orders copied from SDF into DMS for %s", basename)
+            rb = kek_mol.GetBondBetweenAtoms(order[bond.first.id], order[bond.second.id])
+            if rb is not None:
+                bond.order = int(rb.GetBondTypeAsDouble())
     else:
-        logger.warning(
-            "Atom coordinate matching incomplete (%d/%d); "
-            "bond orders not updated for %s",
-            len(parm_to_rdkit), num_atoms, basename,
-        )
+        logger.warning("Could not uniquely map all Amber atoms to the input SDF for %s", basename)
 
     # 4c. Set charges from parmed
     for i, a in enumerate(parm.atoms):
@@ -1170,8 +1208,15 @@ def build_ligand_dms_from_sdf(sdf_path: str, working_dir: str) -> Optional[str]:
         dihe.addTerm([sys_mol.atom(q) for q in quad], dp_map[key])
 
     # --- 5. Save DMS with all topology and FF data ---
+    if cartesian:
+        if not mapped:
+            raise ValueError(f"Cannot assign Cartesian FF topology to SDF atoms in {sdf_path}")
+        from unidock_processing.ligand_topology.amber_params import add_harmonic_tables
+        add_harmonic_tables(sys_mol, parm)
     dms_path = os.path.join(dms_dir, f'{basename}.dms')
     msys.SaveDMS(sys_mol, dms_path)
+    if cartesian:
+        write_scoring_annotations_safe(dms_path, Chem.RenumberAtoms(mol, order))
 
     # --- 6. Verify the DMS has all required FF tables ---
     if not dms_has_ff_params(dms_path):

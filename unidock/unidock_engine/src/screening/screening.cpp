@@ -6,6 +6,7 @@
 #include "myutils/myio.h"
 #include "task/DockTask.h"
 #include <stdexcept>
+#include <unistd.h>
 #include "screening.h"
 #if USE_CUDA
 #include "cuda/common.cuh"
@@ -15,6 +16,34 @@ static const int STRIDE_POSE = 4;
 static const int STRIDE_G = 6;   // task.cu allocates STRIDE_G (common.cuh) gradient slots per pose
 #endif
 #include <spdlog/spdlog.h>
+
+int setup_screening_backend(const DockParam& params, int gpu_device_id) {
+    const int host_mb = sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGE_SIZE) / 1024 / 1024 * 0.95;
+    if (params.fixed_pose_scoring) {
+        spdlog::info("Scoring fixed poses on CPU");
+        return host_mb;
+    }
+#if USE_CUDA
+    int count = 0;
+    checkCUDA(cudaGetDeviceCount(&count));
+    if (count == 0) {
+        spdlog::critical("No CUDA device is found!");
+        exit(1);
+    }
+    checkCUDA(cudaSetDevice(gpu_device_id));
+    spdlog::info("Set GPU device id to {:d}", gpu_device_id);
+    size_t avail, total;
+    checkCUDA(cudaMemGetInfo(&avail, &total));
+    spdlog::info("Available Memory = {:d} MB   Total Memory = {:d} MB",
+                 avail / 1024 / 1024, total / 1024 / 1024);
+    const int gpu_mb = avail / 1024 / 1024 * 0.95;
+    return gpu_mb > 0 ? std::min(host_mb, gpu_mb) : host_mb;
+#else
+    spdlog::info("Running on CPU backend");
+    spdlog::info("Available Memory = {} MB", host_mb);
+    return host_mb;
+#endif
+}
 
 /**
  * @brief Group ligands into groups, for better managing cuda kernels and optimizing performances
@@ -186,6 +215,7 @@ void run_screening(UDFixMol & dpfix_mol, UDFlexMolList &dpflex_mols, const std::
             std::vector<std::string> batch_fns_flex;
             std::vector<FFMinData> batch_ff_list;
             std::vector<SDFMolData> batch_sdf_list;
+            std::vector<std::vector<int>> batch_constraints;
             std::vector<int> batch_rng_slots;   // Advanced.rng_period: input index mod period, per ligand
 
             int natom_noH = 0;
@@ -206,6 +236,8 @@ void run_screening(UDFixMol & dpfix_mol, UDFlexMolList &dpflex_mols, const std::
                         batch_ff_list.push_back(ff_data_list[global_idx]);
                     if (!sdf_data_list.empty() && global_idx < static_cast<int>(sdf_data_list.size()))
                         batch_sdf_list.push_back(sdf_data_list[global_idx]);
+                    if (!dock_param.constrained_atom_indices_per_flex.empty())
+                        batch_constraints.push_back(dock_param.constrained_atom_indices_per_flex.at(global_idx));
                     if (dock_param.rng_period > 0)
                         batch_rng_slots.push_back(global_idx % dock_param.rng_period);
                     int natom_noH_tmp = 0;
@@ -241,6 +273,7 @@ void run_screening(UDFixMol & dpfix_mol, UDFlexMolList &dpflex_mols, const std::
             // Each batch gets its own budget from its own largest ligand; dock_param keeps the request (-1)
             // so later batches are not stuck with the first batch's value.
             DockParam batch_param = dock_param;
+            batch_param.constrained_atom_indices_per_flex = std::move(batch_constraints);
             if (dock_param.opt_steps < 0){
                 int natom_max = 0;
                 for (const auto& m : batch_flex_mol_list) natom_max = std::max(natom_max, m.natom);

@@ -22,7 +22,7 @@ optimizer steers poses toward good H-bond geometry rather than penalising them a
 |-------|-------|---------------|
 | `run_search()` (MC), `run_refine()` (BFGS) | GPU (`cuda/bfgs.cuh`) or CPU (`cpu/mc_cpu.cpp`) | yes, inside `cal_e_f_warp` / `cal_e_f_cpu` |
 | `run_score()` (final rescoring) | CPU (`score/score.h`) | yes, via `angular_hbond_pair_weight` |
-| Per-atom decomposition (`--decomp` only) | CPU | `rescore_hbond()` binary 100 deg check, see below |
+| Per-atom decomposition (`--decomp` only) | CPU (`score/score.h`, `score_decomp`) | yes, the same `angular_hbond_pair_weight` |
 
 Inputs, built once per receptor and per ligand:
 
@@ -43,10 +43,12 @@ weight and the same gradients as the CPU.
 
 ```cpp
 struct RecDonorHTopo {
-    int*  h_start;   // size: natom + 1  (row pointers)
-    Real* h_coords;  // size: total_h * 3  (x, y, z)
-    int   natom;     // heavy atoms in receptor box
-    int   total_h;   // total bonded-H entries
+    int*  h_start;          // size: natom + 1  (row pointers)
+    Real* h_coords;         // size: total_h * 3  (x, y, z)
+    int*  antecedent;       // size: natom  (compacted index of a bonded heavy neighbour; -1: none, e.g. water O)
+    int*  donor_rotatable;  // size: natom  (1: free-rotor donor, 0: fixed)
+    int   natom;            // heavy atoms in receptor box
+    int   total_h;          // total bonded-H entries
 };
 ```
 
@@ -57,10 +59,13 @@ are stripped from `fix_mol`, so their coordinates are stored explicitly.
 
 ```cpp
 struct BondedHTopo {
-    int* h_start;    // size: natom + 1  (row pointers)
-    int* h_indices;  // size: total_h  (indices into pose_coords)
+    int* h_start;           // size: natom + 1  (row pointers)
+    int* h_indices;         // size: total_h  (indices into pose_coords)
+    int* antecedent;        // size: natom  (bonded heavy neighbour; -1: none)
+    int* donor_rotatable;   // size: natom  (1: free-rotor donor, scored with the cone hydrogen)
     int  natom;
     int  total_h;
+    int  n_shared_cone_antecedent;  // pairs of free-rotor donors on one antecedent (gem-diol, B(OH)2, P(OH)2)
 };
 ```
 
@@ -125,25 +130,23 @@ g_cpu_constants.USE_ANGULAR_HBOND          =  dock_param.angular_hbond;   // def
 g_cpu_constants.USE_POST_BFGS_HBOND_CORR   = !dock_param.angular_hbond;   // legacy, mutually exclusive
 ```
 
-Controlled via `DockParam::angular_hbond` (default `true`, CLI `--no-angular-hbond`). The two
+Controlled via `DockParam::angular_hbond` (default `true`; set `Settings.angular_hbond` in the `ud2` engine YAML, the
+`unidock2` CLI has no option for it). The two
 mechanisms are mutually exclusive by construction: the legacy binary post-BFGS correction
 (`hbond_angle_correction_cpu()`, ligand-donor direction only, angle < 100 deg) switches on only
 when the smooth angular weight is off, so the angle is never counted twice.
 
-### rescore_hbond() — decomposition only
+### rescore_hbond() — not used in a docking run
 
-`rescore_hbond()` is **not** part of `vina_pose_score`. It is called from `DockTask.cpp` only
-inside the `--decomp` branch, where it masks geometrically invalid hydrogen bonds in the
-per-atom and per-residue decomposition output:
+`rescore_hbond()` (`score/rescore_hbond.h`) is a binary geometric hydrogen-bond check that no docking pass calls; only
+its unit tests do. The `--decomp` decomposition (`score_decomp()`) applies the same smooth weight as `score()`. The
+check itself does the following:
 
 - **Lig donor direction**: find bonded H by distance, require D-H...A angle > 100 deg and
   H...A distance < 3.0 A
 - **Rec donor direction**: use `RecDonorHTopo` for the angle check; fall back to D...A < 3.5 A
   when the donor-H table is unavailable
 - Invalid HBonds: zero the hbond term and recompute the total
-
-Its 100 deg binary threshold is independent of the deployed 90 -> 140 deg ramp, so a pose score
-and its decomposition can disagree for marginal geometry.
 
 ### Key Constants
 
@@ -194,13 +197,14 @@ sampling, so poses are steered toward good H-bond geometry rather than corrected
 
 ### Bias Injection
 
-`inject_bias_entries_into_dms(bias_entries, dms_path, template_coords)`:
+`inject_bias_entries_into_dms(dms_path, entries, template_coords, r_param=0.0)`:
 
 - Writes directly to SQLite `ud2_bias` table
 - Schema: `(atom_id, ref_x, ref_y, ref_z, v_set, r)`
 - Each entry maps query atom → template 3D position with bias strength
 
-`build_hbond_bias_pairs(mol_q, mol_t, ref_atom_indices)`:
+`ud2align.bias_injector.build_hbond_bias_pairs(mol_query, mol_template, ref_atom_indices=None)` (not exported at the
+top level):
 
 - Helper that instantiates HBondAligner internally
 - Returns `[[template_idx, query_idx], ...]` list for legacy compatibility

@@ -61,13 +61,16 @@ class Dense(nn.Module):
         self.affinity_output = nn.Linear(out_feats, 1)
         self.pose_output = nn.Linear(out_feats, 2)
 
-    def forward(self, x):
-        x = F.relu(self.data_enc_init_conv(self.data_enc_init_pool(x)))
+    def features_from_pooled(self, x):
+        x = F.relu(self.data_enc_init_conv(x))
         for layer in self.layers:
             x = layer(x)
             if isinstance(layer, nn.Conv3d):
                 x = F.relu(x)
-        x = F.max_pool3d(x, kernel_size=x.size()[2:]).view(*x.size()[:2])
+        return F.max_pool3d(x, kernel_size=x.size()[2:]).view(*x.size()[:2])
+
+    def forward(self, x):
+        x = self.features_from_pooled(self.data_enc_init_pool(x))
         return self.pose_output(x), self.affinity_output(x)
 
 
@@ -88,12 +91,15 @@ class Default2018(nn.Module):
         self.affinity_output = nn.Linear(last, 1)
         self.pose_output = nn.Linear(last, 2)
 
-    def forward(self, x):
-        for layer in self.layers:
+    def features_from_pooled(self, x):
+        for layer in self.layers[1:]:
             x = layer(x)
             if isinstance(layer, nn.Conv3d):
                 x = F.relu(x)
-        x = x.view(x.size(0), -1)
+        return x.view(x.size(0), -1)
+
+    def forward(self, x):
+        x = self.features_from_pooled(self.avgpool_0(x))
         return self.pose_output(x), self.affinity_output(x)
 
 
@@ -105,3 +111,16 @@ def load_ensemble(device, weights_dir=WEIGHTS_DIR):
         model.load_state_dict(state, strict=True)
         models.append(model.to(device).eval())
     return models
+
+
+def ensemble_pose_logits(models, grids):
+    """Pose logits of the ensemble, pooling the grid once per pool kind rather than once per model.
+
+    Every Dense opens with MaxPool3d(2, 2) and every Default2018 with AvgPool3d(2, 2) over the same input, so the
+    five models each read the whole 28-channel 48^3 grid to produce one of two tensors; at a batch of 64 that is
+    five passes over 756 MiB, 10 % of the ensemble's time. Sharing them is the same op on the same input, so the
+    logits are bit-identical. ``models`` must be ``load_ensemble``'s list, in ENSEMBLE order.
+    """
+    pooled = {"dense": F.max_pool3d(grids, 2, 2), "default2018": F.avg_pool3d(grids, 2, 2)}
+    return [model.pose_output(model.features_from_pooled(pooled[arch]))
+            for model, (_, arch) in zip(models, ENSEMBLE)]

@@ -89,7 +89,7 @@ void DockTask::cp_to_cpu(){
             cudaMemcpyDeviceToHost));
 
     // The copied FlexPose structs still hold device pointers. Re-point them at the
-    // host mirror so host-side stages (FF minimization, FF scoring) can dereference
+    // host mirror so FF input packing and final scoring can dereference
     // pose->coords / pose->dihedrals; these are the same addresses the shared code
     // reaches through flex_pose_list_real_res + list_i_real[...].
     for (int j = 0; j < nflex * dock_param.exhaustiveness; j++){
@@ -604,7 +604,7 @@ void DockTask::free_device(){
     spdlog::info("Memory free on GPU is done.");
 
     spdlog::info("Memory free on CPU...");
-    checkCUDA(cudaFreeHost(flex_pose_list_res));
-    checkCUDA(cudaFreeHost(flex_pose_list_real_res));
+    if (flex_pose_list_res) checkCUDA(cudaFreeHost(flex_pose_list_res));
+    if (flex_pose_list_real_res) checkCUDA(cudaFreeHost(flex_pose_list_real_res));
     spdlog::info("Memory free on CPU is done.");
 }

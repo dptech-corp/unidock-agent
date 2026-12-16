@@ -18,7 +18,7 @@ from unidock_processing.ligand_topology import utils
 IMPROPER_K_SCALE = 10.0
 
 
-def _add_harmonic_tables(sys_mol, parm) -> None:
+def add_harmonic_tables(sys_mol, parm) -> None:
     """Add stretch_harm and angle_harm TermTables to an msys System.
 
     Bond/angle indices index parm.atoms[i].idx == sys_mol.atom(i).id, so the
@@ -283,7 +283,7 @@ def parameterize_ligand_amber(
         dihe.addTerm([sys_mol.atom(q) for q in quad], dp_map[key])
 
     # 3h. NEW: harmonic stretch_harm + angle_harm tables
-    _add_harmonic_tables(sys_mol, parm)
+    add_harmonic_tables(sys_mol, parm)
 
     # --- 4. SaveDMS with all topology + FF data ---
     msys.SaveDMS(sys_mol, output_dms)

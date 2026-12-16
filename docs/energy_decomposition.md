@@ -43,6 +43,10 @@ The `ud2` engine binary has no flag; it reads `Settings.decomp` from its YAML.
 
 ## Which Energy Is Decomposed
 
+With final FF minimization enabled, Vina decomposition describes the pose at selection. FF
+energies and their atom contributions describe the coordinates written to the SDF. The relaxed
+pose also carries a Vina affinity in `opt_ff_vina_affinity_score` (kcal/mol).
+
 The Vina decomposition splits the **inter part of `vina_pose_score`**, the score that
 orders the poses of a ligand. It uses:
 
@@ -121,8 +125,10 @@ its HBond, as in the search:
 With `Settings.angular_hbond: false` the HBond term is distance-only.
 
 **Optional columns.** Whether `atom_elec`, `atom_arom_contact` and `atom_polar_env` are written
-depends only on the weight set, so every pose of a run has the same columns. With the default
-weights the columns are exactly the five Vina terms. A column whose weight is nonzero but whose
+depends only on the weight set, so every pose of a run has the same columns. The default pose
+weights have nonzero `arom_contact` and `polar_env`, so those two columns are written next to
+the five Vina terms; `atom_elec` is not (its default weight is 0). The `residue_*` columns follow
+the same rule. A column whose weight is nonzero but whose
 input annotation is missing (for example a DMS without charges) is written as zeros, because
 `score()` adds nothing for it either.
 
@@ -298,10 +304,10 @@ for mol in poses:
 ## Architecture
 
 ```
-DMS receptor (particle table)
-  ├── coords, vina_types, charges  →  UDFixMol
-  └── chain, resid, resname        →  UDFixMol.residues + atom_to_residue
-                                       (ResidueKey: chain/resid/resname)
+Enriched DMS receptor (particle joined with ud2_atom_props)
+  ├── coords, charges (particle), vina_types (ud2_atom_props)  →  UDFixMol
+  └── chain, resid, resname (particle)                         →  UDFixMol.residues + atom_to_residue
+                                                                  (ResidueKey: chain/resid/resname)
 
 Scoring pipeline (DockTask::run_score), per ligand:
   1. SF.set_weights(pose_weights()); sf_pose = copy of SF
@@ -315,8 +321,11 @@ Scoring pipeline (DockTask::run_score), per ligand:
                                      order of step 3), also in a biased run
   5. per output pose:
        score() with diagnostics   →  vina_inter / vina_intra / vina_affinity_score, ud2_*
-       score_decomp_ff()          →  per-atom FFAtomTerms (when FF data loaded)
        score_decomp(sf_pose)      →  per-atom and per-residue VinaTerms (--decomp)
+  6. optional CNN selection, then FF minimization on selected poses
+  7. score_final_ff_poses() on the output coordinates
+       score()                    →  opt_ff_vina_affinity_score for minimized poses
+       score_decomp_ff()          →  per-atom FFAtomTerms and FF totals when FF data are loaded
 
 SDF writer (sdf_writer.cpp):
   Writes the pose parts and all decomposition arrays as SDF data items,

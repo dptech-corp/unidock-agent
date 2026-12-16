@@ -418,6 +418,7 @@ void require_no_ligand_ff(const FFMinData& ff) {
     REQUIRE(ff.lig_exclusions.empty());
     REQUIRE(ff.lig_bonds.empty());
     REQUIRE(ff.lig_angles.empty());
+    REQUIRE(ff.pair_type.empty());
 }
 
 } // anonymous namespace
@@ -455,6 +456,56 @@ TEST_CASE("read_ligand_dms: FF loaded only when every atom has nonbonded paramet
     }
 }
 
+
+TEST_CASE("Incomplete ligand terms disable FF before the pair lookup", "[dms_reader][ff_populated]") {
+    const auto sql = GENERATE(
+        "DELETE FROM stretch_harm_term WHERE p0=7 AND p1=8",
+        "UPDATE stretch_harm_term SET param=9999 WHERE p0=0 AND p1=22",
+        "UPDATE stretch_harm_term SET p0=1,p1=23 WHERE p0=0 AND p1=22",
+        "UPDATE stretch_harm_param SET fc=NULL WHERE id=1",
+        "UPDATE stretch_harm_param SET r0=0 WHERE id=1",
+        "DELETE FROM angle_harm_term WHERE p0=0 AND p1=1 AND p2=23",
+        "UPDATE angle_harm_term SET param=9999 WHERE p0=0 AND p1=1 AND p2=23",
+        "DELETE FROM exclusion WHERE p0=0 AND p1=2",
+        "UPDATE exclusion SET p1=35 WHERE p0=0 AND p1=1",
+        "DELETE FROM pair_12_6_es_term WHERE rowid=1",
+        "UPDATE pair_12_6_es_term SET p1=p0 WHERE rowid=1",
+        "DELETE FROM dihedral_trig_term WHERE p0=1 AND p1=0 AND p2=5 AND p3=24",
+        "UPDATE dihedral_trig_term SET param=9999 WHERE rowid=1",
+        "UPDATE nonbonded_param SET epsilon=NULL",
+        "DROP TABLE angle_harm_param");
+    CAPTURE(sql);
+    const TmpDmsCopy tmp("ligand_ejm42_enriched.dms", "lig_terms");
+    FFMinData ff;
+    read_ligand_dms(tmp.path, ff);
+    REQUIRE(ff.loaded);
+    exec_sql(tmp.path, sql);
+    REQUIRE_NOTHROW(read_ligand_dms(tmp.path, ff));
+    require_no_ligand_ff(ff);
+}
+
+TEST_CASE("Legacy internal FF input can omit harmonic terms", "[dms_reader][ff_populated]") {
+    const TmpDmsCopy tmp("ligand_ejm42_enriched.dms", "lig_internal");
+    exec_sql(tmp.path, "DROP TABLE stretch_harm_term; DROP TABLE stretch_harm_param;"
+                       "DROP TABLE angle_harm_term; DROP TABLE angle_harm_param;");
+    FFMinData ff;
+    read_ligand_dms(tmp.path, ff);
+    REQUIRE(ff.loaded);
+    REQUIRE(ff.lig_bonds.empty());
+    REQUIRE(ff.lig_angles.empty());
+    REQUIRE(ff.lig_pairs_14.size() == 73);
+    REQUIRE_FALSE(ff.lig_torsions.empty());
+}
+
+TEST_CASE("DMS accepts LEaP linear-angle rounding and explicit zero-strength bends", "[dms_reader][ff_populated]") {
+    const TmpDmsCopy tmp("ligand_ejm42_enriched.dms", "lig_linear");
+    exec_sql(tmp.path, "UPDATE angle_harm_param SET theta0=180.00007714362235 WHERE id=1;"
+                       "UPDATE angle_harm_param SET fc=0 WHERE id=2;");
+    FFMinData ff;
+    read_ligand_dms(tmp.path, ff);
+    REQUIRE(ff.loaded);
+    REQUIRE(ff.lig_angles.size() == 58);
+}
 
 TEST_CASE("read_ligand_dms_full: empty FF tables leave the flex read intact", "[dms_reader_full][ff_populated]") {
     const TmpDmsCopy tmp("ligand_ejm42_enriched.dms", "lig_full");
@@ -503,10 +554,29 @@ TEST_CASE("read_multi_ligand_dms_full: FF per ligand only when every atom has pa
         REQUIRE(ff[0].lig_atoms.natom == 35);
         require_no_ligand_ff(ff[1]);
     }
+
+    SECTION("malformed terms affect only the owning ligand") {
+        const auto sql = GENERATE(
+            "DELETE FROM stretch_harm_term WHERE p0=42 AND p1=43",
+            "UPDATE angle_harm_term SET param=-1 WHERE p0=35 AND p1=36 AND p2=58",
+            "DELETE FROM exclusion WHERE p0=35 AND p1=36",
+            "DELETE FROM pair_12_6_es_term WHERE p0>=35",
+            "UPDATE dihedral_trig_term SET p2=0 WHERE p0>=35");
+        CAPTURE(sql);
+        exec_sql(tmp.path, sql);
+        REQUIRE_NOTHROW(read_multi_ligand_dms_full(tmp.path, flex, ff, sdf, type_props, false));
+        REQUIRE(flex.size() == 2);
+        REQUIRE(ff.size() == 2);
+        REQUIRE(ff[0].loaded);
+        REQUIRE(ff[0].lig_bonds.size() == 36);
+        require_no_ligand_ff(ff[1]);
+        REQUIRE(flex[1].natom == 35);
+        REQUIRE(sdf[1].bonds.size() == 36);
+    }
 }
 
 
-TEST_CASE("read_receptor_dms: an empty or partial receptor table switches a loaded FF off", "[dms_reader][ff_populated]") {
+TEST_CASE("read_receptor_dms: missing receptor parameters switch a loaded FF off", "[dms_reader][ff_populated]") {
     const TmpDmsCopy tmp("protein.dms", "rec");
     FFMinData ff;
     ff.loaded = true;  // as after a successful read_ligand_dms
@@ -531,11 +601,14 @@ TEST_CASE("read_receptor_dms: an empty or partial receptor table switches a load
         REQUIRE(ff.rec_atoms.natom == 0);
     }
 
-    SECTION("nonbonded_param absent: nothing read, loaded left as it is") {
+    SECTION("absent nonbonded_param also clears a previously loaded receptor") {
+        read_receptor_dms(tmp.path, ff);
+        REQUIRE(ff.rec_atoms.natom == 4667);
         exec_sql(tmp.path, SQL_DROP_NB);
         read_receptor_dms(tmp.path, ff);
-        REQUIRE(ff.loaded);
+        REQUIRE_FALSE(ff.loaded);
         REQUIRE(ff.rec_atoms.natom == 0);
+        REQUIRE(ff.rec_atoms.charge.empty());
     }
 }
 
@@ -775,6 +848,26 @@ void read_single(const std::string& path, UDFlexMol& flex){
 
 }  // namespace
 
+
+TEST_CASE("A missing Vina atom cannot shift the FF coordinate mapping", "[dms_reader][ff_populated]") {
+    const TmpDmsCopy tmp("ligand_ejm42_enriched.dms", "missing_vina_atom");
+    SECTION("single ligand with a gap in the middle") {
+        exec_sql(tmp.path, "DELETE FROM ud2_atom_props WHERE atom_id = 9");
+        UDFlexMol flex;
+        REQUIRE_THROWS_WITH(read_single(tmp.path, flex), Catch::Matchers::ContainsSubstring("ud2_atom_props"));
+    }
+    SECTION("merged ligand missing the final atom") {
+        exec_sql(tmp.path, SQL_MERGE_TWO);
+        exec_sql(tmp.path, "DELETE FROM ud2_atom_props WHERE atom_id = 69");
+        AtomTypeProps types;
+        init_default_atom_type_props(types);
+        UDFlexMolList flex;
+        std::vector<FFMinData> ff;
+        std::vector<SDFMolData> sdf;
+        REQUIRE_THROWS_WITH(read_multi_ligand_dms_full(tmp.path, flex, ff, sdf, types, false),
+                            Catch::Matchers::ContainsSubstring("ud2_atom_props"));
+    }
+}
 
 TEST_CASE("read_ligand_dms_full: ring-bias tables", "[dms_reader][ring_bias]") {
     const TmpDmsCopy tmp("ligand_ejm42_enriched.dms", "ring");

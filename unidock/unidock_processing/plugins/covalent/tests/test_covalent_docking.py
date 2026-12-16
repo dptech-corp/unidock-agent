@@ -1,5 +1,6 @@
 import os
 import pytest
+from rdkit import Chem
 
 from context import TEST_DATA_DIR
 
@@ -60,3 +61,11 @@ def test_covalent_docking(
 
         assert os.path.exists(unidock_protocol_runner.docking_pose_sdf_file_name)
         assert os.path.getsize(unidock_protocol_runner.docking_pose_sdf_file_name) > 0
+        original = Chem.SDMolSupplier(ligand[0], removeHs=False)[0]
+        assert original is not None
+        expected = [a.GetAtomicNum() for a in original.GetAtoms() if a.GetAtomicNum() != 0]
+        poses = list(Chem.SDMolSupplier(docking_pose_sdf_file_name, removeHs=False))
+        assert poses
+        for pose in poses:
+            assert pose is not None
+            assert [a.GetAtomicNum() for a in pose.GetAtoms()] == expected

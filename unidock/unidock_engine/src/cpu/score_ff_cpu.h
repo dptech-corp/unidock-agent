@@ -15,51 +15,7 @@
 #include "geometry/rotation.h"
 #include "score/gaff2.h"
 
-/// Nonbonded cutoff for inter-molecular interactions (Angstrom)
-static constexpr Real FF_CUTOFF = 12.0;
-static constexpr Real FF_CUTOFF_SQ = FF_CUTOFF * FF_CUTOFF;
-
-/// Minimum distance to avoid division by zero (Angstrom)
-static constexpr Real FF_MIN_DIST = 0.5;
-
-/**
- * @brief Compute dihedral angle from 4 atom positions.
- *
- * Uses the atan2 formulation for numerical stability.
- *
- * @param p0,p1,p2,p3  Atom positions (each Real[3])
- * @return Dihedral angle in radians [-pi, pi]
- */
-Real compute_dihedral_angle(const Real* p0, const Real* p1, const Real* p2, const Real* p3);
-
-/**
- * @brief Distribute dihedral torsion force to 4 atoms in Cartesian coordinates.
- *
- * Given dE/dphi, computes forces on atoms p0, p1, p2, p3 such that
- * sum of forces = 0 and sum of torques matches dE/dphi.
- *
- * Forces are ACCUMULATED (+=) into f0, f1, f2, f3.
- *
- * @param p0..p3   Atom positions (each Real[3])
- * @param dE_dphi  Energy derivative with respect to dihedral angle
- * @param f0..f3   [in/out] Force arrays (each Real[3])
- */
-void distribute_dihedral_forces(const Real* p0, const Real* p1, const Real* p2, const Real* p3,
-                                Real dE_dphi,
-                                Real* f0, Real* f1, Real* f2, Real* f3);
-
-/**
- * @brief Distribute angle bend force to 3 atoms in Cartesian coordinates.
- *
- * Given dE/dtheta, computes gradients on atoms pi, pj, pk (j is the apex)
- * such that sum of gradients = 0.
- *
- * Gradients are ACCUMULATED (+=) into fi, fj, fk with sign convention
- * fi = +dE/dx_i (matches aux_f convention).
- */
-void distribute_angle_forces(const Real* pi, const Real* pj, const Real* pk,
-                             Real dE_dtheta,
-                             Real* fi, Real* fj, Real* fk);
+#include "score/ff_geometry.h"
 
 /**
  * @brief Calculate energy and Cartesian forces using full force field.
@@ -78,9 +34,9 @@ void distribute_angle_forces(const Real* pi, const Real* pj, const Real* pk,
  * @param aux_f      [out] Energy gradient ∂E/∂x on ligand atoms (size: natom*3)
  * @return Total energy (kcal/mol)
  */
-Real cal_e_f_ff_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
+double cal_e_f_ff_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
                     const FixMol& fix_mol, const FFMinData& ff,
-                    Real* aux_f);
+                    Real* aux_f, FFMinimizeMode mode = FFMIN_INTERNAL);
 
 /**
  * @brief Project Cartesian gradients into internal coordinates (FF version, includes H atoms).
@@ -111,9 +67,9 @@ Real cal_e_grad_ff_cpu(const FlexPose* pose, FlexPoseGradient* out_g,
  * Writes g[k] = +dE/dx_k = aux_f[k] (the existing aux_f convention matches dE/dx).
  * Returns total energy.
  */
-Real cal_e_grad_cartesian_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
+double cal_e_grad_cartesian_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
                               const FixMol& fix_mol, const FFMinData& ff,
-                              Real* grad, Real* aux_f);
+                              Real* grad, Real* aux_f, bool precise = false);
 
 /**
  * @brief Per-atom FF energy decomposition (analogous to Vina's score_decomp).
@@ -129,6 +85,6 @@ Real cal_e_grad_cartesian_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
  * @param ff    Force field parameters from DMS (includes receptor coords)
  * @return vector of FFAtomTerms, one per ligand atom
  */
-std::vector<FFAtomTerms> score_decomp_ff(const FlexPose* pose, const FFMinData& ff);
+std::vector<FFAtomTerms> score_decomp_ff(const FlexPose* pose, const FFMinData& ff, FFMinimizeMode mode = FFMIN_INTERNAL);
 
 #endif // SCORE_FF_CPU_H

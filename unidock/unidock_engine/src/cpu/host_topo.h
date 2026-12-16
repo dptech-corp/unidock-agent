@@ -1,7 +1,6 @@
 //
 // Host-side FlexTopo construction from a parsed UDFlexMol.
-// Shared by the CPU backend (alloc_device) and by host-only stages of the
-// CUDA backend (FF minimization), which cannot read device-resident topologies.
+// Used by the CPU backend and host-side reference calculations.
 //
 
 #ifndef HOST_TOPO_H

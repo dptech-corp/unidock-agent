@@ -347,6 +347,7 @@ def batch_topology_builder_process(
         ligand_mol = batch_ligand_mol_list[ligand_idx]
         ligand_name = ligand_mol.GetProp('ud2_molecule_name')
         dms_path = dms_path_dict.get(ligand_name) if dms_path_dict else None
+        mol_hooks = [hook.for_ligand(ligand_idx) for hook in hooks]
         (
             atom_info_nested_list,
             torsion_info_nested_list,
@@ -360,7 +361,7 @@ def batch_topology_builder_process(
             has_ff=has_ff,
             dms_path=dms_path,
             skip_gaff2=skip_gaff2,
-            hooks=[hook.for_ligand(ligand_idx) for hook in hooks],
+            hooks=mol_hooks,
         )
 
         ligand_info_dict = {}
@@ -369,6 +370,9 @@ def batch_topology_builder_process(
         ligand_info_dict['torsion_info'] = torsion_info_nested_list
         ligand_info_dict['root_atom_idx'] = root_atom_idx_list
         ligand_info_dict['fragment_atom_idx'] = fragment_atom_idx_nested_list
+        for hook in mol_hooks:
+            if hook.core_atom_idx_list is not None:
+                ligand_info_dict['template_core_atoms'] = hook.core_atom_idx_list
         ligand_info_dict_list[ligand_idx] = ligand_info_dict
 
     return ligand_info_dict_list
@@ -574,9 +578,12 @@ class UnidockLigandTopologyBuilder(object):
             root_atom_idx_list = ligand_info_dict['root_atom_idx']
             fragment_atom_idx_nested_list = ligand_info_dict['fragment_atom_idx']
 
-            self.total_ligand_info_summary_dict[ligand_name] = {
+            summary = {
                 'atoms': atom_info_nested_list,
                 'torsions': torsion_info_nested_list,
                 'root_atoms': root_atom_idx_list,
                 'fragment_atom_idx': fragment_atom_idx_nested_list,
             }
+            if 'template_core_atoms' in ligand_info_dict:
+                summary['template_core_atoms'] = ligand_info_dict['template_core_atoms']
+            self.total_ligand_info_summary_dict[ligand_name] = summary

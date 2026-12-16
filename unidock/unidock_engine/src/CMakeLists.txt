@@ -52,10 +52,11 @@ if(USE_CUDA)
             cuda/mc.cu
             cuda/model.cu
             cuda/mymath_warp.cuh
+            cuda/ff_minimize.cu
             cuda/optimize.cu
             cuda/task.cu
             cuda/vina.cu
-            # Host-side stages shared with the CPU backend (FF scoring / minimization)
+            # Host-side scoring, FF dispatch and CPU reference routines
             cpu/common_cpu.h        cpu/common_cpu.cpp
             cpu/score_cpu.h         cpu/score_cpu.cpp
             cpu/score_ff_cpu.h      cpu/score_ff_cpu.cpp

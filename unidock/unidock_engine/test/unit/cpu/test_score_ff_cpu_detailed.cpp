@@ -383,31 +383,21 @@ TEST_CASE("distribute_dihedral_forces: FD check on non-planar geometry", "[score
         REQUIRE(std::abs(sum) < 1e-4);
     }
 
-    // FD check: perturb atom 3 and check dE/dx_3 ≈ f3
-    // NOTE: distribute_dihedral_forces stores gradient (∂E/∂x), not force,
-    // despite the function name. This is consistent with the Vina convention
-    // where aux_f stores the energy gradient.
-    Real delta = 1e-4f;
-    for (int d = 0; d < 3; d++) {
-        Real p3_save = p3[d];
-
-        p3[d] = p3_save + delta;
-        Real phi_plus = compute_dihedral_angle(p0, p1, p2, p3);
-
-        p3[d] = p3_save - delta;
-        Real phi_minus = compute_dihedral_angle(p0, p1, p2, p3);
-
-        p3[d] = p3_save;
-
-        // dE/dx3 = dE/dphi * dphi/dx3
-        Real dphi_dx3 = (phi_plus - phi_minus) / (2 * delta);
-        Real dE_dx3_numeric = dE_dphi * dphi_dx3;
-
-        // f3 stores gradient ∂E/∂x3 (same convention as aux_f)
-        Real dE_dx3_analytic = f3[d];
-
-        Real margin = std::max(1e-2f, std::abs(dE_dx3_analytic) * 0.05f);
-        REQUIRE(dE_dx3_analytic == Catch::Approx(dE_dx3_numeric).margin(margin));
+    Real* points[] = {p0, p1, p2, p3};
+    const Real* gradients[] = {f0, f1, f2, f3};
+    const Real delta = 1e-3f;
+    for (int atom = 0; atom < 4; atom++) {
+        for (int axis = 0; axis < 3; axis++) {
+            CAPTURE(atom, axis);
+            Real& coord = points[atom][axis];
+            const Real saved = coord;
+            coord = saved + delta;
+            const Real plus = compute_dihedral_angle(p0, p1, p2, p3);
+            coord = saved - delta;
+            const Real minus = compute_dihedral_angle(p0, p1, p2, p3);
+            coord = saved;
+            REQUIRE(gradients[atom][axis] == Catch::Approx(dE_dphi * (plus-minus)/(2*delta)).margin(.001));
+        }
     }
 }
 
@@ -508,4 +498,84 @@ TEST_CASE("cal_e_f_ff_cpu: gradient matches FD on small1 ligand", "[score_ff_cpu
                  n_moderate, n_total, n_sign_ok, n_rel_ok);
     REQUIRE(n_sign_ok > n_moderate * 0.95);
     REQUIRE(n_rel_ok > n_moderate * 0.80);
+}
+
+TEST_CASE("Cartesian bend gradients remain accurate near a straight angle", "[score_ff_cpu_detail]") {
+    DockParam config;
+    config.box.x_lo = config.box.y_lo = config.box.z_lo = -10;
+    config.box.x_hi = config.box.y_hi = config.box.z_hi = 10;
+    init_constants_cpu(config, AtomTypeProps{});
+    FFMinData ff;
+    FlexTopo topo{};
+    topo.natom = ff.lig_atoms.natom = 3;
+    ff.pair_type.assign(3, FF_PAIR_EXCLUDE);
+    const Real theta0 = Real(178.66 * M_PI / 180);
+    const Real fc = Real(57.42);
+    ff.lig_angles = {{0, 1, 2, theta0, fc}};
+    Real xyz[] = {-1.4656f, 0, 0, 0, 0, 0, 1.1619f, 0, 0};
+    FlexPose pose{};
+    pose.coords = xyz;
+    Real grad[9]{};
+    for (Real y : {0.001f, 0.0003f, 1e-5f, 1e-6f, -1e-6f}) {
+        CAPTURE(y);
+        xyz[7] = y;
+        const double e = cal_e_f_ff_cpu(&pose, topo, FixMol{}, ff, grad, FFMIN_CARTESIAN);
+        // In this plane theta = pi - atan(|y| / x). Differentiate directly in double.
+        const double x = xyz[6];
+        const double delta = M_PI - std::atan(std::abs(y) / x) - theta0;
+        const double dy = -2 * fc * delta * std::copysign(x, y) / (x * x + double(y) * y);
+        CHECK(grad[7] == Catch::Approx(dy).margin(5e-5));
+        CHECK(e == Catch::Approx(fc * delta * delta).margin(1e-6));
+        auto terms = score_decomp_ff(&pose, ff, FFMIN_CARTESIAN);
+        CHECK(terms[0].angle + terms[1].angle + terms[2].angle == Catch::Approx(e).margin(1e-7));
+        for (int k = 0; k < 3; ++k)
+            CHECK(std::abs(grad[k] + grad[3 + k] + grad[6 + k]) < 1e-6);
+    }
+
+    // Non-axis-aligned, exactly opposite bonds exercise cancellation under FMA.
+    Real straight[] = {-1.1f, -0.2f, -0.3f, 0, 0, 0, 1.1f, 0.2f, 0.3f};
+    pose.coords = straight;
+    const double e = cal_e_f_ff_cpu(&pose, topo, FixMol{}, ff, grad, FFMIN_CARTESIAN);
+    CHECK(e == Catch::Approx(fc * (M_PI - theta0) * (M_PI - theta0)).margin(1e-6));
+    for (Real g : grad)
+        CHECK(g == 0);
+}
+
+TEST_CASE("Cartesian receptor cutoff is smooth and agrees with reported FF terms", "[score_ff_cpu_detail]") {
+    DockParam config;
+    config.box.x_lo = config.box.y_lo = config.box.z_lo = -20;
+    config.box.x_hi = config.box.y_hi = config.box.z_hi = 20;
+    init_constants_cpu(config, AtomTypeProps{});
+
+    FFMinData ff;
+    ff.lig_atoms.natom = ff.rec_atoms.natom = 1;
+    for (auto* atoms : {&ff.lig_atoms, &ff.rec_atoms}) {
+        atoms->sigma = {3};
+        atoms->epsilon = {Real(.15)};
+        atoms->charge = {1};
+    }
+    Real xyz[3]{}, grad[3]{};
+    FlexPose pose{};
+    pose.coords = xyz;
+    FlexTopo topo{};
+    topo.natom = 1;
+    FixMol receptor{};
+    ff.rec_atoms.x = ff.rec_atoms.y = ff.rec_atoms.z = {0};
+    auto energy = [&](Real r) {
+        xyz[0] = r;
+        return cal_e_f_ff_cpu(&pose, topo, receptor, ff, grad, FFMIN_CARTESIAN);
+    };
+    for (Real r : {Real(9), Real(10), Real(11), Real(11.99), Real(12), Real(12.01)}) {
+        CAPTURE(r);
+        const Real delta = .001;
+        const double plus = energy(r + delta);
+        const double minus = energy(r - delta);
+        const double value = energy(r);
+        CHECK(grad[0] == Catch::Approx((plus - minus) / (2 * delta)).margin(.001));
+        CHECK(score_decomp_ff(&pose, ff, FFMIN_CARTESIAN)[0].total == Catch::Approx(value).margin(1e-6));
+        if (r >= FF_CUTOFF) {
+            CHECK(value == 0);
+            CHECK(grad[0] == 0);
+        }
+    }
 }

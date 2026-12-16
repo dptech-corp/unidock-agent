@@ -43,7 +43,7 @@
 /// @param ff_pose_energies Per-pose FF energy summary (optional).
 /// @param residue_decomp_data  Per-residue Vina decomposition (optional).
 /// @param residues         Residue keys for residue_labels.
-/// @param pose_diag        Raw rescoring-term accumulators (optional).
+/// @param pose_diag        Rescoring terms, post-FF affinity and Cartesian diagnostics by output rank.
 /// @param pose_score_parts Per-pose {intra, inter, penalty} of the pass that produced
 ///                         vina_pose_score, written as vina_pose_intra / _inter / _penalty (optional).
 /// @param decomp_weights   Weight set of that pass: atom_ / residue_ elec, arom_contact and

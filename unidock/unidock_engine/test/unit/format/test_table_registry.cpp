@@ -122,8 +122,31 @@ TEST_CASE("table registry: a DMS without the tables gives no rows and no reader 
     REQUIRE_NOTHROW(read_ligand_dms_full(DMS_TEST_DIR + "ligand_ejm42_enriched.dms", flex, ff, atp, false));
     REQUIRE(flex.natom == 35);
     REQUIRE(flex.bias.rows.empty());
+    REQUIRE(flex.template_core_atoms.empty());
     REQUIRE(probe_calls.empty());
     REQUIRE(flex.name.find("+probe") == std::string::npos);
+}
+
+TEST_CASE("template core atom indices stay local after merging ligands", "[table_registry][template_core]") {
+    TmpDms tmp("template_core");
+    AtomTypeProps atp;
+    init_default_atom_type_props(atp);
+    exec_sql(tmp.path, "CREATE TABLE ud2_template_core(atom_id INTEGER PRIMARY KEY);"
+                       "INSERT INTO ud2_template_core VALUES (2), (9);");
+    UDFlexMol ligand;
+    FFMinData ff;
+    read_ligand_dms_full(tmp.path, ligand, ff, atp, false);
+    REQUIRE(ligand.template_core_atoms == std::vector<int>{2, 9});
+
+    exec_sql(tmp.path, SQL_MERGE_TWO);
+    exec_sql(tmp.path, "INSERT INTO ud2_template_core VALUES (35), (42), (69);");
+    UDFlexMolList merged;
+    std::vector<FFMinData> ff_list;
+    std::vector<SDFMolData> sdf;
+    read_multi_ligand_dms_full(tmp.path, merged, ff_list, sdf, atp, false);
+    REQUIRE(merged.size() == 2);
+    REQUIRE(merged[0].template_core_atoms == ligand.template_core_atoms);
+    REQUIRE(merged[1].template_core_atoms == std::vector<int>{0, 7, 34});
 }
 
 

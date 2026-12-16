@@ -266,7 +266,11 @@ TEST_CASE("bfgs_ff_cartesian_cpu with empty mask: same as nullptr", "[bfgs_ff_ma
 
     spdlog::info("[bfgs_ff_mask/empty] E_final_empty={:.4f}", E_final_empty);
 
-    // Should reach roughly the same minimum as the unconstrained run (~-237.16 kcal/mol)
-    INFO("E_final_empty=" << E_final_empty << " expected ~-237.16");
-    CHECK(std::fabs(E_final_empty - (-237.16f)) < 0.5f);
+    // Compare both representations of an unconstrained run on the same input.
+    auto coords_null = fix.strained_coords;
+    FlexPose pose_null = pose_empty;
+    pose_null.coords = coords_null.data();
+    bfgs_ff_cartesian_cpu(&pose_null, fix.topo, fix.fix_mol, fix.ff, 200, mem, nullptr);
+    CHECK(pose_null.energy == E_final_empty);
+    CHECK(coords_null == coords_empty);
 }

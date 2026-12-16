@@ -50,6 +50,10 @@ class Plugin:
         """May edit the receptor topology builder before the receptor preparation: the builder is constructed and
         nothing has run on it yet (a covalent residue list set here is read by the preparation)."""
 
+    def ligand_for_dms(self, mol):
+        """Return the atoms the topology builder will type, in the same order."""
+        return mol
+
     def prepare_ligand(self, mol, ligand_builder_kwargs: Dict[str, Any]) -> None:
         """May set ligand topology builder arguments; called once per ligand molecule."""
 
@@ -89,6 +93,9 @@ class LigandMolHook:
     """A plugin's per-molecule hook into ``build_molecular_graph``: each method is called where the builder had a
     feature branch, in this order; every method here is the plain path, so a builder with no hooks is unchanged.
     """
+
+    # Set during placement. The mapped core can be a strict subset of the rigid root.
+    core_atom_idx_list: Optional[List[int]] = None
 
     def place_core(self, mol, working_dir_name: str):
         """Before atom typing: the molecule to type, moved (onto a template core) or rebuilt (the covalent ligand

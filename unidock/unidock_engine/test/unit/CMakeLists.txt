@@ -20,6 +20,7 @@ set(common_sources
         score/test_rescore_hbond.cpp
         score/test_score_decomp.cpp
         score/test_gaff2.cpp
+        score/test_ff_cartesian.cpp
         score/test_bias.cpp
         score/test_box_penalty.cpp
         score/test_place_h.cpp
@@ -32,6 +33,7 @@ if(USE_CUDA)
             cuda/test_cu_common.cpp
             cuda/test_score_gpu_vs_cpu.cpp
             cuda/test_grid_maps.cpp
+            cuda/test_ff_minimize.cpp
             ../../src/cpu/mc_cpu.cpp   # host MC routines used as reference by the GPU tests
             search/test_mc.cpp
     )

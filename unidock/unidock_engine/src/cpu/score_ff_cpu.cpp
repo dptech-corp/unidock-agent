@@ -17,129 +17,11 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-static const Real EPSILON_FF = 1e-10;
-
-
-Real compute_dihedral_angle(const Real* p0, const Real* p1, const Real* p2, const Real* p3) {
-    // Vectors along bonds
-    Real b1[3] = {p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]};
-    Real b2[3] = {p2[0]-p1[0], p2[1]-p1[1], p2[2]-p1[2]};
-    Real b3[3] = {p3[0]-p2[0], p3[1]-p2[1], p3[2]-p2[2]};
-
-    // Normal vectors to planes
-    Real n1[3], n2[3];
-    cross_cpu(b1, b2, n1);  // b1 x b2
-    cross_cpu(b2, b3, n2);  // b2 x b3
-
-    // Cross product of normals
-    Real m[3];
-    cross_cpu(n1, n2, m);
-
-    Real b2_len = norm_cpu(b2);
-    if (b2_len < EPSILON_FF) return 0;
-
-    Real x = dot_cpu(n1, n2);
-    Real y = dot_cpu(m, b2) / b2_len;
-
-    return std::atan2(y, x);
-}
-
-
-void distribute_dihedral_forces(const Real* p0, const Real* p1, const Real* p2, const Real* p3,
-                                Real dE_dphi,
-                                Real* f0, Real* f1, Real* f2, Real* f3) {
-    // Bond vectors
-    Real b1[3] = {p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]};
-    Real b2[3] = {p2[0]-p1[0], p2[1]-p1[1], p2[2]-p1[2]};
-    Real b3[3] = {p3[0]-p2[0], p3[1]-p2[1], p3[2]-p2[2]};
-
-    // Normal vectors
-    Real m[3], n[3];
-    cross_cpu(b1, b2, m);  // m = b1 x b2
-    cross_cpu(b2, b3, n);  // n = b2 x b3
-
-    Real mm = dot_cpu(m, m);
-    Real nn = dot_cpu(n, n);
-    Real b2sq = dot_cpu(b2, b2);
-    Real b2len = std::sqrt(b2sq);
-
-    if (mm < EPSILON_FF || nn < EPSILON_FF || b2len < EPSILON_FF) return;
-
-    Real b1_dot_b2 = dot_cpu(b1, b2);
-    Real b3_dot_b2 = dot_cpu(b3, b2);
-
-    // Force on atom 0: F0 = -dE/dphi * |b2| / |m|^2 * m
-    Real scale0 = -dE_dphi * b2len / mm;
-    // Force on atom 3: F3 = dE/dphi * |b2| / |n|^2 * n
-    Real scale3 = dE_dphi * b2len / nn;
-
-    Real F0[3] = {scale0 * m[0], scale0 * m[1], scale0 * m[2]};
-    Real F3[3] = {scale3 * n[0], scale3 * n[1], scale3 * n[2]};
-
-    // Force on atom 1 and 2 (from chain rule via bond vectors)
-    Real fga = b1_dot_b2 / b2sq;
-    Real hgb = b3_dot_b2 / b2sq;
-
-    // F1 = -F0 + fga*F0 - hgb*F3 = (fga-1)*F0 - hgb*F3
-    // F2 = -F3 - fga*F0 + hgb*F3 = -fga*F0 + (hgb-1)*F3
-    Real c1a = fga - 1.0f;
-    Real c1b = -hgb;
-    Real c2a = -fga;
-    Real c2b = hgb - 1.0f;
-
-    // Accumulate forces
-    for (int k = 0; k < 3; k++) {
-        f0[k] += F0[k];
-        f1[k] += c1a * F0[k] + c1b * F3[k];
-        f2[k] += c2a * F0[k] + c2b * F3[k];
-        f3[k] += F3[k];
-    }
-}
-
-
-void distribute_angle_forces(const Real* pi, const Real* pj, const Real* pk,
-                             Real dE_dtheta,
-                             Real* fi, Real* fj, Real* fk) {
-    Real a[3] = {pi[0]-pj[0], pi[1]-pj[1], pi[2]-pj[2]};
-    Real c[3] = {pk[0]-pj[0], pk[1]-pj[1], pk[2]-pj[2]};
-
-    Real a_len = norm_cpu(a);
-    Real c_len = norm_cpu(c);
-    if (a_len < EPSILON_FF || c_len < EPSILON_FF) return;
-
-    Real ac_inv = 1.0f / (a_len * c_len);
-    Real a2_inv = 1.0f / (a_len * a_len);
-    Real c2_inv = 1.0f / (c_len * c_len);
-
-    Real cos_t = dot_cpu(a, c) * ac_inv;
-    if (cos_t > 1.0f) cos_t = 1.0f;
-    if (cos_t < -1.0f) cos_t = -1.0f;
-
-    Real sin_t = std::sqrt(1.0f - cos_t * cos_t);
-    if (sin_t < 1e-7f) sin_t = 1e-7f;
-
-    Real inv_neg_sin = -1.0f / sin_t;
-
-    Real d_a[3], d_c[3];
-    for (int k = 0; k < 3; k++) {
-        d_a[k] = (c[k] * ac_inv - cos_t * a[k] * a2_inv) * inv_neg_sin;
-        d_c[k] = (a[k] * ac_inv - cos_t * c[k] * c2_inv) * inv_neg_sin;
-    }
-
-    for (int k = 0; k < 3; k++) {
-        Real gi = dE_dtheta * d_a[k];
-        Real gk = dE_dtheta * d_c[k];
-        fi[k] += gi;
-        fk[k] += gk;
-        fj[k] -= (gi + gk);
-    }
-}
-
-
-Real cal_e_f_ff_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
+template<class T>
+static double cal_e_f_ff_impl(const FlexPose* pose, const FlexTopo& flex_topo,
                     const FixMol& /* fix_mol */, const FFMinData& ff,
-                    Real* aux_f) {
-    Real energy = 0;
+                    Real* aux_f, FFMinimizeMode mode) {
+    double energy = 0;
     const int nlig = ff.lig_atoms.natom;
     const int nrec = ff.rec_atoms.natom;
     const Real* __restrict__ lig_coords = pose->coords;
@@ -162,23 +44,24 @@ Real cal_e_f_ff_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
             uint8_t ptype = pt[FFMinData::tri_index(j, i)];
             if (ptype != FF_PAIR_NORMAL) continue;
 
-            Real dx = lig_coords[j*3]   - lig_coords[i*3];
-            Real dy = lig_coords[j*3+1] - lig_coords[i*3+1];
-            Real dz = lig_coords[j*3+2] - lig_coords[i*3+2];
-            Real r2 = dx*dx + dy*dy + dz*dz;
-            Real r = std::sqrt(r2);
+            T dx = T(lig_coords[j*3])   - lig_coords[i*3];
+            T dy = T(lig_coords[j*3+1]) - lig_coords[i*3+1];
+            T dz = T(lig_coords[j*3+2]) - lig_coords[i*3+2];
+            T r2 = dx*dx + dy*dy + dz*dz;
+            T r = std::sqrt(r2);
             if (r < FF_MIN_DIST) r = FF_MIN_DIST;
 
             // Lorentz-Berthelot combining rules
             Real sig_ij = (ff.lig_atoms.sigma[i] + ff.lig_atoms.sigma[j]) * 0.5f;
             Real eps_ij = std::sqrt(ff.lig_atoms.epsilon[i] * ff.lig_atoms.epsilon[j]);
 
-            Real dE_dr_lj = 0, dE_dr_coul = 0;
+            T dE_dr_lj = 0, dE_dr_coul = 0;
             energy += ff_lj(r, sig_ij, eps_ij, &dE_dr_lj);
             energy += ff_coulomb(r, ff.lig_atoms.charge[i], ff.lig_atoms.charge[j], &dE_dr_coul);
 
-            Real dE_dr = dE_dr_lj + dE_dr_coul;
-            Real f_scale = -dE_dr / r;  // = -(dE/dr)/r for gradient accumulation
+            T dE_dr = dE_dr_lj + dE_dr_coul;
+            if (mode == FFMIN_CARTESIAN && r2 < FF_MIN_DIST * FF_MIN_DIST) dE_dr = 0;
+            T f_scale = -dE_dr / r;  // = -(dE/dr)/r for gradient accumulation
 
             aux_f[i*3]   += f_scale * dx;  // ∂E/∂x_i contribution
             aux_f[i*3+1] += f_scale * dy;
@@ -194,17 +77,18 @@ Real cal_e_f_ff_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
     // ================================================================
     for (const auto& p : ff.lig_pairs_14) {
         int i = p.i, j = p.j;
-        Real dx = lig_coords[j*3]   - lig_coords[i*3];
-        Real dy = lig_coords[j*3+1] - lig_coords[i*3+1];
-        Real dz = lig_coords[j*3+2] - lig_coords[i*3+2];
-        Real r2 = dx*dx + dy*dy + dz*dz;
-        Real r = std::sqrt(r2);
+        T dx = T(lig_coords[j*3])   - lig_coords[i*3];
+        T dy = T(lig_coords[j*3+1]) - lig_coords[i*3+1];
+        T dz = T(lig_coords[j*3+2]) - lig_coords[i*3+2];
+        T r2 = dx*dx + dy*dy + dz*dz;
+        T r = std::sqrt(r2);
         if (r < FF_MIN_DIST) r = FF_MIN_DIST;
 
-        Real dE_dr = 0;
+        T dE_dr = 0;
         energy += ff_pair14(r, p.aij, p.bij, p.qij, &dE_dr);
 
-        Real f_scale = -dE_dr / r;
+        if (mode == FFMIN_CARTESIAN && r2 < FF_MIN_DIST * FF_MIN_DIST) dE_dr = 0;
+        T f_scale = -dE_dr / r;
         aux_f[i*3]   += f_scale * dx;
         aux_f[i*3+1] += f_scale * dy;
         aux_f[i*3+2] += f_scale * dz;
@@ -218,16 +102,16 @@ Real cal_e_f_ff_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
     // ================================================================
     for (const auto& b : ff.lig_bonds) {
         int i = b.i, j = b.j;
-        Real dx = lig_coords[j*3]   - lig_coords[i*3];
-        Real dy = lig_coords[j*3+1] - lig_coords[i*3+1];
-        Real dz = lig_coords[j*3+2] - lig_coords[i*3+2];
-        Real r = std::sqrt(dx*dx + dy*dy + dz*dz);
+        T dx = T(lig_coords[j*3])   - lig_coords[i*3];
+        T dy = T(lig_coords[j*3+1]) - lig_coords[i*3+1];
+        T dz = T(lig_coords[j*3+2]) - lig_coords[i*3+2];
+        T r = std::sqrt(dx*dx + dy*dy + dz*dz);
         if (r < EPSILON_FF) continue;
 
-        Real dE_dr = 0;
+        T dE_dr = 0;
         energy += ff_bond(r, b.r0, b.fc, &dE_dr);
 
-        Real f_scale = -dE_dr / r;
+        T f_scale = -dE_dr / r;
         aux_f[i*3]   += f_scale * dx;
         aux_f[i*3+1] += f_scale * dy;
         aux_f[i*3+2] += f_scale * dz;
@@ -244,24 +128,8 @@ Real cal_e_f_ff_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
         const Real* pj = lig_coords + a.j * 3;
         const Real* pk = lig_coords + a.k * 3;
 
-        Real va[3] = {pi[0]-pj[0], pi[1]-pj[1], pi[2]-pj[2]};
-        Real vc[3] = {pk[0]-pj[0], pk[1]-pj[1], pk[2]-pj[2]};
-        Real a_len = norm_cpu(va);
-        Real c_len = norm_cpu(vc);
-        if (a_len < EPSILON_FF || c_len < EPSILON_FF) continue;
-
-        Real cos_t = dot_cpu(va, vc) / (a_len * c_len);
-        if (cos_t > 1.0f) cos_t = 1.0f;
-        if (cos_t < -1.0f) cos_t = -1.0f;
-        Real theta = std::acos(cos_t);
-
-        Real dE_dtheta = 0;
-        energy += ff_angle(theta, a.theta0, a.fc, &dE_dtheta);
-
-        distribute_angle_forces(pi, pj, pk, dE_dtheta,
-                                aux_f + a.i*3,
-                                aux_f + a.j*3,
-                                aux_f + a.k*3);
+        energy += ff_angle_term<T>(pi, pj, pk, a.theta0, a.fc,
+                                aux_f + a.i * 3, aux_f + a.j * 3, aux_f + a.k * 3);
     }
 
     // ================================================================
@@ -273,9 +141,9 @@ Real cal_e_f_ff_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
         const Real* pp2 = lig_coords + tor.p2 * 3;
         const Real* pp3 = lig_coords + tor.p3 * 3;
 
-        Real phi = compute_dihedral_angle(pp0, pp1, pp2, pp3);
+        T phi = compute_dihedral_angle<T>(pp0, pp1, pp2, pp3);
 
-        Real dE_dphi = 0;
+        T dE_dphi = 0;
         energy += ff_torsion(phi, tor.phi0, tor.fc, &dE_dphi);
 
         // Distribute torsion force to 4 atoms
@@ -295,31 +163,33 @@ Real cal_e_f_ff_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
     const Real* __restrict__ rec_z = ff.rec_atoms.z.data();
 
     for (int i = 0; i < nlig; i++) {
-        Real lx = lig_coords[i*3];
-        Real ly = lig_coords[i*3+1];
-        Real lz = lig_coords[i*3+2];
+        T lx = lig_coords[i*3];
+        T ly = lig_coords[i*3+1];
+        T lz = lig_coords[i*3+2];
 
         for (int j = 0; j < nrec; j++) {
-            Real dx = rec_x[j] - lx;
-            Real dy = rec_y[j] - ly;
-            Real dz = rec_z[j] - lz;
-            Real r2 = dx*dx + dy*dy + dz*dz;
+            T dx = rec_x[j] - lx;
+            T dy = rec_y[j] - ly;
+            T dz = rec_z[j] - lz;
+            T r2 = dx*dx + dy*dy + dz*dz;
 
             if (r2 >= FF_CUTOFF_SQ) continue;
 
-            Real r = std::sqrt(r2);
+            T r = std::sqrt(r2);
             if (r < FF_MIN_DIST) r = FF_MIN_DIST;
 
             // Cross-type combining rules
             Real sig_ij = (ff.lig_atoms.sigma[i] + ff.rec_atoms.sigma[j]) * 0.5f;
             Real eps_ij = std::sqrt(ff.lig_atoms.epsilon[i] * ff.rec_atoms.epsilon[j]);
 
-            Real dE_dr_lj = 0, dE_dr_coul = 0;
-            energy += ff_lj(r, sig_ij, eps_ij, &dE_dr_lj);
-            energy += ff_coulomb(r, ff.lig_atoms.charge[i], ff.rec_atoms.charge[j], &dE_dr_coul);
-
-            Real dE_dr = dE_dr_lj + dE_dr_coul;
-            Real f_scale = -dE_dr / r;
+            T dE_dr_lj = 0, dE_dr_coul = 0;
+            T pair = ff_lj(r, sig_ij, eps_ij, &dE_dr_lj);
+            pair += ff_coulomb(r, ff.lig_atoms.charge[i], ff.rec_atoms.charge[j], &dE_dr_coul);
+            const auto sw = mode == FFMIN_CARTESIAN ? ff_receptor_switch(r) : FFReceptorSwitch<T>{1, 0};
+            energy += sw.weight * pair;
+            T dE_dr = sw.weight * (dE_dr_lj + dE_dr_coul) + sw.derivative * pair;
+            if (mode == FFMIN_CARTESIAN && r2 < FF_MIN_DIST * FF_MIN_DIST) dE_dr = 0;
+            T f_scale = -dE_dr / r;
 
             // Only accumulate force on ligand atom (receptor is fixed)
             aux_f[i*3]   += f_scale * dx;
@@ -346,7 +216,13 @@ Real cal_e_f_ff_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
 }
 
 
-std::vector<FFAtomTerms> score_decomp_ff(const FlexPose* pose, const FFMinData& ff) {
+double cal_e_f_ff_cpu(const FlexPose* pose, const FlexTopo& topo, const FixMol& receptor,
+                      const FFMinData& ff, Real* aux_f, FFMinimizeMode mode) {
+    return cal_e_f_ff_impl<Real>(pose, topo, receptor, ff, aux_f, mode);
+}
+
+
+std::vector<FFAtomTerms> score_decomp_ff(const FlexPose* pose, const FFMinData& ff, FFMinimizeMode mode) {
     const int nlig = ff.lig_atoms.natom;
     const int nrec = ff.rec_atoms.natom;
     const Real* __restrict__ lig_coords = pose->coords;
@@ -444,19 +320,7 @@ std::vector<FFAtomTerms> score_decomp_ff(const FlexPose* pose, const FFMinData& 
         const Real* pj = lig_coords + a.j * 3;
         const Real* pk = lig_coords + a.k * 3;
 
-        Real va[3] = {pi[0]-pj[0], pi[1]-pj[1], pi[2]-pj[2]};
-        Real vc[3] = {pk[0]-pj[0], pk[1]-pj[1], pk[2]-pj[2]};
-        Real a_len = norm_cpu(va);
-        Real c_len = norm_cpu(vc);
-        if (a_len < EPSILON_FF || c_len < EPSILON_FF) continue;
-
-        Real cos_t = dot_cpu(va, vc) / (a_len * c_len);
-        if (cos_t > 1.0f) cos_t = 1.0f;
-        if (cos_t < -1.0f) cos_t = -1.0f;
-        Real theta = std::acos(cos_t);
-
-        Real dE_dummy = 0;
-        Real e_angle = ff_angle(theta, a.theta0, a.fc, &dE_dummy);
+        Real e_angle = ff_angle_term(pi, pj, pk, a.theta0, a.fc);
         Real third = e_angle / 3.0f;
         atom_terms[a.i].angle += third;
         atom_terms[a.j].angle += third;
@@ -487,8 +351,9 @@ std::vector<FFAtomTerms> score_decomp_ff(const FlexPose* pose, const FFMinData& 
             Real e_lj   = ff_lj(r, sig_ij, eps_ij, &dE_dummy);
             Real e_coul = ff_coulomb(r, ff.lig_atoms.charge[i], ff.rec_atoms.charge[j], &dE_dummy);
 
-            atom_terms[i].inter_lj      += e_lj;
-            atom_terms[i].inter_coulomb  += e_coul;
+            const Real weight = mode == FFMIN_CARTESIAN ? ff_receptor_switch(r).weight : 1;
+            atom_terms[i].inter_lj      += weight * e_lj;
+            atom_terms[i].inter_coulomb += weight * e_coul;
         }
     }
 
@@ -611,11 +476,12 @@ Real cal_e_grad_ff_cpu(const FlexPose* pose, FlexPoseGradient* out_g,
 }
 
 
-Real cal_e_grad_cartesian_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
+double cal_e_grad_cartesian_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
                               const FixMol& fix_mol, const FFMinData& ff,
-                              Real* grad, Real* aux_f) {
+                              Real* grad, Real* aux_f, bool precise) {
     // aux_f already stores +dE/dx (see header convention). Gradient = aux_f directly.
-    Real energy = cal_e_f_ff_cpu(pose, flex_topo, fix_mol, ff, aux_f);
+    double energy = precise ? cal_e_f_ff_impl<double>(pose, flex_topo, fix_mol, ff, aux_f, FFMIN_CARTESIAN)
+                            : cal_e_f_ff_impl<Real>(pose, flex_topo, fix_mol, ff, aux_f, FFMIN_CARTESIAN);
     std::memcpy(grad, aux_f, flex_topo.natom * 3 * sizeof(Real));
     return energy;
 }
