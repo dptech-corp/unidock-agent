@@ -126,7 +126,8 @@ enum ProfPhase {
     // failed trials split by the bent step (clipped or not); clipped trials whose step taken predicts no decrease
     // (alpha p.g + d_clip >= 0), and the exhausted line searches that had one
     PROF_LS_CLIPPED_TRIALS_FAIL = 34, PROF_LS_UNCLIPPED_TRIALS_FAIL = 35, PROF_CLIPPED_NONDESCENT = 36,
-    PROF_LS_EXHAUSTED_WITH_NONDESCENT = 37
+    PROF_LS_EXHAUSTED_WITH_NONDESCENT = 37,
+    PROF_METRIC_FALLBACK = 38, PROF_INVALID_STEP = 39
 };
 #ifdef UD2_PROFILE
 extern __device__ unsigned long long* g_prof_ptr;

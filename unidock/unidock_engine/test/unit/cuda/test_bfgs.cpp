@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <catch2/catch_amalgamated.hpp>
 
 #include "optimize/bfgs.h"
+#include "config/parse.h"
 #include "cuda/common.cuh"
 #include "cpu/common_cpu.h"
 #include "cpu/score_cpu.h"
@@ -249,4 +251,182 @@ TEST_CASE("CUDA pose gradients follow incremental rotations", "[cal_e_grad_one][
     }
 
     //![cal_e_grad_one]
+}
+
+void box_trials_gpu(FlexPose& pose, const FlexTopo& topo, const FlexPoseGradient& step,
+                    bool check_box, int* votes, int trials = 2, int* resets = nullptr);
+
+TEST_CASE("CUDA box trials use the post-torsion centroid and discard rejected steps", "[box_trials]"){
+    AtomTypeProps atp;
+    init_default_atom_type_props(atp);
+    DockParam params;
+    params.box.x_lo = -2; params.box.x_hi = 2;
+    params.box.y_lo = -2; params.box.y_hi = 4;
+    params.box.z_lo = -3; params.box.z_hi = 1;
+    init_constants(params,atp);
+
+    // The atoms extend beyond the box. Only the all-atom centroid must lie inside.
+    const std::array<Real,12> xyz = {-2,-5,0, -1,0,0, 1,0,0, 2,5,0};
+    int types[4] = {VN_TYPE_C_H,VN_TYPE_C_H,VN_TYPE_C_H,VN_TYPE_C_H};
+    int axis[2] = {1,2}, indices[2] = {}, mobile[1] = {3}, ranges[2] = {};
+    Real limits[2] = {-3,3}, twist = 0;
+    FlexTopo topo{4,0,types,axis,ranges,limits,indices,mobile};
+    FlexPoseGradient step{};
+    step.dihedrals_g = &twist;
+    step.orientation_g[1] = 0.25f;
+    struct Result {
+        std::array<Real,12> coords;
+        std::array<Real,3> center;
+        Real angle = 0;
+        int votes[2] = {};
+    };
+    auto run = [&](bool checked, Real single_alpha = 0){
+        Result result{xyz};
+        FlexPose pose{};
+        pose.coords = result.coords.data();
+        pose.dihedrals = &result.angle;
+        if (single_alpha > 0) pose_step_gpu(pose,topo,step,single_alpha);
+        else box_trials_gpu(pose,topo,step,checked,result.votes);
+        std::copy_n(pose.center,3,result.center.begin());
+        return result;
+    };
+    auto compare = [&](bool full_feasible){
+        auto checked = run(true);
+        auto legacy = run(false);
+        REQUIRE(legacy.votes[0] == TILE_SIZE);
+        REQUIRE(legacy.votes[1] == TILE_SIZE);
+        REQUIRE(checked.votes[0] == (full_feasible ? TILE_SIZE : 0));
+        REQUIRE(checked.votes[1] == TILE_SIZE);
+        REQUIRE(checked.center == legacy.center);
+        REQUIRE(checked.coords == legacy.coords);
+        REQUIRE(checked.angle == legacy.angle);
+        // A fresh half step uses neither the preceding pose nor its scratch.
+        REQUIRE(checked.coords == run(false,0.5f).coords);
+        return checked;
+    };
+
+    SECTION("Exact faces and corners are inclusive, the next float is outside"){
+        const Real faces[3][2] = {{-2,2},{-2,4},{-3,1}};
+        for (int i=0; i<3; ++i){
+            for (Real face : faces[i]){
+                CAPTURE(i,face);
+                step.center_g[i] = face;
+                compare(true);
+                step.center_g[i] = std::nextafter(face,2*face);
+                compare(false);
+                step.center_g[i] = 0;
+            }
+        }
+        step.center_g[0] = -2; step.center_g[1] = 4; step.center_g[2] = 1;
+        compare(true);
+        step.center_g[0] = 3; step.center_g[1] = 5; step.center_g[2] = -5;
+        const auto half = compare(false);
+        const std::array<Real,3> expected = {1.5f,2.5f,-2.5f}, midpoint = {0,1,-1};
+        REQUIRE(half.center == expected);
+        REQUIRE(run(false,1).center == midpoint);
+    }
+
+    SECTION("A mobile branch crosses the upper z face but a translation can compensate"){
+        topo.ntorsion = 1;
+        twist = Real(1.5707963267948966);
+        // Centroid z = 5 sin(alpha * pi/2) / 4. The full step reaches 1.25 Å.
+        const auto half = compare(false);
+        REQUIRE_THAT(half.center[2], Catch::Matchers::WithinAbs(1.25*std::sin(twist/2),1e-6));
+        REQUIRE_THAT(half.angle, Catch::Matchers::WithinAbs(twist/2,1e-6));
+        REQUIRE(run(false,1).center[2] == -1);
+        step.center_g[2] = -0.5f;
+        compare(true);
+    }
+
+    SECTION("Nonfinite translations reject both trials on every lane"){
+        for (Real v : {std::numeric_limits<Real>::infinity(),std::numeric_limits<Real>::quiet_NaN()}){
+            step.center_g[1] = v;
+            const auto invalid = run(true);
+            REQUIRE(invalid.votes[0] == 0);
+            REQUIRE(invalid.votes[1] == 0);
+        }
+    }
+
+    SECTION("Constrained docking skips rigid increments"){
+        set_constraint_docking(params,true);
+        init_constants(params,atp);
+        step.center_g[2] = 5;
+        const auto result = run(true);
+        set_constraint_docking(params,false);
+        init_constants(params,atp);
+        REQUIRE(result.votes[0] == TILE_SIZE);
+        REQUIRE(result.votes[1] == TILE_SIZE);
+        REQUIRE(result.coords == xyz);
+    }
+}
+
+TEST_CASE("CUDA reports midpoint resets for the current trial only", "[reset_update]"){
+    AtomTypeProps atp;
+    init_default_atom_type_props(atp);
+    DockParam params;
+    params.box.x_lo = -2; params.box.x_hi = 4;
+    params.box.y_lo = -4; params.box.y_hi = 6;
+    params.box.z_lo = -3; params.box.z_hi = 1;
+    init_constants(params,atp);
+
+    int types[4] = {VN_TYPE_C_H,VN_TYPE_C_H,VN_TYPE_C_H,VN_TYPE_C_H};
+    int axis[2] = {1,2}, indices[2] = {}, mobile[1] = {3}, ranges[2] = {};
+    Real limits[2] = {-3,3}, twist = 0;
+    FlexTopo topo{4,0,types,axis,ranges,limits,indices,mobile};
+    FlexPoseGradient step{};
+    step.dihedrals_g = &twist;
+    Real z = 0;
+    auto replay = [&](int trials, int first, int last){
+        std::array<Real,12> xyz = {-2,-5,z, -1,0,z, 1,0,z, 2,5,z};
+        auto original = xyz;
+        Real angle = 0, old_angle = 0;
+        FlexPose pose{}, old{};
+        pose.coords = xyz.data(); old.coords = original.data();
+        pose.center[2] = old.center[2] = z;
+        pose.dihedrals = &angle; old.dihedrals = &old_angle;
+        int votes[LINE_SEARCH_STEPS], resets[LINE_SEARCH_STEPS];
+        box_trials_gpu(pose,topo,step,false,votes,trials,resets);
+        for (int i=0; i<trials; ++i) REQUIRE(votes[i] == TILE_SIZE);
+        REQUIRE(resets[0] == first);
+        REQUIRE(resets[trials-1] == last);
+        // Instrumenting the pose update must leave the legacy midpoint move intact.
+        pose_step_gpu(old,topo,step,std::ldexp(Real(1),1-trials));
+        REQUIRE(xyz == original);
+        REQUIRE(angle == old_angle);
+        for (int i=0; i<3; ++i){
+            REQUIRE(pose.center[i] == old.center[i]);
+            REQUIRE(pose.rot_vec[i] == old.rot_vec[i]);
+        }
+    };
+
+    SECTION("A genuine translation to the midpoint is not a reset"){
+        step.center_g[0] = 1; step.center_g[1] = 1; step.center_g[2] = -1;
+        replay(1,0,0);
+    }
+    SECTION("A reset on any axis clears at the next feasible trial"){
+        const Real faces[3][2] = {{-2,4},{-4,6},{-3,1}};
+        step.orientation_g[1] = 0.25f;
+        for (int i=0; i<3; ++i){
+            for (Real face : faces[i]){
+                CAPTURE(i,face);
+                step.center_g[i] = face;
+                replay(2,0,0);
+                step.center_g[i] = std::nextafter(face,2*face);
+                replay(1,1,1);
+                replay(2,1,0);
+                step.center_g[i] = 0;
+            }
+        }
+    }
+    SECTION("Torsion alone can trigger or clear a reset on the retained trial"){
+        topo.ntorsion = 1;
+        twist = Real(1.5707963267948966);
+        replay(1,1,1);
+        replay(2,1,0);
+        // z(alpha) = 0.999 + 1.25 sin(pi * alpha). The full step fits, but
+        // the final step at 1/512 exceeds the upper face at 1 Angstrom.
+        z = 0.999f;
+        twist = Real(3.141592653589793);
+        replay(LINE_SEARCH_STEPS,0,1);
+    }
 }

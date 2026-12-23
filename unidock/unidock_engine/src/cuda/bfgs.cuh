@@ -16,6 +16,16 @@
 namespace cg = cooperative_groups;
 #include "dof_metric.cuh"
 
+#ifndef UD2_MC_BOX_BACKTRACK
+#define UD2_MC_BOX_BACKTRACK 0
+#endif
+#ifndef UD2_MC_KEPT_ALPHA
+#define UD2_MC_KEPT_ALPHA 0
+#endif
+#ifndef UD2_MC_SKIP_RESET_UPDATE
+#define UD2_MC_SKIP_RESET_UPDATE 0
+#endif
+
 // Receptor walk in cal_e_f_warp: atoms are tested in groups of this many steps, their
 // coordinates loaded one group ahead.
 #ifndef UD2_WALK_DEPTH
@@ -1182,6 +1192,8 @@ __device__ __forceinline__ Real g_dot_product_warp(const Tile& tile,
 }
 
 
+#include "dof_metric_coupled.cuh"
+
 // TORLIB (here and below): the kernel variant for launches with torsion-library ranges (TORLIB = true: wrap-aware range
 // clamp, active set and bent line-search step); false compiles to the code without them.
 template<bool TORLIB = false, class Tile>
@@ -1369,12 +1381,18 @@ __device__ __forceinline__ Real clip_torsion_step(Real step, Real lim){
  * @param scratch ntorsion Reals, STRIDE_G apart, free for this call (a DOF vector slot of the BFGS state)
  * @param lim TORLIB only: nullptr, or per-torsion limits of the increment (a DOF vector, torsion components read),
  * applied by clip_torsion_step
+ * @param reset_on_lane0 Optional lane-local flag, overwritten on each trial.
+ * Only lane 0 reports whether an axis actually took the midpoint branch.
+ * @return False for an infeasible CHECK_BOX trial. The caller must discard
+ * the entire working pose, including the already applied torsion increments.
  */
-template<bool TORLIB = false, bool RECENTER_RIGID = false, class Tile>
-__device__ __forceinline__ void apply_grad_update_pose_warp(const Tile& tile,
+template<bool TORLIB = false, bool RECENTER_RIGID = false, bool CHECK_BOX = false, class Tile>
+__device__ __forceinline__ bool apply_grad_update_pose_warp(const Tile& tile,
                                                             FlexPose* out_x, const Real* g,
                                                             const FlexTopo& flex_topo,
-                                                            Real alpha, Real* scratch, const Real* lim = nullptr){
+                                                            Real alpha, Real* scratch, const Real* lim = nullptr,
+                                                            bool* reset_on_lane0 = nullptr){
+    if (reset_on_lane0) *reset_on_lane0 = false;
     // -------------- torsion increment --------------
     // apply_grad_update_dihe_warp for torsions 0 .. ntorsion - 1 in turn, then the center update it does after the last
     // one, regrouped: the clamped new dihedral of a torsion depends only on its own value and increment, so the lanes
@@ -1433,12 +1451,27 @@ __device__ __forceinline__ void apply_grad_update_pose_warp(const Tile& tile,
         tmp1[2] = out_x->center[2];
         tile.sync();  // all lanes need the old pivot before lane 0 updates it
 
-        if (tile.thread_rank() == 0){
-            // then update center
-            out_x->center[0] = clamp_to_center(tmp1[0] + alpha * g[0], BOX_X_HI, BOX_X_LO);
-            out_x->center[1] = clamp_to_center(tmp1[1] + alpha * g[STRIDE_G], BOX_Y_HI, BOX_Y_LO);
-            out_x->center[2] = clamp_to_center(tmp1[2] + alpha * g[2 * STRIDE_G], BOX_Z_HI, BOX_Z_LO);
+        // Rotation leaves this centroid unchanged. Check the actual post-torsion
+        // pivot plus translation, including the shift of a large mobile branch.
+        if constexpr (CHECK_BOX){
+            const Real x = tmp1[0] + alpha * g[0];
+            const Real y = tmp1[1] + alpha * g[STRIDE_G];
+            const Real z = tmp1[2] + alpha * g[2 * STRIDE_G];
+            const bool inside = x >= BOX_X_LO && x <= BOX_X_HI && y >= BOX_Y_LO &&
+                                y <= BOX_Y_HI && z >= BOX_Z_LO && z <= BOX_Z_HI;
+            if (!cg_tile(tile).all(inside)) return false;
+            if (tile.thread_rank() == 0){
+                out_x->center[0] = x;
+                out_x->center[1] = y;
+                out_x->center[2] = z;
+            }
+        } else if (tile.thread_rank() == 0){
+            out_x->center[0] = clamp_to_center(tmp1[0] + alpha * g[0], BOX_X_HI, BOX_X_LO, reset_on_lane0);
+            out_x->center[1] = clamp_to_center(tmp1[1] + alpha * g[STRIDE_G], BOX_Y_HI, BOX_Y_LO, reset_on_lane0);
+            out_x->center[2] = clamp_to_center(tmp1[2] + alpha * g[2 * STRIDE_G], BOX_Z_HI, BOX_Z_LO, reset_on_lane0);
+        }
 
+        if (tile.thread_rank() == 0){
             // and update orientation
             tmp2[0] = g[3 * STRIDE_G] * alpha;
             tmp2[1] = g[4 * STRIDE_G] * alpha;
@@ -1471,6 +1504,7 @@ __device__ __forceinline__ void apply_grad_update_pose_warp(const Tile& tile,
         }
         tile.sync();
     }
+    return true;
 }
 
 
@@ -1667,9 +1701,11 @@ __device__ __forceinline__ Real clipped_decrease_warp(const Tile& tile, const Re
  * the increment taken / the alpha of that trial, so that the BFGS update sees the step taken
  * @param aux_lim TORLIB only: nullptr, or a DOF vector free for this call: the limited torsions then stop at the
  * boundary of their allowed set (torsion_step_limits_warp) while the other DOFs take the full alpha * p
+ * @return Warp-uniform skip decision for the retained trial, including the
+ * last evaluated trial on Armijo exhaustion. Earlier rejections do not count.
  */
 template<bool GRID = false, bool PREFETCH = false, bool TORLIB = false, class Tile>
-__device__ __forceinline__ void line_search_warp(const Tile& tile,
+__device__ __forceinline__ bool line_search_warp(const Tile& tile,
                                                  const FixMol& fix_mol, const FixParamVina& fix_param,
                                                  const FlexParamVina& flex_param, const FlexPose* x,
                                                  const Real* g, const FlexTopo& flex_topo,
@@ -1681,7 +1717,11 @@ __device__ __forceinline__ void line_search_warp(const Tile& tile,
                                                  Real initial_alpha = 1){
     Real alpha = initial_alpha; // step length, which is the target of BLS
     Real e_new = 0.; // energy of tried step
-    Real alpha_kept = alpha; // TORLIB: alpha of the kept trial (the returned alpha is halved once more when every trial fails)
+    constexpr bool check_box = UD2_MC_BOX_BACKTRACK && GRID && !TORLIB;
+    constexpr bool keep_alpha = UD2_MC_KEPT_ALPHA && GRID && !TORLIB;
+    constexpr bool track_reset = UD2_MC_SKIP_RESET_UPDATE && GRID && !TORLIB && !check_box;
+    bool reset_on_lane0 = false;
+    Real alpha_kept = alpha;
     int n_clip = 0; // TORLIB: torsions clipped in the latest trial
 
     const Real pg = g_dot_product_warp(tile, p, g, dim_g);
@@ -1707,7 +1747,27 @@ __device__ __forceinline__ void line_search_warp(const Tile& tile,
         // DPrint1("coord_0: %f, %f, %f\n\n", out_x_new->coords[0], out_x_new->coords[1], out_x_new->coords[2]);
 
         // apply alpha * gradient, get new x
-        apply_grad_update_pose_warp<TORLIB>(tile, out_x_new, p, flex_topo, alpha, aux_scratch, aux_lim); // apply gradient increment
+        const bool feasible = apply_grad_update_pose_warp<TORLIB, false, check_box>(
+            tile, out_x_new, p, flex_topo, alpha, aux_scratch, aux_lim,
+            track_reset ? &reset_on_lane0 : nullptr);
+        if constexpr (check_box){
+            if (!feasible){
+                PROF_MARK(PROF_LS_UPDATE);
+                if (trial + 1 == LINE_SEARCH_STEPS){
+                    // No usable final trial. Do not evaluate a partial pose or
+                    // turn the preceding trial's forces into a new gradient.
+                    PROF_COUNT(PROF_LS_EXHAUSTED);
+                    duplicate_pose_warp(tile, out_x_new, x, dim_x, flex_topo.natom);
+                    duplicate_grad_warp(tile, out_g_new, g, dim_g);
+                    *out_e = e0;
+                    *out_alpha = 0;
+                    return false;
+                }
+                alpha *= LINE_SEARCH_MULTIPLIER;
+                continue;
+            }
+        }
+        if constexpr (keep_alpha) alpha_kept = alpha;
         Real d_clip = 0;
         if constexpr (TORLIB){
             if (aux_lim != nullptr){
@@ -1788,7 +1848,6 @@ __device__ __forceinline__ void line_search_warp(const Tile& tile,
         PROF_ADD(PROF_LS_CLAMPED_TRIALS, prof_clamped);
         PROF_ADD(PROF_LS_CLAMPED_TRIALS_FAIL, prof_clamped_fail);
         PROF_ADD(PROF_LS_FREE_TRIALS_FAIL, prof_free_fail);
-        PROF_ADD(PROF_LS_EXHAUSTED, trial == LINE_SEARCH_STEPS);
         PROF_ADD(PROF_BFGS_STEPS_ANY_CLAMP, prof_clamped > 0);
         PROF_ADD(PROF_TRIALS_IN_ANY_CLAMP_STEPS, prof_clamped > 0 ? n_trials : 0);
         PROF_ADD(PROF_BFGS_STEPS_PINNED, prof_pinned > 0);
@@ -1800,6 +1859,7 @@ __device__ __forceinline__ void line_search_warp(const Tile& tile,
 #endif
     }
 
+    PROF_ADD(PROF_LS_EXHAUSTED, trial == LINE_SEARCH_STEPS);
     // fixme: WHY? this version will lead to active lock (100% occupancy of GPU, never stop)
     // fixme: requiring fact-checking @25-03-20
     // if (tile.thread_rank() == 0){ // check why the active lock appears
@@ -1810,9 +1870,11 @@ __device__ __forceinline__ void line_search_warp(const Tile& tile,
 
     // this version works, no lock
     *out_e = e_new; //
-    *out_alpha = alpha;
+    *out_alpha = keep_alpha && !FLAG_CONSTRAINT_DOCK ? alpha_kept : alpha;
 
     tile.sync();
+    if constexpr (track_reset) return tile.shfl(int(reset_on_lane0), 0) != 0;
+    return false;
 }
 
 
@@ -1929,7 +1991,22 @@ __forceinline__ __device__ void bfgs_warp(const Tile& tile,
     set_tri_mat_diagonal_warp(tile, aux_h, dim_g, 1); // set diagonal to 1
 
     const bool scaled = UD2_MC_DOF_SCALE && GRID && !TORLIB && !FLAG_CONSTRAINT_DOCK;
-    if (scaled) dof_metric::initialize(tile, out_x, flex_topo, aux_h);
+    constexpr bool use_coupling = UD2_MC_DOF_SCALE && GRID && !TORLIB &&
+                                  UD2_MC_DOF_METRIC != dof_metric::A && dof_metric::coupling > 0;
+    bool coupled = false;
+    if constexpr (use_coupling){
+        if (scaled){
+            coupled = dof_metric::initialize_coupled<UD2_MC_DOF_METRIC>(
+                tile, out_x, flex_topo, aux_h, dof_metric::coupling);
+            if (!coupled){
+                PROF_COUNT(PROF_METRIC_FALLBACK);
+                // The packed cross entries may still hold the intermediate P.
+                init_tri_mat_warp(tile, aux_h, dim_g, 0);
+                set_tri_mat_diagonal_warp(tile, aux_h, dim_g, 1);
+            }
+        }
+    }
+    if (scaled && !coupled) dof_metric::initialize(tile, out_x, flex_topo, aux_h);
 
     // Initialize aux_g_new
     duplicate_grad_warp(tile, aux_g_new, aux_g, dim_g);
@@ -1982,17 +2059,31 @@ __forceinline__ __device__ void bfgs_warp(const Tile& tile,
         }
 
         // find the best alpha, and updates x_new & aux_g_new. f1 is the new energy
-        line_search_warp<GRID, PREFETCH, TORLIB>(tile, fix_mol, fix_param, flex_param, out_x, aux_g, flex_topo,
-                                                 aux_p, aux_f->f, aux_x_new, aux_g_new, aux_y, E, dim_g, dim_x, &E1, &alpha,
-                                                 v_cap, limited ? aux_minus_hy : nullptr, initial_alpha);
+        const bool skip_reset_update = line_search_warp<GRID, PREFETCH, TORLIB>(
+            tile, fix_mol, fix_param, flex_param, out_x, aux_g, flex_topo,
+            aux_p, aux_f->f, aux_x_new, aux_g_new, aux_y, E, dim_g, dim_x, &E1, &alpha,
+            v_cap, limited ? aux_minus_hy : nullptr, initial_alpha);
         PROF_RESET();
         DPrint1("Alpha is %f, New Energy is %f\n", alpha, E1);
 
+        if constexpr (GRID && !TORLIB && UD2_MC_BOX_BACKTRACK){
+            if (alpha == 0) break; // unchanged pose, no secant pair
+        }
         // aux_y = aux_g_new - aux_g
+        bool invalid_step = false;
         for (int i = tile.thread_rank(); i < dim_g; i += tile.num_threads()){
             aux_y[i * STRIDE_G] = aux_g_new[i * STRIDE_G] - aux_g[i * STRIDE_G];
+            if constexpr (use_coupling){
+                invalid_step |= !isfinite(aux_y[i * STRIDE_G]) || !isfinite(aux_p[i * STRIDE_G]);
+            }
         }
         tile.sync();
+        if constexpr (use_coupling){
+            if (scaled && (!isfinite(E1) || cg_tile(tile).any(invalid_step))){
+                PROF_COUNT(PROF_INVALID_STEP);
+                break; // keep the last finite pose, without incorporating this secant pair
+            }
+        }
         if(tile.thread_rank() == 0){
             DPrint1("p is \n", 1);
             print_g(aux_p, dim_g);
@@ -2018,10 +2109,21 @@ __forceinline__ __device__ void bfgs_warp(const Tile& tile,
         // Update aux_g:= aux_g_new
         duplicate_grad_warp(tile, aux_g, aux_g_new, dim_g);
 
+        // The retained pose and gradient are valid, but alpha*p no longer
+        // describes the move. Preserve H, including its original scale on
+        // step zero. The next iteration uses the new gradient with this H.
+        if (skip_reset_update){
+            PROF_MARK(PROF_BFGS_ALGEBRA);
+            continue;
+        }
+
         // Choose a better initial hessian
         if (step == 0 && scaled){
             const Real yp = g_dot_product_warp(tile, aux_y, aux_p, dim_g);
-            dof_metric::rescale(tile, aux_h, aux_y, dim_g, alpha * yp);
+            if (coupled)
+                dof_metric::rescale_coupled(tile, aux_h, aux_y, dim_g, alpha * yp, aux_minus_hy);
+            else
+                dof_metric::rescale(tile, aux_h, aux_y, dim_g, alpha * yp);
         } else if (step == 0){
             Real yy = g_dot_product_warp(tile, aux_y, aux_y, dim_g);
             if (fabs(yy) > EPSILON_cu){

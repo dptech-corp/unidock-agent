@@ -109,8 +109,11 @@ SCOPE_INLINE Real get_radian_in_ranges(Real* ranges, int num_range, Real* rand_2
     return from + (to - from) * rand_2[1]; // (0, 1] mapped to [from, ..., to]
 }
 
-SCOPE_INLINE Real clamp_to_center(Real a, Real hi, Real lo){
+// Accumulate across axes of one trial, including when the old coordinate
+// already equals the midpoint. A feasible move to the midpoint is not a reset.
+SCOPE_INLINE Real clamp_to_center(Real a, Real hi, Real lo, bool* reset = nullptr){
     if ((a > hi) or (a < lo)){
+        if (reset) *reset = true;
         return (hi + lo) / 2.;
     }
 

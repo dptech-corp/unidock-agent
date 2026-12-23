@@ -90,14 +90,38 @@ add_library(${LIB_NAME} OBJECT ${sources})
 if(USE_CUDA)
     target_include_directories(${LIB_NAME} PUBLIC ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib/sqlite3 . )
     target_link_libraries(${LIB_NAME} PUBLIC CUDA::cudart_static)
-    option(UD2_MC_DOF_SCALE "Initialize the MC inverse Hessian from Cartesian motion" OFF)
+    option(UD2_MC_DOF_SCALE "Initialize the MC inverse Hessian from Cartesian motion" ON)
+    option(UD2_MC_BOX_BACKTRACK "Backtrack grid BFGS trials outside the docking box" OFF)
+    option(UD2_MC_KEPT_ALPHA "Return the tested step length on exhausted grid BFGS searches" OFF)
+    option(UD2_MC_SKIP_RESET_UPDATE "Keep the grid BFGS inverse Hessian when the retained trial resets a centroid coordinate" OFF)
+    # A fresh build with scaling switched off must also be a valid configuration.
+    set(default_metric D3TR)
+    if(NOT UD2_MC_DOF_SCALE)
+        set(default_metric A)
+    endif()
+    set(UD2_MC_DOF_METRIC "${default_metric}" CACHE STRING "MC metric when DOF scaling is enabled (A, D1, D3T, D3R, D3TR)")
+    set(metric_modes A D1 D3T D3R D3TR)
+    set_property(CACHE UD2_MC_DOF_METRIC PROPERTY STRINGS ${metric_modes})
+    list(FIND metric_modes "${UD2_MC_DOF_METRIC}" metric_mode)
+    if(metric_mode LESS 0 OR (metric_mode GREATER 0 AND NOT UD2_MC_DOF_SCALE))
+        message(FATAL_ERROR "Invalid UD2_MC_DOF_METRIC or coupled metric without UD2_MC_DOF_SCALE=ON")
+    endif()
+    set(UD2_MC_DOF_COUPLING "0.5" CACHE STRING "Off-diagonal shrinkage strength in [0,1)")
+    if(NOT UD2_MC_DOF_COUPLING MATCHES "^0([.][0-9]+)?$")
+        message(FATAL_ERROR "UD2_MC_DOF_COUPLING requires a decimal in [0,1)")
+    endif()
     option(UD2_MC_CURVATURE_GUARD "Keep the initial MC metric if first-pair curvature is too small" OFF)
     set(UD2_MC_STEP_ANGSTROM "0" CACHE STRING "First MC line-search target in angstroms (0 disables)")
     if(NOT UD2_MC_STEP_ANGSTROM MATCHES "^(0|[1-9][0-9]*)([.][0-9]+)?$")
         message(FATAL_ERROR "UD2_MC_STEP_ANGSTROM requires a non-negative decimal number")
     endif()
     target_compile_definitions(${LIB_NAME} PRIVATE
+        UD2_MC_BOX_BACKTRACK=$<BOOL:${UD2_MC_BOX_BACKTRACK}>
+        UD2_MC_KEPT_ALPHA=$<BOOL:${UD2_MC_KEPT_ALPHA}>
+        UD2_MC_SKIP_RESET_UPDATE=$<BOOL:${UD2_MC_SKIP_RESET_UPDATE}>
         UD2_MC_DOF_SCALE=$<BOOL:${UD2_MC_DOF_SCALE}>
+        UD2_MC_DOF_METRIC=${metric_mode}
+        UD2_MC_DOF_COUPLING=${UD2_MC_DOF_COUPLING}
         UD2_MC_CURVATURE_GUARD=$<BOOL:${UD2_MC_CURVATURE_GUARD}>
         UD2_MC_STEP_ANGSTROM=${UD2_MC_STEP_ANGSTROM})
     # OpenMP for the host tail of a task only: task/DockTask.cpp (final scoring over ligands) and
