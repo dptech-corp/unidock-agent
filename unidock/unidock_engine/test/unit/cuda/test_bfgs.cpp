@@ -3,9 +3,9 @@
 //
 
 #include <algorithm>
+#include <array>
 #include <catch2/catch_amalgamated.hpp>
 
-#include "geometry/rotation.h"
 #include "optimize/bfgs.h"
 #include "cuda/common.cuh"
 #include "cpu/common_cpu.h"
@@ -34,8 +34,9 @@ static Real cpu_ref(const FixMol& fix_mol, const FixParamVina& fix_param, const 
                        g_cpu_constants.atp, g_cpu_constants.vdw_radii);
     std::vector<Real> aux_f(flex_topo.natom * 3, 0);
     FlexPoseGradient g_tmp;
+    std::vector<Real> torsions(flex_topo.ntorsion);
+    g_tmp.dihedrals_g = torsions.data();
     if (out_g == nullptr) out_g = &g_tmp;
-    out_g->dihedrals_g = nullptr;
     return cal_e_grad_cpu(&x, out_g, flex_topo, fix_mol, flex_param, fix_param, aux_f.data());
 }
 
@@ -163,164 +164,89 @@ TEST_CASE("test bfgs process", "[bfgs]"){
 }
 
 
-void prepare_flex_2(FixMol* fix_mol, FixParamVina* fix_param, FlexParamVina* flex_param,
-    FlexPose* x, FlexTopo* flex_topo, FlexPose* out_x_new, FlexPoseGradient* out_g_new,
-    const Real c1[3], const Real c2[3]){
-    // set fix
-    fix_mol->natom = 1;
-    fix_mol->coords = new Real[3];
-    fix_mol->coords[0] = 0.;
-    fix_mol->coords[1] = 0.;
-    fix_mol->coords[2] = 0.;
+void pose_step_gpu(FlexPose& pose, const FlexTopo& topo, const FlexPoseGradient& step, Real alpha);
 
-    fix_param->atom_types = new int[1];
-    fix_param->atom_types[0] = VN_TYPE_C_H;
-
-    // set flex
-    flex_topo->natom = 2;
-    flex_topo->vn_types = new int[2];
-    flex_topo->vn_types[0] = VN_TYPE_C_H;
-    flex_topo->vn_types[1] = VN_TYPE_C_H;
-
-    prepare_param_by_topo(flex_topo, fix_mol, fix_param, flex_param);
-
-    x->energy = 999;
-    x->coords = new Real[6];
-    x->coords[0] = c1[0];
-    x->coords[1] = c1[1];
-    x->coords[2] = c1[2];
-    x->coords[3] = c2[0];
-    x->coords[4] = c2[1];
-    x->coords[5] = c2[2];
-    x->dihedrals = nullptr;
-
-    x->center[0] = (c1[0] + c2[0]) / 2.;
-    x->center[1] = (c1[1] + c2[1]) / 2.;
-    x->center[2] = (c1[2] + c2[2]) / 2.;
-
-    out_x_new->energy = 999;
-    out_x_new->coords = new Real[6];
-    std::fill(out_x_new->coords, out_x_new->coords + 6, 0.);
-    out_x_new->dihedrals = nullptr;
-
-    out_g_new->dihedrals_g = nullptr;
-}
-
-void rotate_x(FlexPose &out_x, const FlexPose &x, std::array<Real, 3> &rot_vec, int natom){
-    Real angle_axis[4];
-    rotvec_to_axis_angle(angle_axis, rot_vec.data());
-    for (int j = 0; j < natom; ++j){
-        out_x.coords[j * 3] = x.coords[j * 3] - x.center[0];
-        out_x.coords[j * 3 + 1] = x.coords[j * 3 + 1] - x.center[1];
-        out_x.coords[j * 3 + 2] = x.coords[j * 3 + 2] - x.center[2];
-        rotate_vec_by_rodrigues(out_x.coords + j * 3, angle_axis + 1, angle_axis[0]);
-        out_x.coords[j * 3] += x.center[0];
-        out_x.coords[j * 3 + 1] += x.center[1];
-        out_x.coords[j * 3 + 2] += x.center[2];
-    }
-    out_x.rot_vec[0] = rot_vec[0];
-    out_x.rot_vec[1] = rot_vec[1];
-    out_x.rot_vec[2] = rot_vec[2];
-}
-
-void delete_flex_2(FixMol* fix_mol, FixParamVina* fix_param,
-    FlexPose* x, FlexTopo* flex_topo, FlexPose* out_x_new){
-    delete fix_mol->coords;
-    fix_mol->coords = nullptr;
-
-    delete fix_param->atom_types;
-    fix_param->atom_types = nullptr;
-
-    delete flex_topo->vn_types;
-    flex_topo->vn_types = nullptr;
-
-    delete x->coords;
-    x->coords = nullptr;
-
-    delete out_x_new->coords;
-    out_x_new->coords = nullptr;
-}
-
-
-TEST_CASE("test cal_e_grad_one", "[cal_e_grad_one]"){
-    // simple and quick, without memory free
-    Real out_e_1 = 0;
-    Real out_e_2 = 0;
-
-    FixMol fix_mol;
-    FixParamVina fix_param;
-    FlexParamVina flex_param{};
-    FlexPose x;
-    FlexTopo flex_topo;
-    FlexPose out_x_new;
-    FlexPoseGradient out_g_1;
-    FlexPoseGradient out_g_2;
-    Vina vina;
+TEST_CASE("CUDA pose gradients follow incremental rotations", "[cal_e_grad_one][rotation]"){
     AtomTypeProps atp;
     init_default_atom_type_props(atp);
     init_device_constants(atp);
 
-    //--------------- Prepare Input Data -----------------
-    // One Carbon as receptor, two Carbons as flex
-    Real r = 1;
-    // Set Receptor
-    std::array<Real, 3> ca = {r, 0, 0};
-    std::array<Real, 3> cb = {r, 1, 0};
-    prepare_flex_2(&fix_mol, &fix_param, &flex_param, &x, &flex_topo, &out_x_new, &out_g_1, ca.data(), cb.data());
-    cal_e_grad_one_gpu(fix_mol, fix_param, flex_param, x, flex_topo, &out_g_1, &out_e_1);
+    // Four-atom chain, either rigid or rotatable about the central bond.
+    Real origin[] = {-2, -1.5, -1};
+    int types[] = {VN_TYPE_C_H, VN_TYPE_C_H, VN_TYPE_C_H, VN_TYPE_C_H};
+    FixMol fix_mol{1, origin};
+    FixParamVina fix_param{types};
+    FlexTopo flex_topo{};
+    flex_topo.natom = 4;
+    flex_topo.ntorsion = GENERATE(0, 1);
+    flex_topo.vn_types = types;
+    int axis[] = {1, 2}, indices[] = {0, 0}, moving[] = {3}, ranges[] = {0, 0};
+    Real limits[] = {-3, 3};
+    flex_topo.axis_atoms = axis;
+    flex_topo.rotated_inds = indices;
+    flex_topo.rotated_atoms = moving;
+    flex_topo.range_inds = ranges;
+    flex_topo.range_list = limits;
+    int pair[] = {0, 3};
+    Real radii[] = {2 * VN_VDW_RADII[VN_TYPE_C_H]};
+    FlexParamVina flex_param{};
+    flex_param.atom_types = types;
+    flex_param.npair_intra = 1;
+    flex_param.pairs_intra = pair;
+    flex_param.r1_plus_r2_intra = radii;
 
+    auto evaluate = [&](const FlexPose& pose, FlexPoseGradient& grad){
+        Real energy;
+        cal_e_grad_one_gpu_cap(fix_mol, fix_param, flex_param, pose, flex_topo, &grad, &energy,
+                               /*grid=*/false, /*authentic=*/false);
+        return energy;
+    };
 
-    //--------------- Check Energy -----------------
-    Real e_ref = cpu_ref(fix_mol, fix_param, flex_param, x, flex_topo, nullptr);
-    REQUIRE_THAT(out_e_1, Catch::Matchers::WithinAbs(e_ref, 1e-4));
-    delete_flex_2(&fix_mol, &fix_param, &x, &flex_topo, &out_x_new);
+    for (Real angle : {Real(0), Real(0.25), Real(1)}){
+        CAPTURE(flex_topo.ntorsion, angle);
+        std::array<Real, 12> xyz = {-1.5, .75, 0, -.75, 0, 0, .75, 0, 0, 1.25, .5, .75};
+        Real dihedral = 0, twist = 0, dt = 0;
+        FlexPose x{};
+        x.coords = xyz.data();
+        x.dihedrals = &dihedral;
+        for (int k = 0; k < 3; ++k)
+            x.center[k] = (xyz[k] + xyz[k+3] + xyz[k+6] + xyz[k+9]) / 4;
+        FlexPoseGradient prior{};
+        prior.dihedrals_g = &twist;
+        prior.orientation_g[0] = Real(2) / 3;
+        prior.orientation_g[1] = Real(-1) / 3;
+        prior.orientation_g[2] = Real(2) / 3;
+        pose_step_gpu(x, flex_topo, prior, angle);
+        FlexPoseGradient grad{};
+        grad.dihedrals_g = &dt;
+        const Real energy = evaluate(x, grad);
+        const Real e_ref = cpu_ref(fix_mol, fix_param, flex_param, x, flex_topo, nullptr);
+        REQUIRE_THAT(energy, Catch::Matchers::WithinAbs(e_ref, 1e-4));
 
-    //--------------- Check Gradient (Numerical Method) -----------------
-    // 1. Position Gradient
-    Real dr = 1e-3;
-    Real g_num = 0.;
-    for (int i = 0; i < 3; ++i){ // each direction: x, y, z
-        auto ca_2 = ca;
-        ca_2[i] += dr;
-        auto cb_2 = cb;
-        cb_2[i] += dr;
-
-        prepare_flex_2(&fix_mol, &fix_param, &flex_param, &x, &flex_topo, &out_x_new, &out_g_2, ca_2.data(), cb_2.data());
-        // compute energy
-        cal_e_grad_one_gpu(fix_mol, fix_param, flex_param, x, flex_topo, &out_g_2, &out_e_2);
-        g_num = (out_e_2 - out_e_1) / dr;
-        REQUIRE_THAT(out_g_1.center_g[i], Catch::Matchers::WithinAbs(g_num, 0.005));
-        delete_flex_2(&fix_mol, &fix_param, &x, &flex_topo, &out_x_new);
+        // Each trial starts from the current coordinates. Perturbing prior instead
+        // would differentiate the previous rotation in a different coordinate system.
+        for (int i = 0; i < dof_g + flex_topo.ntorsion; ++i){
+            CAPTURE(i);
+            FlexPoseGradient direction{};
+            Real torsion_step = 0;
+            direction.dihedrals_g = &torsion_step;
+            grad_index_write(&direction, i, 1);
+            auto trial_energy = [&](Real alpha){
+                auto trial_xyz = xyz;
+                Real trial_dihedral = dihedral, trial_dt = 0;
+                FlexPose trial = x;
+                trial.coords = trial_xyz.data();
+                trial.dihedrals = &trial_dihedral;
+                pose_step_gpu(trial, flex_topo, direction, alpha);
+                FlexPoseGradient unused{};
+                unused.dihedrals_g = &trial_dt;
+                return evaluate(trial, unused);
+            };
+            const Real h = Real(0.005);
+            const Real numeric = (trial_energy(h) - trial_energy(-h)) / (2 * h);
+            REQUIRE_THAT(grad_index_read(&grad, i), Catch::Matchers::WithinAbs(numeric, 0.001));
+        }
     }
-
-    // 2. Rotation Gradient
-    std::array<Real, 3> rot_vec = {-1.1, 0.2, 0.3}; //; // {0, 0., 0.} todo: check theta out of [-2pi, 2pi]
-
-    FlexPose x_2;
-    /// the initial pose, not rotated
-    prepare_flex_2(&fix_mol, &fix_param, &flex_param, &x, &flex_topo, &out_x_new, &out_g_1, ca.data(), cb.data());
-    printf("Original coords: %f, %f, %f; %f, %f, %f\n",
-        x.coords[0], x.coords[1], x.coords[2], x.coords[3], x.coords[4], x.coords[5]);
-    /// first, rotated by rot_vec
-    prepare_flex_2(&fix_mol, &fix_param, &flex_param, &x_2, &flex_topo, &out_x_new, &out_g_1, ca.data(), cb.data());
-    rotate_x(x_2, x, rot_vec, flex_topo.natom);
-    // the e and g of 1st rotation, out_g_1 is recorded
-    cal_e_grad_one_gpu(fix_mol, fix_param, flex_param, x_2, flex_topo, &out_g_1, &out_e_1);
-
-    // second, rotated by rot_vec + dr_i
-    dr = 0.005;
-    for (int i = 0; i < 3; ++i){ // x, y, z in rot vec
-        auto v2 = rot_vec;
-        v2[i] += dr;
-        rotate_x(x_2, x, v2, flex_topo.natom);
-        cal_e_grad_one_gpu(fix_mol, fix_param, flex_param, x_2, flex_topo, &out_g_2, &out_e_2);
-
-        g_num = (out_e_2 - out_e_1) / dr;
-        REQUIRE_THAT(out_g_1.orientation_g[i], Catch::Matchers::WithinAbs(g_num, 0.01));
-    }
-
-    delete_flex_2(&fix_mol, &fix_param, &x_2, &flex_topo, &out_x_new);
-    delete_flex_2(&fix_mol, &fix_param, &x, &flex_topo, &out_x_new);
 
     //![cal_e_grad_one]
 }

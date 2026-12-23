@@ -100,7 +100,7 @@ void cal_e_grad_one_gpu(const FixMol& fix_mol, const FixParamVina& fix_param,
     FlexPose* x_cu = alloccp_FlexPose_gpu(x, flex_topo.natom, flex_topo.ntorsion);
     FlexTopo* flex_topo_cu = alloccp_FlexTopo_gpu(flex_topo);
     FlexPoseGradient* out_g_cu = alloccp_FlexPoseGradient_gpu(*out_g, flex_topo.ntorsion);
-    FlexForce* aux_f_cu = alloc_FlexForce_gpu(fix_mol.natom);
+    FlexForce* aux_f_cu = alloc_FlexForce_gpu(flex_topo.natom);
     Real* aux_v_cu = alloc_flat_vectors_gpu(flex_topo.ntorsion);
     Real* out_e_cu;
     checkCUDA(cudaMalloc(&out_e_cu, sizeof(Real)));
@@ -146,7 +146,7 @@ void line_search_one_gpu(const FixMol& fix_mol, const FixParamVina& fix_param,
     FlexPoseGradient* aux_g_cu = alloccp_FlexPoseGradient_gpu(*out_g_new, flex_topo.ntorsion);
     FlexPoseGradient* aux_p_cu = alloccp_FlexPoseGradient_gpu(*out_g_new, flex_topo.ntorsion);
     FlexPoseHessian* aux_h_cu = alloc_FlexPoseHessian_gpu(flex_topo.ntorsion);
-    FlexForce* aux_f_cu = alloc_FlexForce_gpu(fix_mol.natom );
+    FlexForce* aux_f_cu = alloc_FlexForce_gpu(flex_topo.natom);
     FlexPose* out_x_new_cu = alloccp_FlexPose_gpu(*out_x_new, flex_topo.natom, flex_topo.ntorsion);
 
     FlexPoseGradient* out_g_new_cu = alloccp_FlexPoseGradient_gpu(*out_g_new, flex_topo.ntorsion);
@@ -258,7 +258,7 @@ void cal_e_grad_one_gpu_cap(const FixMol& fix_mol, const FixParamVina& fix_param
     FlexPose* x_cu = alloccp_FlexPose_gpu(x, flex_topo.natom, flex_topo.ntorsion);
     FlexTopo* flex_topo_cu = alloccp_FlexTopo_gpu(flex_topo);
     FlexPoseGradient* out_g_cu = alloccp_FlexPoseGradient_gpu(*out_g, flex_topo.ntorsion);
-    FlexForce* aux_f_cu = alloc_FlexForce_gpu(fix_mol.natom);
+    FlexForce* aux_f_cu = alloc_FlexForce_gpu(flex_topo.natom);
     Real* aux_v_cu = alloc_flat_vectors_gpu(flex_topo.ntorsion);
     Real* out_e_cu;
     checkCUDA(cudaMalloc(&out_e_cu, sizeof(Real)));

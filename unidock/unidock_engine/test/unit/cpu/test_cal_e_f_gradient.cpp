@@ -6,12 +6,16 @@
 
 #include <catch2/catch_amalgamated.hpp>
 #include "cpu/common_cpu.h"
+#include "cpu/mc_cpu.h"
 #include "cpu/score_cpu.h"
+#include "cpu/score_ff_cpu.h"
 #include "cpu/spatial_grid.h"
 #include "constants/constants.h"
 #include "score/vina.h"
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <tuple>
 #include <vector>
 
 using Catch::Approx;
@@ -77,6 +81,94 @@ struct MinimalFlexParam {
     }
 };
 
+
+TEST_CASE("CPU pose gradients follow incremental rotations about the current center", "[cpu][gradient][rotation]") {
+    auto& c = g_cpu_constants;
+    auto settings = std::tie(c.FLAG_CONSTRAINT_DOCK, c.USE_TORSION_PENALTY,
+                             c.BOX_X_LO, c.BOX_X_HI, c.BOX_Y_LO, c.BOX_Y_HI, c.BOX_Z_LO, c.BOX_Z_HI);
+    struct RestoreSettings {
+        decltype(settings) refs;
+        std::tuple<bool, bool, Real, Real, Real, Real, Real, Real> saved;
+        ~RestoreSettings() { refs = saved; }
+    } restore{settings, settings};
+    set_large_box();
+    g_cpu_constants.FLAG_CONSTRAINT_DOCK = false;
+    g_cpu_constants.USE_TORSION_PENALTY = false;
+
+    // A-B-C-H chain with one torsion about B->C. Include the terminal H in both projections.
+    std::array<Real, 12> xyz = {-1.5, .75, 0, -.75, 0, 0, .75, 0, 0, 1.25, .5, .75};
+    int types[] = {VN_TYPE_C_H, VN_TYPE_C_P, VN_TYPE_N_D, VN_TYPE_H};
+    int axis[] = {1, 2}, indices[] = {0, 0}, moving[] = {3}, ranges[] = {0, 1};
+    Real limits[] = {-3, 3};
+    FlexTopo topo{};
+    topo.natom = 4;
+    topo.ntorsion = 1;
+    topo.vn_types = types;
+    topo.axis_atoms = axis;
+    topo.rotated_inds = indices;
+    topo.rotated_atoms = moving;
+    topo.range_inds = ranges;
+    topo.range_list = limits;
+    Real dihedral = 0;
+    FlexPose pose{};
+    pose.coords = xyz.data();
+    pose.dihedrals = &dihedral;
+    auto centroid = [&](int k) { return (xyz[k] + xyz[k+3] + xyz[k+6] + xyz[k+9]) / 4; };
+    for (int k = 0; k < 3; ++k) pose.center[k] = centroid(k);
+
+    SECTION("an MC torsion mutation updates the rotation pivot") {
+        g_cpu_constants.FLAG_CONSTRAINT_DOCK = true;  // force the torsion branch
+        limits[0] = Real(.7);
+        limits[1] = Real(.9);
+        CPURandom rng(9996);
+        mutate_pose_cpu(&pose, &topo, rng);
+        REQUIRE(dihedral >= limits[0]);
+        for (int k = 0; k < 3; ++k)
+            CHECK_THAT(double(pose.center[k]), Catch::Matchers::WithinAbs(centroid(k), 1e-6));
+    }
+
+    SECTION("the projection differentiates the next line search step") {
+        const bool internal_ff = GENERATE(0, 1);
+        const bool constrained = GENERATE(0, 1);
+        topo.ntorsion = GENERATE(0, 1);
+        const Real angle = GENERATE(Real(0), Real(.25), Real(1));
+        CAPTURE(internal_ff, constrained, topo.ntorsion, angle);
+        Real twist = 0;
+        FlexPoseGradient prior{};
+        prior.dihedrals_g = &twist;
+        prior.orientation_g[0] = prior.orientation_g[2] = Real(2) / 3;
+        prior.orientation_g[1] = Real(-1) / 3;
+        apply_grad_update_pose_cpu(&pose, &prior, topo, angle, internal_ff);
+        g_cpu_constants.FLAG_CONSTRAINT_DOCK = constrained;
+
+        // Independent linear potential with a known Cartesian gradient on every atom.
+        const Real cart[] = {.5, -.25, .75, -.5, .125, 1, 1.5, .25, -.25, -.75, 1.25, -.5};
+        FlexPoseGradient projected{};
+        projected.dihedrals_g = &twist;
+        auto project = internal_ff ? cal_grad_ff_cpu : cal_grad_cpu;
+        project(cart, topo, &pose, &projected);
+        auto energy = [&](int dof, Real step) {
+            auto trial_xyz = xyz;
+            Real trial_dihedral = dihedral, dt = 0;
+            FlexPose trial = pose;
+            trial.coords = trial_xyz.data();
+            trial.dihedrals = &trial_dihedral;
+            FlexPoseGradient direction{};
+            direction.dihedrals_g = &dt;
+            grad_index_write(&direction, dof, 1);
+            apply_grad_update_pose_cpu(&trial, &direction, topo, step, internal_ff);
+            double e = 0;
+            for (size_t i = 0; i < trial_xyz.size(); ++i) e += double(trial_xyz[i]) * cart[i];
+            return e;
+        };
+        const Real h = Real(.004);
+        for (int dof = 0; dof < dof_g + topo.ntorsion; ++dof) {
+            CAPTURE(dof);
+            const double fd = (energy(dof, h) - energy(dof, -h)) / (2 * h);
+            CHECK_THAT(double(grad_index_read(&projected, dof)), Catch::Matchers::WithinAbs(fd, 2e-4));
+        }
+    }
+}
 
 // ===================== TEST 1: rigid 2-atom ligand FD check =====================
 

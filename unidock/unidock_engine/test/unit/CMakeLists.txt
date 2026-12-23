@@ -30,6 +30,7 @@ set(common_sources
 if(USE_CUDA)
     set(backend_sources
             cuda/test_bfgs.cpp
+            cuda/pose_step.cu
             cuda/test_cu_common.cpp
             cuda/test_score_gpu_vs_cpu.cpp
             cuda/test_grid_maps.cpp

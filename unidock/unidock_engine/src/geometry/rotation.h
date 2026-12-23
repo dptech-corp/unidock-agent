@@ -67,6 +67,19 @@ SCOPE_INLINE void rotate_vec_by_rodrigues(Real* out_vec, const Real* axis, Real 
 
 
 
+// A pose step rotates the current coordinates about the current pivot by R(delta).
+// At delta = 0, dE/d(delta) = (x - center) x grad_x E, independent of past rotations.
+SCOPE_INLINE void accumulate_rigid_gradient(const Real* x, const Real* center, const Real* grad_x,
+                                             Real* translation, Real* rotation){
+    const Real lever[3] = {x[0] - center[0], x[1] - center[1], x[2] - center[2]};
+    Real moment[3];
+    cross_product(lever, grad_x, moment);
+    for (int k = 0; k < 3; ++k){
+        translation[k] += grad_x[k];
+        rotation[k] += moment[k];
+    }
+}
+
 /**
  * @brief Compute gradient of Rotation over the rotation vector.
  * Ref: Bailey, J., Oliveri, A., & Levin, E. (2013). Rigid Body Energy

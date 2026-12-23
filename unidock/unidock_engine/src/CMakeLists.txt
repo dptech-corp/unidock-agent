@@ -90,6 +90,16 @@ add_library(${LIB_NAME} OBJECT ${sources})
 if(USE_CUDA)
     target_include_directories(${LIB_NAME} PUBLIC ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib/sqlite3 . )
     target_link_libraries(${LIB_NAME} PUBLIC CUDA::cudart_static)
+    option(UD2_MC_DOF_SCALE "Initialize the MC inverse Hessian from Cartesian motion" OFF)
+    option(UD2_MC_CURVATURE_GUARD "Keep the initial MC metric if first-pair curvature is too small" OFF)
+    set(UD2_MC_STEP_ANGSTROM "0" CACHE STRING "First MC line-search target in angstroms (0 disables)")
+    if(NOT UD2_MC_STEP_ANGSTROM MATCHES "^(0|[1-9][0-9]*)([.][0-9]+)?$")
+        message(FATAL_ERROR "UD2_MC_STEP_ANGSTROM requires a non-negative decimal number")
+    endif()
+    target_compile_definitions(${LIB_NAME} PRIVATE
+        UD2_MC_DOF_SCALE=$<BOOL:${UD2_MC_DOF_SCALE}>
+        UD2_MC_CURVATURE_GUARD=$<BOOL:${UD2_MC_CURVATURE_GUARD}>
+        UD2_MC_STEP_ANGSTROM=${UD2_MC_STEP_ANGSTROM})
     # OpenMP for the host tail of a task only: task/DockTask.cpp (final scoring over ligands) and
     # format/sdf_writer.cpp (SDF formatting), both guarded by _OPENMP. The flag goes on these two
     # sources, not on the target through OpenMP::OpenMP_CXX: that target's INTERFACE_COMPILE_OPTIONS

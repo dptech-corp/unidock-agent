@@ -10,7 +10,6 @@
 //
 
 #include "score_cpu.h"
-#include "myutils/matrix.h"
 #include <cstring>
 #include <cmath>
 #include <algorithm>
@@ -461,7 +460,6 @@ Real cal_e_f_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
 void cal_grad_cpu(const Real* aux_f, const FlexTopo& flex_topo,
                   const FlexPose* pose, FlexPoseGradient* out_g) {
     Real tmp1[3], tmp2[3], tmp3[3], tmp5[3];
-    Real mat[9] = {0};
     
     // Calculate gradient on dihedrals
     for (int i_tor = 0; i_tor < flex_topo.ntorsion; i_tor++) {
@@ -508,49 +506,16 @@ void cal_grad_cpu(const Real* aux_f, const FlexTopo& flex_topo,
         out_g->dihedrals_g[i_tor] = dot_cpu(tmp5, tmp3) / axis_norm;
     }
     
-    // Derivative on center and orientation (only needed for free docking)
-    if (!g_cpu_constants.FLAG_CONSTRAINT_DOCK) {
-        Real tmp4[3] = {0, 0, 0};
-        std::memset(mat, 0, sizeof(mat));
+    if (g_cpu_constants.FLAG_CONSTRAINT_DOCK) return;
 
-        Real q[4];
-        rotvec_to_quaternion(q, pose->rot_vec);
-        quaternion_conjugate(q);
-
-        for (int i_at = 0; i_at < flex_topo.natom; i_at++) {
-            // NOTE: H atoms included — angular HBond forces on H must
-            // propagate to translation and rotation gradients.
-
-            tmp1[0] = pose->coords[i_at * 3] - pose->center[0];
-            tmp1[1] = pose->coords[i_at * 3 + 1] - pose->center[1];
-            tmp1[2] = pose->coords[i_at * 3 + 2] - pose->center[2];
-
-            rotate_vec_by_quaternion(tmp1, q);
-
-            tmp2[0] = aux_f[i_at * 3];
-            tmp2[1] = aux_f[i_at * 3 + 1];
-            tmp2[2] = aux_f[i_at * 3 + 2];
-
-            tmp4[0] += tmp2[0];
-            tmp4[1] += tmp2[1];
-            tmp4[2] += tmp2[2];
-
-            Real mat_tmp[9];
-            outer_product(tmp2, tmp1, mat_tmp);
-            for (int j = 0; j < 9; j++) {
-                mat[j] += mat_tmp[j];
-            }
-        }
-
-        out_g->center_g[0] = tmp4[0];
-        out_g->center_g[1] = tmp4[1];
-        out_g->center_g[2] = tmp4[2];
-
-        for (int i = 0; i < 3; i++) {
-            Real dR_dv[9];
-            cal_grad_of_rot_over_vec(dR_dv, pose->rot_vec, i);
-            out_g->orientation_g[i] = frobenius_product(mat, dR_dv);
-        }
+    // Include all atoms, also hydrogens with nonzero Cartesian gradients.
+    Real translation[3] = {}, rotation[3] = {};
+    for (int i = 0; i < flex_topo.natom; ++i) {
+        accumulate_rigid_gradient(pose->coords + 3*i, pose->center, aux_f + 3*i, translation, rotation);
+    }
+    for (int k = 0; k < 3; ++k) {
+        out_g->center_g[k] = translation[k];
+        out_g->orientation_g[k] = rotation[k];
     }
 }
 
@@ -776,9 +741,15 @@ void apply_grad_update_dihe_cpu(FlexPose* out_x, const FlexTopo* flex_topo,
         out_x->coords[i_at * 3 + 1] = tmp[1] + coord_to[1];
         out_x->coords[i_at * 3 + 2] = tmp[2] + coord_to[2];
     }
-    // NOTE: Center update removed - done once in apply_grad_update_pose_cpu
 }
 
+void update_pose_center_cpu(FlexPose* pose, int natom) {
+    Real center[3] = {};
+    for (int i = 0; i < natom; ++i)
+        for (int k = 0; k < 3; ++k)
+            center[k] += pose->coords[3*i + k];
+    for (int k = 0; k < 3; ++k) pose->center[k] = center[k] / natom;
+}
 
 void apply_grad_update_pose_cpu(FlexPose* out_x, const FlexPoseGradient* g,
                                  const FlexTopo& flex_topo, Real alpha,
@@ -790,17 +761,8 @@ void apply_grad_update_pose_cpu(FlexPose* out_x, const FlexPoseGradient* g,
         apply_grad_update_dihe_cpu(out_x, &flex_topo, i_tor, g->dihedrals_g[i_tor] * alpha, skip_range_clamp);
     }
     
-    // Update center ONCE after all torsion updates (was done per-torsion before)
-    Real center_new[3] = {0, 0, 0};
-    for (int j = 0; j < flex_topo.natom; j++) {
-        center_new[0] += out_x->coords[j * 3];
-        center_new[1] += out_x->coords[j * 3 + 1];
-        center_new[2] += out_x->coords[j * 3 + 2];
-    }
-    out_x->center[0] = center_new[0] / flex_topo.natom;
-    out_x->center[1] = center_new[1] / flex_topo.natom;
-    out_x->center[2] = center_new[2] / flex_topo.natom;
-    
+    update_pose_center_cpu(out_x, flex_topo.natom);
+
     if (!c.FLAG_CONSTRAINT_DOCK) {
         // Save original center
         Real old_center[3] = {out_x->center[0], out_x->center[1], out_x->center[2]};

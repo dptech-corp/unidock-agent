@@ -14,6 +14,7 @@
 #include "myutils/matrix.h"
 
 namespace cg = cooperative_groups;
+#include "dof_metric.cuh"
 
 // Receptor walk in cal_e_f_warp: atoms are tested in groups of this many steps, their
 // coordinates loaded one group ahead.
@@ -115,10 +116,7 @@ __device__ __forceinline__ void cal_grad_warp(const Tile& tile,
                                                const Real* aux_f, const FlexTopo& flex_topo,
                                                const FlexPose* pose, Real* out_g
 ){
-    Real tmp1[3] = {0}, tmp2[3] = {0}, tmp3[3] = {0}, tmp4[3] = {0}, tmp5[3] = {0};
-    Real mat_tmp[9] = {0.};
-    Real mat[9] = {0.};
-    int i_at = 0;
+    Real tmp1[3], tmp2[3], tmp3[3], tmp5[3];
 
     // each thread for a torsion. Cal gradient on dihedral
     for (int i_tor = tile.thread_rank(); i_tor < flex_topo.ntorsion; i_tor += tile.num_threads()){
@@ -130,7 +128,7 @@ __device__ __forceinline__ void cal_grad_warp(const Tile& tile,
         tmp5[0] = tmp5[1] = tmp5[2] = 0.;
 
         for (int j = begin; j < end + 1; j++){
-            i_at = flex_topo.rotated_atoms[j];
+            const int i_at = flex_topo.rotated_atoms[j];
             // H atoms are NOT skipped: the angular HBond term (and intra pairs) put forces
             // on H atoms that must propagate through the torsion gradient (matches cal_grad_cpu).
             // compute the lever arm vector, "to" atom is the origin of this fragment
@@ -164,84 +162,20 @@ __device__ __forceinline__ void cal_grad_warp(const Tile& tile,
     }
     tile.sync();
 
-    // Derivative on center
-    tmp5[0] = tmp5[1] = tmp5[2] = 0.;
+    if (FLAG_CONSTRAINT_DOCK) return;
 
-    // cal inverse of this rotation (namely last orientation_g;
-    Real q[4] = {0.};
-    rotvec_to_quaternion(q, pose->rot_vec);
-    quaternion_conjugate(q);
-
-    for (i_at = tile.thread_rank(); i_at < flex_topo.natom; i_at += tile.num_threads()){
-        // H atoms included so their forces reach the translation / rotation gradients (matches cal_grad_cpu)
-        // compute the coord of atom relative to rotation center
-        tmp1[0] = pose->coords[i_at * 3] - pose->center[0];
-        tmp1[1] = pose->coords[i_at * 3 + 1] - pose->center[1];
-        tmp1[2] = pose->coords[i_at * 3 + 2] - pose->center[2];
-
-
-        // rotate tmp1 to get real rotation coord
-        rotate_vec_by_quaternion(tmp1, q);
-        // DPrint("Last coord %d: %f, %f, %f\n", i_at, tmp1[0], tmp1[1], tmp1[2]);
-
-
-        // take grad over pos of each atom
-        tmp2[0] = aux_f[i_at * 3];
-        tmp2[1] = aux_f[i_at * 3 + 1];
-        tmp2[2] = aux_f[i_at * 3 + 2];
-
-        tmp4[0] += tmp2[0]; // sum the grad on position
-        tmp4[1] += tmp2[1];
-        tmp4[2] += tmp2[2];
-
-        // compute (\bar f) \outer (\bar x)
-        outer_product(tmp2, tmp1, mat_tmp);
-        for (int j = 0; j < 9; ++j){
-            mat[j] += mat_tmp[j];
-        }
+    // Include hydrogen gradients from angular hydrogen bonds and internal FF scoring.
+    Real translation[3] = {}, rotation[3] = {};
+    for (int i = tile.thread_rank(); i < flex_topo.natom; i += tile.num_threads()){
+        accumulate_rigid_gradient(pose->coords + 3*i, pose->center, aux_f + 3*i, translation, rotation);
     }
-    tile.sync();
-    // gradient over position
-    tmp4[0] = cg::reduce(cg_tile(tile), tmp4[0], cg::plus<Real>());
-    tmp4[1] = cg::reduce(cg_tile(tile), tmp4[1], cg::plus<Real>());
-    tmp4[2] = cg::reduce(cg_tile(tile), tmp4[2], cg::plus<Real>());
-    // (\bar f) \outer (\bar x)
-    mat[0] = cg::reduce(cg_tile(tile), mat[0], cg::plus<Real>());
-    mat[1] = cg::reduce(cg_tile(tile), mat[1], cg::plus<Real>());
-    mat[2] = cg::reduce(cg_tile(tile), mat[2], cg::plus<Real>());
-    mat[3] = cg::reduce(cg_tile(tile), mat[3], cg::plus<Real>());
-    mat[4] = cg::reduce(cg_tile(tile), mat[4], cg::plus<Real>());
-    mat[5] = cg::reduce(cg_tile(tile), mat[5], cg::plus<Real>());
-    mat[6] = cg::reduce(cg_tile(tile), mat[6], cg::plus<Real>());
-    mat[7] = cg::reduce(cg_tile(tile), mat[7], cg::plus<Real>());
-    mat[8] = cg::reduce(cg_tile(tile), mat[8], cg::plus<Real>());
-    tile.sync();
-
-
-    // write gradient of center
-    if ((!FLAG_CONSTRAINT_DOCK) and (tile.thread_rank() == 0)){
-        out_g[0] = tmp4[0];
-        out_g[STRIDE_G] = tmp4[1];
-        out_g[2 * STRIDE_G] = tmp4[2];
-        DPrint("Total force: %f, %f, %f\n", tmp4[0], tmp4[1], tmp4[2]);
-        // DPrint("mat: \n%f, %f, %f\n%f, %f, %f\n%f, %f, %f\n",
-            // mat[0], mat[1], mat[2], mat[3], mat[4], mat[5], mat[6], mat[7], mat[8]);
-
-        // gradient of rotation over vector
-        // DPrint("pose.orientation (rotvec in real): %f, %f, %f\n", pose->rot_vec[0], pose->rot_vec[1], pose->rot_vec[2]);
-        for (int i = 0; i < 3; ++i){
-            Real dR_dv[9] = {0.};
-            cal_grad_of_rot_over_vec(dR_dv, pose->rot_vec, i);
-            // DPrint("dR/dv_%d: \n%f, %f, %f\n%f, %f, %f\n%f, %f, %f\n", i,
-            //     dR_dv[0], dR_dv[1], dR_dv[2], dR_dv[3], dR_dv[4], dR_dv[5], dR_dv[6], dR_dv[7], dR_dv[8]);
-
-            // Mirzaei, H., Beglov, D., Paschalidis, I. C., Vajda, S., Vakili, P., & Kozakov, D. (2012).
-            // Rigid body energy minimization on manifolds for molecular docking. Journal of Chemical
-            // Theory and Computation, 8(11), 4374–4380. https://doi.org/10.1021/ct300272j
-            out_g[(3 + i) * STRIDE_G] = frobenius_product(mat, dR_dv);
+    for (int k = 0; k < 3; ++k){
+        const Real dt = cg::reduce(cg_tile(tile), translation[k], cg::plus<Real>());
+        const Real dr = cg::reduce(cg_tile(tile), rotation[k], cg::plus<Real>());
+        if (tile.thread_rank() == 0){
+            out_g[k * STRIDE_G] = dt;
+            out_g[(3 + k) * STRIDE_G] = dr;
         }
-        DPrint("orientation_g: %f, %f, %f\n", out_g[3 * STRIDE_G], out_g[4 * STRIDE_G], out_g[5 * STRIDE_G]);
-
     }
     tile.sync();
 }
@@ -1497,6 +1431,7 @@ __device__ __forceinline__ void apply_grad_update_pose_warp(const Tile& tile,
         tmp1[0] = out_x->center[0];
         tmp1[1] = out_x->center[1];
         tmp1[2] = out_x->center[2];
+        tile.sync();  // all lanes need the old pivot before lane 0 updates it
 
         if (tile.thread_rank() == 0){
             // then update center
@@ -1510,7 +1445,7 @@ __device__ __forceinline__ void apply_grad_update_pose_warp(const Tile& tile,
             tmp2[2] = g[5 * STRIDE_G] * alpha;
             rotvec_to_quaternion(q, tmp2);
             DPrint1("RotVec: %f, %f, %f, q: %f, %f, %f, %f\n", tmp2[0], tmp2[1], tmp2[2], q[0], q[1], q[2], q[3]);
-            out_x->rot_vec[0] = tmp2[0]; // record rotvec fixme
+            out_x->rot_vec[0] = tmp2[0]; // last increment
             out_x->rot_vec[1] = tmp2[1];
             out_x->rot_vec[2] = tmp2[2];
         }
@@ -1742,8 +1677,9 @@ __device__ __forceinline__ void line_search_warp(const Tile& tile,
                                                  Real* aux_f,
                                                  FlexPose* out_x_new, Real* out_g_new, Real* aux_scratch,
                                                  const Real e0, int dim_g, int dim_x, Real* out_e, Real* out_alpha,
-                                                 Real v_cap = CURL_V_CU, Real* aux_lim = nullptr){
-    Real alpha = 1.0; // step length, which is the target of BLS
+                                                 Real v_cap = CURL_V_CU, Real* aux_lim = nullptr,
+                                                 Real initial_alpha = 1){
+    Real alpha = initial_alpha; // step length, which is the target of BLS
     Real e_new = 0.; // energy of tried step
     Real alpha_kept = alpha; // TORLIB: alpha of the kept trial (the returned alpha is halved once more when every trial fails)
     int n_clip = 0; // TORLIB: torsions clipped in the latest trial
@@ -1992,6 +1928,9 @@ __forceinline__ __device__ void bfgs_warp(const Tile& tile,
     init_tri_mat_warp(tile, aux_h, dim_g, 0); // set zero
     set_tri_mat_diagonal_warp(tile, aux_h, dim_g, 1); // set diagonal to 1
 
+    const bool scaled = UD2_MC_DOF_SCALE && GRID && !TORLIB && !FLAG_CONSTRAINT_DOCK;
+    if (scaled) dof_metric::initialize(tile, out_x, flex_topo, aux_h);
+
     // Initialize aux_g_new
     duplicate_grad_warp(tile, aux_g_new, aux_g, dim_g);
     // Initialize aux_pose_new
@@ -2034,10 +1973,18 @@ __forceinline__ __device__ void bfgs_warp(const Tile& tile,
             break; // at a minimum within the torsion ranges: keep the current pose, energy and gradient
         }
 
+        Real initial_alpha = 1;
+        if constexpr (GRID && !TORLIB && UD2_MC_STEP_ANGSTROM > 0){
+            if (step == 0 && !FLAG_CONSTRAINT_DOCK){
+                initial_alpha = dof_metric::initial_step(tile, out_x, flex_topo, aux_p,
+                                                        aux_x_new->coords, Real(UD2_MC_STEP_ANGSTROM));
+            }
+        }
+
         // find the best alpha, and updates x_new & aux_g_new. f1 is the new energy
         line_search_warp<GRID, PREFETCH, TORLIB>(tile, fix_mol, fix_param, flex_param, out_x, aux_g, flex_topo,
                                                  aux_p, aux_f->f, aux_x_new, aux_g_new, aux_y, E, dim_g, dim_x, &E1, &alpha,
-                                                 v_cap, limited ? aux_minus_hy : nullptr);
+                                                 v_cap, limited ? aux_minus_hy : nullptr, initial_alpha);
         PROF_RESET();
         DPrint1("Alpha is %f, New Energy is %f\n", alpha, E1);
 
@@ -2072,12 +2019,17 @@ __forceinline__ __device__ void bfgs_warp(const Tile& tile,
         duplicate_grad_warp(tile, aux_g, aux_g_new, dim_g);
 
         // Choose a better initial hessian
-        if (step == 0){
+        if (step == 0 && scaled){
+            const Real yp = g_dot_product_warp(tile, aux_y, aux_p, dim_g);
+            dof_metric::rescale(tile, aux_h, aux_y, dim_g, alpha * yp);
+        } else if (step == 0){
             Real yy = g_dot_product_warp(tile, aux_y, aux_y, dim_g);
             if (fabs(yy) > EPSILON_cu){
                 // yp = aux_y * -Hg
                 Real yp = g_dot_product_warp(tile, aux_y, aux_p, dim_g);
-                set_tri_mat_diagonal_warp(tile, aux_h, dim_g, alpha * yp / yy); // heuristic value
+                if (!UD2_MC_CURVATURE_GUARD || !GRID || TORLIB || FLAG_CONSTRAINT_DOCK || alpha * yp >= EPSILON_cu){
+                    set_tri_mat_diagonal_warp(tile, aux_h, dim_g, alpha * yp / yy);
+                }
 
                 DExec(
                     printf("yy is %f, yp is %f\n", yy, yp);
