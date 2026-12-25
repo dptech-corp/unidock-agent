@@ -1052,9 +1052,9 @@ static void run_large_bias_case(const char* label, int nx, int ny, int nz, Real 
     ToyLigand lig;
     build_lattice_ligand(lig, atp, nx, ny, nz, spacing, pair_rmax);
     const int natom = lig.topo.natom;
-    // bfgs.cuh: s_force aliases aux_f above KERNEL_SHARED_FORCE_MAX_ATOMS; compacted intra above INTRA_COMPACT_MIN_PAIRS = 4096
+    // bfgs.cuh: s_force aliases aux_f above KERNEL_SHARED_FORCE_MAX_ATOMS; compacted intra above INTRA_CSR_MAX_PAIRS
     REQUIRE((natom > KERNEL_SHARED_FORCE_MAX_ATOMS) == expect_aliased_force);
-    REQUIRE((lig.param.npair_intra > 4096) == expect_compacted_intra);
+    REQUIRE((lig.param.npair_intra > INTRA_CSR_MAX_PAIRS) == expect_compacted_intra);
 
     Real z_min = lig.coords[2];
     for (int a = 0; a < natom; a++) z_min = std::min(z_min, lig.coords[a * 3 + 2]);

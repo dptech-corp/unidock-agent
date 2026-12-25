@@ -194,6 +194,9 @@ void apply_grad_update_dihe_cpu(FlexPose* out_x, const FlexTopo* flex_topo,
                                  int i_tor, Real dihe_incre_raw,
                                  bool skip_range_clamp = false);
 
+/// Refresh the all-atom rotation pivot after a single torsion mutation or a full torsion step.
+void update_pose_center_cpu(FlexPose* pose, int natom);
+
 /**
  * @brief Apply gradient update to pose (center, orientation, dihedrals)
  * @param skip_range_clamp  If true, skip torsion library range clamping (for FF minimization)

@@ -8,7 +8,7 @@ is the compatibility keyword arguments (``Plugin.flatten_config``); a block the 
 """
 from typing import Dict, Any, Optional, List, Literal, Tuple, Type
 import logging
-from pydantic import BaseModel, Field, ValidationError, create_model, field_validator
+from pydantic import BaseModel, Field, StrictInt, ValidationError, create_model, field_validator
 import yaml
 
 from unidock_processing.plugins.base import Plugin
@@ -36,6 +36,7 @@ class AdvancedConfig(BaseModel):
     mc_steps: int = 40
     opt_steps: int = -1
     refine_steps: int = 5
+    refine_top_k: StrictInt = Field(default=32, ge=-1, le=2**31 - 1)
     num_pose: int = 10
     rescore_pool: int = 10
     rmsd_limit: float = 1.0
@@ -100,7 +101,7 @@ def build_config_mapping(plugin_classes: List[Type[Plugin]]) -> ConfigMapping:
          ['receptor', 'ligand', 'ligand_batch', 'center']),
         ('Advanced', 'advanced', AdvancedConfig, [
          'exhaustiveness', 'randomize', 'mc_steps', 'opt_steps',
-         'refine_steps', 'num_pose', 'rescore_pool', 'rmsd_limit', 'energy_range',
+         'refine_steps', 'refine_top_k', 'num_pose', 'rescore_pool', 'rmsd_limit', 'energy_range',
          'seed', 'use_tor_lib', 'ff_minimize_steps', 'ff_minimize_mode']),
         ('Hardware', 'hardware', HardwareConfig, ['n_cpu', 'gpu_device_id']),
         ('Settings', 'settings', SettingsConfig, ['box_size', 'task', 'search_mode', 'cnn_rescore', 'cnn_ranking']),

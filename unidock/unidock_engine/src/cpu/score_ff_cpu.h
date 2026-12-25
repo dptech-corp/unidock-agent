@@ -41,12 +41,10 @@ double cal_e_f_ff_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
 /**
  * @brief Project Cartesian gradients into internal coordinates (FF version, includes H atoms).
  *
- * Same logic as cal_grad_cpu but does NOT skip hydrogen atoms.
- *
  * @param aux_f      Energy gradient ∂E/∂x on ligand atoms
  * @param flex_topo  Ligand topology
  * @param pose       Current ligand pose
- * @param out_g      [out] Gradient (force direction, same convention as Vina)
+ * @param out_g      [out] Energy gradient in pose coordinates
  */
 void cal_grad_ff_cpu(const Real* aux_f, const FlexTopo& flex_topo,
                      const FlexPose* pose, FlexPoseGradient* out_g);

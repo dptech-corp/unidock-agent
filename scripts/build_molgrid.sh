@@ -31,6 +31,7 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || die "libmolgrid is built here for linux-64 only"
 [ -n "${CONDA_PREFIX:-}" ] || die "no conda env is active: run 'conda activate <env>' first"
 PREFIX=$CONDA_PREFIX
+compgen -G "$PREFIX/conda-meta/molgrid-*.json" >/dev/null && die "Conda manages molgrid in this environment. Use a separate source environment without molgrid (README step 4)."
 [ "$(command -v python)" = "$PREFIX/bin/python" ] || die "python is not the one of $PREFIX; activate the env first"
 [ -x "$PREFIX/bin/nvcc" ] && [ -d "$PREFIX/targets/x86_64-linux/include" ] \
     || die "the CUDA toolkit is not in $PREFIX: install cuda-nvcc, cuda-cudart-dev and libcurand-dev (README step 1)"
@@ -39,7 +40,6 @@ PREFIX=$CONDA_PREFIX
 for tool in cmake ninja patch curl; do command -v "$tool" >/dev/null || die "$tool not found; install the packages of README step 4"; done
 [ -d "$PREFIX/include/openbabel3" ] || die "openbabel headers not found in $PREFIX; install openbabel=3.1 (README step 4)"
 python -c "import pytest" 2>/dev/null || die "pytest is not installed in $PREFIX: libmolgrid's CMake refuses to configure without it (README step 4)"
-compgen -G "$PREFIX/conda-meta/molgrid-*.json" >/dev/null && die "the conda package molgrid is installed in this env; run 'conda remove molgrid' first, this build replaces its files"
 
 mkdir -p "$WORK"
 ZIP=${MOLGRID_ZIP:-$WORK/v$VERSION.zip}

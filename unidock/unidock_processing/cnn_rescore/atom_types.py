@@ -2,6 +2,10 @@
 import re
 import sqlite3
 
+import numpy as np
+
+GRID_HALF_EDGE = 23.5 / 2.0          # molgrid dimension of the published models / 2
+
 # libmolgrid GninaIndexTyper order: 0 H 1 PolarH 2 AlC_H 3 AlC_P 4 ArC_H 5 ArC_P 6 N 7 N_D 8 N_DA 9 N_A 10 O 11 O_D
 # 12 O_DA 13 O_A 14 S 15 S_acc 16 P 17 F 18 Cl 19 Br 20 I 21 Mg 22 Mn 23 Zn 24 Ca 25 Fe 26 GenericMetal 27 B
 VINA_TO_GNINA = {1: 27, 4: 6, 5: 7, 6: 9, 7: 8, 8: 10, 9: 11, 10: 13, 11: 12, 12: 17, 13: 26, 14: 16, 15: 14,
@@ -14,6 +18,14 @@ AROMATIC_RESIDUE_ATOMS = (
     | {(h, a) for h in ("HIS", "HID", "HIE", "HIP") for a in ("CG", "CD2", "CE1")}
 )
 _PROP = re.compile(r"^>\s+<([^>]+)>\s*\n(.*)$", re.M)
+
+
+def fits_grid(xyz, types, half_edge=GRID_HALF_EDGE):
+    """True when every heavy atom fits in the CNN cube centred on the heavy-atom centroid."""
+    heavy = np.asarray([c for c, t in zip(xyz, types) if t >= 0], dtype=np.float64)
+    if len(heavy) == 0:
+        return False
+    return bool(np.all(np.abs(heavy - heavy.mean(axis=0)) <= half_edge))
 
 
 def gnina_type(vina_type, anum, aromatic):

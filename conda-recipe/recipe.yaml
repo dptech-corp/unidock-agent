@@ -85,6 +85,9 @@ requirements:
         - cuda-version 12.8.*
         - pytorch ==2.9.1 gpu_cuda128*
         - libtorch ==2.9.1 gpu_cuda128*
+        # molgrid 0.5.5 links the Open Babel 3.1 library but declares only >=3.
+        - molgrid ==0.5.5 cuda*
+        - openbabel 3.1.*
       else: pytorch * cpu*
   run_constraints:
     - unidock2-preview <0a0
@@ -95,7 +98,13 @@ tests:
       - python -c "import ctypes, sys; ctypes.CDLL(sys.prefix + '/lib/libgomp.so.1')"
       - ud2 --version
       - if: backend == "cuda128"
-        then: python -c "import torch; assert torch.version.cuda == '12.8'"
+        # The hosted build runner has no GPU. Check the library and grid shape on the host.
+        then: >-
+          python -c "import torch, molgrid;
+          assert torch.version.cuda == '12.8';
+          maker = molgrid.GridMaker(resolution=0.5, dimension=23.5);
+          assert tuple(maker.grid_dimensions(28)) == (28, 48, 48, 48);
+          assert callable(molgrid.tensor_as_grid)"
         else: python -c "import torch; assert torch.version.cuda is None"
       - >-
         python -c "import subprocess;
@@ -103,6 +112,8 @@ tests:
         print(output);
         assert output.splitlines()[-1] == 'unidock2 ${{ version }}', output"
       - unidock2 docking --help
+      - unidock2 screen_batches --help
+      - python -c "from unidock_processing.core.batch_screen import screen_batches"
       - >-
         python -c "from unidock_engine.api.python import pipeline;
         from unidock_processing.core import engine;

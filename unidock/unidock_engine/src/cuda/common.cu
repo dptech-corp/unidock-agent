@@ -376,6 +376,8 @@ void prof_report(const char* label, int nwarps, double wall_ms){
     double nb_stop = sum[PROF_STEPS_CONSTRAINED_STOP], clipped_tr = sum[PROF_CLIPPED_TRIALS], clipped = sum[PROF_CLIPPED_TORSIONS];
     double clipped_fail = sum[PROF_LS_CLIPPED_TRIALS_FAIL], unclipped_fail = sum[PROF_LS_UNCLIPPED_TRIALS_FAIL];
     double nondescent = sum[PROF_CLIPPED_NONDESCENT], exh_nondescent = sum[PROF_LS_EXHAUSTED_WITH_NONDESCENT];
+    spdlog::info("[prof:{}] metric fallbacks {:.0f}, invalid local steps {:.0f}",
+                 label, sum[PROF_METRIC_FALLBACK], sum[PROF_INVALID_STEP]);
     spdlog::info("[prof:{}] torlib: clamped trials {:.0f} ({:.1f}% of trials), failed clamped {:.0f} ({:.1f}%) vs failed free {:.0f} ({:.1f}% of free trials), "
                  "exhausted line searches {:.0f} ({:.2f}% of bfgs steps), any-clamp bfgs steps {:.0f} with {:.0f} trials ({:.2f}/step vs {:.2f}/step in the others), "
                  "snaps {:.0f}, far {:.0f} ({:.1f}%), pinned torsions {:.0f}, pinned bfgs steps {:.0f} ({:.2f}% of steps) with {:.0f} trials ({:.2f}/step), outside torsions {:.0f}; "

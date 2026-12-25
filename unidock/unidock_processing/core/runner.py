@@ -95,6 +95,7 @@ class UnidockProtocolRunner(object):
         plugins: Optional[List[Plugin]] = None,
         cnn_ranking: Optional[str] = None,
         ff_minimize_mode: str | int = "internal",
+        refine_top_k: int = 32,
     ) -> None:
         """*plugins*: configured plugin instances for this run (``Plugin.from_config`` builds them from the YAML
         blocks), each taking the place of the registry's instance of the same name. The template and covalent
@@ -137,6 +138,10 @@ class UnidockProtocolRunner(object):
         self.mc_steps = mc_steps
         self.opt_steps = opt_steps
         self.refine_steps = refine_steps
+        if type(refine_top_k) is not int or not -1 <= refine_top_k <= 2**31 - 1:
+            raise ValueError("refine_top_k must be an integer from -1 to 2147483647 "
+                             "(-1 for all, 0 to skip refinement)")
+        self.refine_top_k = refine_top_k
         self.num_pose = num_pose
         self.rescore_pool = rescore_pool
         self.rmsd_limit = rmsd_limit
@@ -403,6 +408,12 @@ with open("{atom_info_json_path}", "w") as f:
         return False
 
     def run_unidock_protocol(self) -> str:
+        prepared = self._prepare_docking()
+        if prepared is not None:
+            self._dock_prepared(*prepared)
+
+    def _prepare_docking(self):
+        """Build CPU inputs. A screening worker may wait for its GPU after this step."""
         for plugin in self.plugins:
             plugin.configure(dict(vars(self)))
         for plugin in self.plugins:
@@ -521,6 +532,9 @@ with open("{atom_info_json_path}", "w") as f:
             for plugin in self.plugins:
                 plugin.annotate_ligand_dms(self.enriched_ligand_dms, offsets)
 
+        return unidock_ligand_topology_builder, raw_cnn
+
+    def _dock_prepared(self, unidock_ligand_topology_builder, raw_cnn):
         defer_ff = (self.ff_minimize_steps > 0 and self.cnn_rescore
                     and not self._constraint_docking() and not self._engine_order_keepers())
         if defer_ff:
@@ -617,7 +631,7 @@ with open("{atom_info_json_path}", "w") as f:
             keeps_engine_order=bool(self._engine_order_keepers()),
         )
 
-    def _run_cnn_rescore(self, source=None, output=None) -> None:
+    def _run_cnn_rescore(self, source=None, output=None, *, require_resident=False) -> None:
         """Reorder each ligand's poses with the selected gnina pose-CNN ranking (core.rescore.run_cnn_rescore); skipped under
         constraint docking and when a plugin keeps the engine order (a biased run)."""
         if self._constraint_docking():
@@ -635,6 +649,7 @@ with open("{atom_info_json_path}", "w") as f:
             source, self.enriched_ligand_dms, self.enriched_receptor_dms,
             keep=self.num_pose, gpu_device_id=self.gpu_device_id, pool_written=self._engine_num_pose(),
             ranking=self.cnn_ranking, out=output or self.docking_pose_sdf_file_name,
+            require_resident=require_resident,
         )
 
     def _produce_enriched_dms(
@@ -745,6 +760,7 @@ with open("{atom_info_json_path}", "w") as f:
             mc_steps=self.mc_steps,
             opt_steps=self.opt_steps,
             refine_steps=self.refine_steps,
+            refine_top_k=self.refine_top_k,
             rmsd_limit=self.rmsd_limit,
             num_pose=self._engine_num_pose(),
             rescore_pool=self.rescore_pool,

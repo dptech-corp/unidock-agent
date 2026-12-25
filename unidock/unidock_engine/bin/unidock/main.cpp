@@ -130,7 +130,13 @@ int main(int argc, char* argv[])
 
     // Every key, default, check and warning of the YAML: config/parse.cpp (plan step 5e)
     RunConfig run;
-    DockParam dock_param = parse_config(config, run);
+    DockParam dock_param;
+    try {
+        dock_param = parse_config(config, run);
+    } catch (const std::invalid_argument& e) {
+        spdlog::error("Invalid configuration: {}", e.what());
+        return 1;
+    }
     const int ncpu = dock_param.ncpu;
 #if USE_OPENMP
     omp_set_num_threads(ncpu);

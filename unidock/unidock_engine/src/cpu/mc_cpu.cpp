@@ -217,6 +217,7 @@ void mutate_pose_cpu(FlexPose* out_pose, const FlexTopo* flex_topo,
             flex_topo->range_inds[2 * i_tor + 1],
             rand_5 + 3) - out_pose->dihedrals[i_tor];
         apply_grad_update_dihe_cpu(out_pose, flex_topo, i_tor, a);
+        update_pose_center_cpu(out_pose, flex_topo->natom);
     }
 }
 

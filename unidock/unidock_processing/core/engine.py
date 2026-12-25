@@ -57,6 +57,7 @@ class EngineConfig:
     inputs: Dict[str, str] = field(default_factory=dict)
     working_dir: str = '.'
     gpu_device_id: int = 0
+    refine_top_k: int = 32
 
     def update(self, policy: Dict[str, Any]) -> None:
         """Apply a plugin search policy; every key must be a field of this configuration."""
@@ -134,6 +135,7 @@ def render_yaml(cfg: EngineConfig, extra_blocks: Optional[Dict[str, Dict[str, An
   mc_steps: {cfg.mc_steps}
   opt_steps: {cfg.opt_steps}
   refine_steps: {cfg.refine_steps}
+  refine_top_k: {cfg.refine_top_k}
   rmsd_limit: {cfg.rmsd_limit}
   num_pose: {cfg.num_pose}
   rescore_pool: {cfg.rescore_pool}
@@ -387,6 +389,7 @@ def run_engine_pybind11(cfg: EngineConfig, extra_blocks: Optional[Dict[str, Dict
         mc_steps=cfg.mc_steps,
         opt_steps=cfg.opt_steps,
         refine_steps=cfg.refine_steps,
+        refine_top_k=cfg.refine_top_k,
         num_pose=cfg.num_pose,
         rescore_pool=cfg.rescore_pool,
         rmsd_limit=cfg.rmsd_limit,

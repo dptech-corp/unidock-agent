@@ -163,7 +163,7 @@ void DockTask::select_search_candidates(){
     if (use_grid_now) run_rescore();
 #endif
     run_cluster();
-    if (dock_param.refine_steps > 0) run_refine();
+    if (dock_param.refinement_enabled()) run_refine();
     run_filter();
     run_place_h();
 }
@@ -263,12 +263,14 @@ void DockTask::run_rescore(){
  * @brief Remove duplicated poses by rmsd limit. Poses with lower energy is preferred.
  */
 void DockTask::run_cluster(){
-    // clustering according to rmsd_limit, num_pose. [ energy_range(not loaded)]
     spdlog::info("Clustering {} * {} = {} poses ...", nflex, dock_param.exhaustiveness, nflex * dock_param.exhaustiveness);
-    cluster_cu(clustered_pose_inds_cu, &npose_clustered, &clustered_pose_inds_list, flex_pose_list_cu, flex_topo_list_cu,
+    const int limit = grid_refinement_limit(dock_param, use_grid_now);
+    const int total = cluster_cu(clustered_pose_inds_cu, &npose_clustered, &clustered_pose_inds_list, flex_pose_list_cu, flex_topo_list_cu,
         aux_list_e_cu, aux_list_cluster_cu, aux_rmsd_ij_cu,
-        nflex, dock_param.exhaustiveness, dock_param.rmsd_limit);
-    spdlog::info("Clustering is done. {} poses are left.", npose_clustered);
+        nflex, dock_param.exhaustiveness, dock_param.rmsd_limit, limit);
+    spdlog::info("Clustering is done. {} poses are left.", total);
+    if (limit > 0)
+        spdlog::info("GRID refinement selected {} of {} poses (limit {} per ligand).", npose_clustered, total, limit);
 }
 
 
@@ -361,7 +363,7 @@ void DockTask::run_filter(){
 void DockTask::run_place_h(){
     if (!dock_param.angular_hbond) return;
     // task score / randomize: no search or refinement ran, the input hydrogens are kept
-    if (dock_param.mc_steps == 0 && dock_param.refine_steps == 0) return;
+    if (dock_param.mc_steps == 0 && !dock_param.refinement_enabled()) return;
     // constraint and position-bias runs keep the hydrogens of the template (SearchPolicy, config/parse.cpp)
     if (dock_param.policy.static_root || dock_param.policy.keep_template_hydrogens) return;
 

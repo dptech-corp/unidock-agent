@@ -9,7 +9,6 @@
 
 #include "score_ff_cpu.h"
 #include "score/gaff2.h"
-#include "myutils/matrix.h"
 #include <cstring>
 #include <cmath>
 
@@ -371,98 +370,8 @@ std::vector<FFAtomTerms> score_decomp_ff(const FlexPose* pose, const FFMinData& 
 
 void cal_grad_ff_cpu(const Real* aux_f, const FlexTopo& flex_topo,
                      const FlexPose* pose, FlexPoseGradient* out_g) {
-    Real tmp1[3], tmp2[3], tmp3[3], tmp5[3];
-    Real mat[9] = {0};
-
-    // Gradient on dihedrals (torque projection)
-    for (int i_tor = 0; i_tor < flex_topo.ntorsion; i_tor++) {
-        int begin = flex_topo.rotated_inds[i_tor * 2];
-        int end = flex_topo.rotated_inds[i_tor * 2 + 1];
-        int iat_from = flex_topo.axis_atoms[i_tor * 2];
-        int iat_to = flex_topo.axis_atoms[i_tor * 2 + 1];
-
-        tmp5[0] = tmp5[1] = tmp5[2] = 0.0;
-
-        for (int j = begin; j <= end; j++) {
-            int i_at = flex_topo.rotated_atoms[j];
-            // NOTE: Unlike Vina version, do NOT skip hydrogens for FF scoring
-
-            // Lever arm: atom position relative to rotation axis point
-            tmp1[0] = pose->coords[i_at*3]   - pose->coords[iat_to*3];
-            tmp1[1] = pose->coords[i_at*3+1] - pose->coords[iat_to*3+1];
-            tmp1[2] = pose->coords[i_at*3+2] - pose->coords[iat_to*3+2];
-
-            // Force on this atom
-            tmp2[0] = aux_f[i_at*3];
-            tmp2[1] = aux_f[i_at*3+1];
-            tmp2[2] = aux_f[i_at*3+2];
-
-            // Torque = lever x force
-            cross_cpu(tmp1, tmp2, tmp3);
-            tmp5[0] += tmp3[0];
-            tmp5[1] += tmp3[1];
-            tmp5[2] += tmp3[2];
-        }
-
-        // Axis direction
-        tmp3[0] = pose->coords[iat_to*3]   - pose->coords[iat_from*3];
-        tmp3[1] = pose->coords[iat_to*3+1] - pose->coords[iat_from*3+1];
-        tmp3[2] = pose->coords[iat_to*3+2] - pose->coords[iat_from*3+2];
-
-        // Project torque onto axis
-        Real axis_norm = norm_cpu(tmp3);
-        out_g->dihedrals_g[i_tor] = dot_cpu(tmp5, tmp3) / axis_norm;
-    }
-
-    // Center and orientation gradients
-    Real tmp4[3] = {0, 0, 0};
-    std::memset(mat, 0, sizeof(mat));
-
-    // Inverse rotation quaternion
-    Real q[4];
-    rotvec_to_quaternion(q, pose->rot_vec);
-    quaternion_conjugate(q);
-
-    for (int i_at = 0; i_at < flex_topo.natom; i_at++) {
-        // NOTE: Include ALL atoms (including H) for FF
-
-        // Relative position to center
-        tmp1[0] = pose->coords[i_at*3]   - pose->center[0];
-        tmp1[1] = pose->coords[i_at*3+1] - pose->center[1];
-        tmp1[2] = pose->coords[i_at*3+2] - pose->center[2];
-
-        // Rotate to reference frame
-        rotate_vec_by_quaternion(tmp1, q);
-
-        // Force
-        tmp2[0] = aux_f[i_at*3];
-        tmp2[1] = aux_f[i_at*3+1];
-        tmp2[2] = aux_f[i_at*3+2];
-
-        // Sum center gradient (= sum of forces)
-        tmp4[0] += tmp2[0];
-        tmp4[1] += tmp2[1];
-        tmp4[2] += tmp2[2];
-
-        // Accumulate outer product for orientation gradient
-        Real mat_tmp[9];
-        outer_product(tmp2, tmp1, mat_tmp);
-        for (int k = 0; k < 9; k++) mat[k] += mat_tmp[k];
-    }
-
-    // Write center gradient
-    if (!g_cpu_constants.FLAG_CONSTRAINT_DOCK) {
-        out_g->center_g[0] = tmp4[0];
-        out_g->center_g[1] = tmp4[1];
-        out_g->center_g[2] = tmp4[2];
-
-        // Orientation gradient
-        for (int i = 0; i < 3; i++) {
-            Real dR_dv[9];
-            cal_grad_of_rot_over_vec(dR_dv, pose->rot_vec, i);
-            out_g->orientation_g[i] = frobenius_product(mat, dR_dv);
-        }
-    }
+    // Vina and internal FF use the same incremental pose update and all-atom projection.
+    cal_grad_cpu(aux_f, flex_topo, pose, out_g);
 }
 
 

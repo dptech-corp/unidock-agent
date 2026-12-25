@@ -60,6 +60,7 @@ struct PipelineArgs {
     std::string bias = "no";
     Real bias_k = 0.0;
     int gpu_device_id = 0;
+    int refine_top_k = DockParam::default_refine_top_k;
 };
 
 /// The DockParam of the pipeline arguments (the box, the search settings, the pipeline's search_mode presets,

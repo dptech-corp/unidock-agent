@@ -1,13 +1,15 @@
 # Installation guide
 
 For prebuilt CPU and CUDA 12.8 packages, see the [Conda release commands](../README.md#conda-release-linux-x86-64).
-The CUDA release also targets sm_75 and sm_120 (RTX 50 series).
+The CUDA release also targets sm_75 and sm_120 (RTX 50 series). The GPU Conda recipe in
+this checkout installs CUDA molgrid 0.5.5 and Open Babel 3.1 for both GPU selectors.
+CPU packages use the torch gridder.
 
 This guide builds unidock-agent from source in a conda environment and checks the result. The short
 version is README "Installation" (steps 1–4) or `scripts/install.sh`; this page adds the choices behind each step, the
 checks that prove the install works, and the known failure modes.
 
-Contents: 1. Requirements · 2. Quick install · 3. Step by step · 4. Optional: libmolgrid · 5. Verify the install ·
+Contents: 1. Requirements · 2. Quick install · 3. Step by step · 4. Optional libmolgrid source build · 5. Verify the install ·
 6. Receptor preparation without fepfixer · 7. Machines with little disk or a shared GPU · 8. Troubleshooting
 
 ## 1. Requirements
@@ -108,10 +110,12 @@ unidock2 docking --help
 The version of `unidock_processing` comes from git (setuptools-scm). A tree without git metadata installs as `0.0.0`.
 The optional `ud2align` bias plugin is a separate package and is not included in this repository.
 
-## 4. Optional: libmolgrid for `--cnn_rescore` (GPU only)
+## 4. Optional libmolgrid source build
 
-`--cnn_rescore` works without it: the density grids are then painted by the torch gridder. libmolgrid adds a CUDA
-gridder for the same stage.
+The GPU Conda package and the RTX 4090 installer already include molgrid.
+The general `--profile gpu` source installer supports older drivers and uses torch for gridding
+until you install molgrid. Use the following commands in that separate source environment
+if the prebuilt kernels are incompatible with your driver.
 
 ```sh
 conda install -n unidock-agent -c "$UD2_CHANNEL" -c conda-forge --no-repodata-use-zst \
@@ -121,9 +125,7 @@ conda deactivate && conda activate unidock-agent    # the compilers' activation 
 bash scripts/build_molgrid.sh                       # downloads the 36 MB source archive from GitHub
 ```
 
-- For the RTX 4090 profile, the [installer](../README.md#rtx-4090-installation-for-docking-with-cnn-rescoring)
-  installs the tested CUDA build of `molgrid` with OpenBabel 3.1. For older drivers, use the source build above.
-  The tested conda-forge build holds GPU machine code for sm_52 only plus PTX
+- The tested conda-forge build holds GPU machine code for sm_52 only plus PTX
   (ISA 8.5). On a driver older than CUDA 12.5/12.6 the PTX cannot be compiled, and `--cnn_rescore` stops with
   `the provided PTX was compiled with an unsupported toolchain`. `scripts/build_molgrid.sh` builds the same upstream
   source (v0.5.5, with conda-forge's two patches in `scripts/molgrid/`) with machine code for every card in
@@ -154,14 +156,21 @@ unidock2 docking --help >/dev/null
 ```
 
 For a GPU engine, `strings "$(command -v ud2)" | grep -q libcuda` should succeed. For a CPU engine it should find
-nothing. If libmolgrid was built in section 4:
+nothing. To check molgrid in a GPU environment, run a single pose through the five CNN models:
 
 ```sh
-python -I -c "import molgrid"
-cuobjdump -lelf "$CONDA_PREFIX/lib/libmolgrid.so" | grep -o 'sm_[0-9]*' | sort -u
+python -I - <<'PY'
+from unidock_processing.cnn_rescore.rescore import Scorer
+scorer = Scorer("cuda:0", gridder="auto")
+assert scorer.gridder_name == "molgrid", scorer.gridder_name
+score = scorer.score([(2., 0., 0.)], [2], [([(0., 0., 0.)], [2])]).item()
+assert 0 <= score <= 1, score
+print(scorer.gridder_name, score)
+PY
 ```
 
-The second command should list the architectures requested through `MOLGRID_ARCHS`.
+For a source build from section 4, `cuobjdump -lelf "$CONDA_PREFIX/lib/libmolgrid.so"` should
+also list the architectures requested through `MOLGRID_ARCHS`.
 
 ### 5.2 Python tests
 
@@ -270,7 +279,7 @@ export OPENMM_PLUGIN_DIR="$CPU_PLUGINS"
 | `unidock_processing` has version `0.0.0` | The source tree has no git metadata. This is the configured fallback version and does not change runtime behaviour. |
 | `mkdtemp` or temporary-directory error | `Preprocessing.temp_dir_name` or `$TMPDIR` does not exist; create it first. |
 | CNN rescoring raises `getpwuid(): uid not found` in a container | The CNN socket lookup uses the current username. Give the container user a passwd entry or set `USER` to its username. |
-| `--cnn_rescore` reports unsupported PTX | A conda-forge molgrid build is being used with an older driver. Remove that package and build with `scripts/build_molgrid.sh`, or set `UD2_CNN_GRIDDER=torch`. |
+| `--cnn_rescore` reports unsupported PTX | Set `UD2_CNN_GRIDDER=torch` or use a separate source environment and follow section 4. Removing molgrid can also remove the GPU Conda package that requires it. |
 | `import molgrid` fails after installing OpenBabel 3.2 | Use OpenBabel 3.1 for molgrid 0.5.5. |
 | `no kernel image is available` | The GPU architecture is not in the engine or libmolgrid build. Rebuild for that architecture where supported. |
 | libmolgrid download is slow or unavailable | Download `v0.5.5.zip` separately and pass its path through `MOLGRID_ZIP`; the build script verifies its sha256. |

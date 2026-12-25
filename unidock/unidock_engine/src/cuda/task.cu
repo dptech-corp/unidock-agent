@@ -278,7 +278,7 @@ void DockTask::alloc_device(){
 
     //----- flex_param_list_cu -----
     // Device layout per ligand (all ints, packed into flex_param_list_int_cu):
-    //   atom_types[natom] | intra_start[natom+1] | intra_nbr[npair_intra*2] | pairs_intra[npair_intra*2]
+    //   atom_types[natom] | intra_start[natom+1] | intra_nbr[max(2*npair,1)] | intra_screen or pairs_intra[2*npair]
     //   | h_start[natom+1] | h_indices[max(total_h,1)] | antecedent[natom] | donor_rotatable[natom]
     // r1 + r2 is derived from atom types on device (g_vdw_radii) and the inter pair list is
     // not uploaded: the kernel loops over every receptor atom per ligand atom.
@@ -363,8 +363,14 @@ void DockTask::alloc_device(){
         param_int.put(fp.intra_nbr, csr_nbr[i].data(), csr_nbr[i].size() * sizeof(int));
         p_int_cu += csr_nbr[i].size();
 
-        fp.pairs_intra = p_int_cu;
-        if (!m.intra_pairs.empty()){
+        // The compact pair list and the packed screening CSR are mutually exclusive.
+        // Both use two words per pair. Keep the plain CSR for analytic and small launches.
+        if (fp.npair_intra > 0 && fp.npair_intra <= INTRA_CSR_MAX_PAIRS && m.natom - 1 <= intra_screen::MAX_INDEX){
+            fp.intra_screen = p_int_cu;
+            intra_screen::pack(param_int.host.data() + (p_int_cu - param_int.dev), m.natom,
+                               csr_start[i].data(), csr_nbr[i].data(), m.vina_types.data(), type_props);
+        } else if (fp.npair_intra > INTRA_CSR_MAX_PAIRS){
+            fp.pairs_intra = p_int_cu;
             std::vector<int> rr_pairs;
             reorder_pairs_round_robin(m.intra_pairs.data(), m.intra_pairs.size() / 2, m.natom, rr_pairs);
             param_int.put(fp.pairs_intra, rr_pairs.data(), rr_pairs.size() * sizeof(int));

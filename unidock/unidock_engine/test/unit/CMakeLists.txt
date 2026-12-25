@@ -11,6 +11,7 @@ set(common_sources
         ext/test_bias_term.cpp
         ext/test_ring_bias.cpp
         config/test_parse.cpp
+        cluster/test_refine_selection.cpp
         format/test_sdf_writer.cpp
         geometry/test_quaternion.cpp
         geometry/test_rotation.cpp
@@ -30,6 +31,10 @@ set(common_sources
 if(USE_CUDA)
     set(backend_sources
             cuda/test_bfgs.cpp
+            cuda/pose_step.cu
+            cuda/metric_probe.cu
+            cuda/screening_probe.cu
+            cuda/test_dof_metric.cpp
             cuda/test_cu_common.cpp
             cuda/test_score_gpu_vs_cpu.cpp
             cuda/test_grid_maps.cpp

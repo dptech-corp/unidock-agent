@@ -16,7 +16,7 @@ Uni-Dock2 has three layers:
 | feature | where it lives | install |
 |---|---|---|
 | free docking, re-docking, screening, score-only | engine + core | `unidock-agent` |
-| CNN rescoring (`--cnn_rescore`) | core | included: `pytorch` in every build, with the torch gridder (same scores, slower). A docking run starts the stage on CUDA; on the CPU it needs a resident scorer started with `--device cpu`. libmolgrid's CUDA gridder is optional (`scripts/build_molgrid.sh`, README step 4); the `unidock-agent` conda package depends on neither `molgrid` nor `openbabel`. |
+| CNN rescoring (`--cnn_rescore`) | core | Every build includes PyTorch. The GPU Conda recipe also installs CUDA molgrid 0.5.5 and Open Babel 3.1. A docking run starts the stage on CUDA. For CPU scoring, start a resident scorer with `--device cpu`. |
 | energy decomposition (`--decomp`) | engine | included |
 | torsion-library sampling ranges | engine + core | included |
 | receptor preparation from a PDB | core | included fallback: MDAnalysis + PDBFixer + AmberTools `tleap`. `fepfixer` is used instead when it is on PATH; it is not a declared dependency. |
@@ -54,7 +54,7 @@ links `ud2` into `$PREFIX/bin`.
 |---|---|
 | `screen` (default) | the full search: Monte Carlo + local optimisation, clustering, the pose pass, output |
 | `score` | scores the input pose only (exhaustiveness 1, no search, 1 pose) |
-| `optimize` | local optimisation of the input pose (`refine_steps` only) |
+| `optimize` | local optimisation of the input pose when final BFGS is enabled |
 | `mc` | Monte Carlo without local optimisation, with clustering |
 | `randomize` | random starting poses only, no clustering |
 
@@ -76,6 +76,7 @@ Every mode except `free` overwrites `exhaustiveness` and `mc_steps` from the YAM
 | `seed`, `exhaustiveness`, `randomize`, `mc_steps` | Monte Carlo search |
 | `opt_steps` | local-optimisation steps per Monte Carlo step; -1 = the per-ligand heuristic (default) |
 | `refine_steps` | local refinement after the search (default 5) |
+| `refine_top_k` | Set `0` to skip final BFGS or `-1` to refine every cluster representative. A positive limit (default 32) applies to CUDA grid search and selects the lowest analytic search energies per ligand, expanding to at least `max(num_pose, rescore_pool)`. Setting `refine_steps: 0` always disables final BFGS. |
 | `rmsd_limit`, `energy_range`, `num_pose` | clustering and the output window |
 | `rescore_pool` | how many clustered poses the pose pass re-ranks before writing `num_pose` (default 10) |
 | `tor_lib` | restrict torsion sampling to the torsion-library ranges (`ud2_torsion_ranges`) |
@@ -188,6 +189,7 @@ A Vina-form function with these terms: `gauss1`, `gauss2`, `repulsion`, `hydroph
 | `-cf` | | the YAML file |
 | `--decomp` | | energy decomposition |
 | `--cnn_rescore` | `Settings: cnn_rescore` | CNN rescoring stage |
+| `--refine_top_k N` | `Advanced: refine_top_k` | CUDA grid refinement limit per ligand (default 32, 0 skips final BFGS, -1 refines all) |
 | `--ff_minimize_steps N` | | FF minimisation steps (default 0 = off) |
 
 YAML-only settings:

@@ -5,6 +5,7 @@ Advanced:
   mc_steps: 20
   opt_steps: -1
   refine_steps: 3
+  refine_top_k: 32
   rmsd_limit: 2.0
   num_pose: 10
   rescore_pool: 10

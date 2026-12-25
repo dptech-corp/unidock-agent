@@ -13,18 +13,16 @@ docking run starts by itself runs on `cuda:<gpu_device_id>`, so it needs a CUDA 
 used only by a `rescore.py` that you start yourself with `--device cpu`, either on a docked SDF or as a resident scorer
 (below), which docking runs then use. `torch` comes with `unidock-agent` (the conda package depends
 on `pytorch` in every build; the CPU package pins the CPU build).
-`molgrid` is optional: `scripts/build_molgrid.sh` (README, step 4) builds libmolgrid 0.5.5 with GPU machine code for
-sm_70/75/80/86/89/90, which runs on any CUDA 12 driver. The `unidock-agent` conda package does not depend on `molgrid`.
-conda-forge's build of it holds machine code for sm_52 only plus PTX (ISA 8.5): on a driver older than CUDA
-12.5/12.6 its kernel fails with `the provided PTX was compiled with an unsupported toolchain`, and because the default
-`auto` gridder uses molgrid whenever it imports, the stage stops; set `UD2_CNN_GRIDDER=torch` there. molgrid 0.5.5 links
-openbabel 3.1's library without bounding the version, so with openbabel 3.2 `import molgrid` fails and the stage falls
-back to the torch gridder with a logged warning. The atom typing comes from our DMS
-tables; the density grids come from libmolgrid's CUDA GridMaker when `molgrid` imports in that interpreter, otherwise
-(CPU builds, macOS) from the torch gridder in `cnn_rescore/grid.py`, which paints the same grids (agreement 1e-5).
-`UD2_CNN_GRIDDER=torch` (or `--gridder`) forces the torch path. The
-stage does no OpenBabel typing (molgrid only links its library). It runs outside the main process so that torch and the networks are loaded once per
-server rather than once per docking run. Default off.
+
+The GPU Conda recipe installs CUDA molgrid 0.5.5 and Open Babel 3.1 automatically.
+Open Babel supplies a shared library required by molgrid. Atom types still come from the DMS tables.
+On CUDA, the default `auto` setting selects molgrid when it imports and falls back to torch if the
+import fails. CPU scoring uses the torch gridder.
+
+An older driver can load molgrid but fail when the first kernel runs. For an unsupported PTX error,
+set `UD2_CNN_GRIDDER=torch` before starting the scorer or follow the
+[source build instructions](installation.md#4-optional-libmolgrid-source-build)
+in a separate environment. To check the CUDA path, use the [single-pose test](installation.md#51-packages-and-start-up).
 
 Two ways to run it:
 - **Resident scorer (recommended when docking many ligands or many runs):** start once,
@@ -38,6 +36,49 @@ Two ways to run it:
 
 Precision: fp16 autocast by default. `--precision fp32` on the server, or `UD2_CNN_PRECISION=fp32` for the per-run process, restores the
 reference numbers.
+
+### Repeated batches on multiple GPUs
+
+Run one resident scorer per GPU. Each server handles one request at a time, so give every
+worker its own Unix socket. The following example starts the first server from the repository root.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+export UD2_CNN_SOCKET="${TMPDIR:-/tmp}/ud2_cnn_${USER}_gpu0.sock"
+python unidock/unidock_processing/cnn_rescore/rescore.py --serve "$UD2_CNN_SOCKET" --device cuda:0
+```
+
+Wait for the server to report that the models are loaded. In a second shell, repeat the two
+`export` commands and run the docking batches with `Hardware.gpu_device_id` set to `0`.
+For a second worker, change the visible GPU to `1` and the socket suffix to `gpu1.sock`
+in both shells. Each process sees only one GPU, so its local device index stays `0`.
+The docking log reports `CNN rescoring via server` when the worker uses the resident models.
+
+### Overlap screening batches on one GPU
+
+With a resident server from this checkout running as above, use one command per visible GPU.
+
+```bash
+unidock2 screen_batches --retry-pool 48 batch01.yaml batch02.yaml batch03.yaml
+```
+
+Each docking YAML needs a prepared receptor DMS, one ligand SDF with unique nonempty titles,
+and its own output SDF. Set `task: screen`, `search_mode: free`, `cnn_rescore: true`,
+`cnn_ranking: raw`, `num_pose: 1`, `ff_minimize_steps: 0` and local `gpu_device_id: 0`.
+Leave docking plugins disabled. Two CPU processes prepare batches and take turns using
+the GPU. Allow CPU capacity for both processes during startup.
+
+The raw CNN checks grid coverage before inference. If any pose exceeds the grid,
+the worker redocks just the affected ligands together, using their original SDF input
+order, seed and clustering cutoff. It requests 48 poses per affected ligand by default.
+The retry pool must exceed `rescore_pool`. The worker replaces each affected pool
+with the first `rescore_pool` fitting poses in engine index order. Unaffected
+poses stay in place. The CNN scores the complete batch once, preserving FP16 batch order.
+
+Each job publishes its output atomically after verifying one raw-CNN winner per input.
+A missing winner, insufficient replacements or a lost server stops the job and leaves
+its previous output intact. Other jobs already in progress may finish independently.
+The regular `unidock2 docking` command retains its existing failure behavior.
 
 ## What it does
 
@@ -64,11 +105,17 @@ For a free-docking screen that should save the highest raw CNN score per ligand,
 
 ```yaml
 Advanced:
+  refine_top_k: 32
   num_pose: 1
   rescore_pool: 10
 Settings:
   cnn_rescore: true
 ```
+
+With this configuration, CUDA grid docking refines up to 32 representatives
+per ligand selected by lowest analytic search energy. After filtering and pose scoring, the runner sends
+up to ten candidates to the CNN and writes the top one. A positive `refine_top_k` expands to cover larger
+requested pools.
 
 The scorer reads the engine's temporary batch SDFs, ranks candidates by the ensemble output before rounding
 and writes up to `num_pose` records per ligand to the final SDF. Exact ties retain engine file order.

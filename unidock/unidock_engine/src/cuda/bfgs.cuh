@@ -14,6 +14,17 @@
 #include "myutils/matrix.h"
 
 namespace cg = cooperative_groups;
+#include "dof_metric.cuh"
+
+#ifndef UD2_MC_BOX_BACKTRACK
+#define UD2_MC_BOX_BACKTRACK 0
+#endif
+#ifndef UD2_MC_KEPT_ALPHA
+#define UD2_MC_KEPT_ALPHA 0
+#endif
+#ifndef UD2_MC_SKIP_RESET_UPDATE
+#define UD2_MC_SKIP_RESET_UPDATE 0
+#endif
 
 // Receptor walk in cal_e_f_warp: atoms are tested in groups of this many steps, their
 // coordinates loaded one group ahead.
@@ -115,10 +126,7 @@ __device__ __forceinline__ void cal_grad_warp(const Tile& tile,
                                                const Real* aux_f, const FlexTopo& flex_topo,
                                                const FlexPose* pose, Real* out_g
 ){
-    Real tmp1[3] = {0}, tmp2[3] = {0}, tmp3[3] = {0}, tmp4[3] = {0}, tmp5[3] = {0};
-    Real mat_tmp[9] = {0.};
-    Real mat[9] = {0.};
-    int i_at = 0;
+    Real tmp1[3], tmp2[3], tmp3[3], tmp5[3];
 
     // each thread for a torsion. Cal gradient on dihedral
     for (int i_tor = tile.thread_rank(); i_tor < flex_topo.ntorsion; i_tor += tile.num_threads()){
@@ -130,7 +138,7 @@ __device__ __forceinline__ void cal_grad_warp(const Tile& tile,
         tmp5[0] = tmp5[1] = tmp5[2] = 0.;
 
         for (int j = begin; j < end + 1; j++){
-            i_at = flex_topo.rotated_atoms[j];
+            const int i_at = flex_topo.rotated_atoms[j];
             // H atoms are NOT skipped: the angular HBond term (and intra pairs) put forces
             // on H atoms that must propagate through the torsion gradient (matches cal_grad_cpu).
             // compute the lever arm vector, "to" atom is the origin of this fragment
@@ -164,84 +172,20 @@ __device__ __forceinline__ void cal_grad_warp(const Tile& tile,
     }
     tile.sync();
 
-    // Derivative on center
-    tmp5[0] = tmp5[1] = tmp5[2] = 0.;
+    if (FLAG_CONSTRAINT_DOCK) return;
 
-    // cal inverse of this rotation (namely last orientation_g;
-    Real q[4] = {0.};
-    rotvec_to_quaternion(q, pose->rot_vec);
-    quaternion_conjugate(q);
-
-    for (i_at = tile.thread_rank(); i_at < flex_topo.natom; i_at += tile.num_threads()){
-        // H atoms included so their forces reach the translation / rotation gradients (matches cal_grad_cpu)
-        // compute the coord of atom relative to rotation center
-        tmp1[0] = pose->coords[i_at * 3] - pose->center[0];
-        tmp1[1] = pose->coords[i_at * 3 + 1] - pose->center[1];
-        tmp1[2] = pose->coords[i_at * 3 + 2] - pose->center[2];
-
-
-        // rotate tmp1 to get real rotation coord
-        rotate_vec_by_quaternion(tmp1, q);
-        // DPrint("Last coord %d: %f, %f, %f\n", i_at, tmp1[0], tmp1[1], tmp1[2]);
-
-
-        // take grad over pos of each atom
-        tmp2[0] = aux_f[i_at * 3];
-        tmp2[1] = aux_f[i_at * 3 + 1];
-        tmp2[2] = aux_f[i_at * 3 + 2];
-
-        tmp4[0] += tmp2[0]; // sum the grad on position
-        tmp4[1] += tmp2[1];
-        tmp4[2] += tmp2[2];
-
-        // compute (\bar f) \outer (\bar x)
-        outer_product(tmp2, tmp1, mat_tmp);
-        for (int j = 0; j < 9; ++j){
-            mat[j] += mat_tmp[j];
-        }
+    // Include hydrogen gradients from angular hydrogen bonds and internal FF scoring.
+    Real translation[3] = {}, rotation[3] = {};
+    for (int i = tile.thread_rank(); i < flex_topo.natom; i += tile.num_threads()){
+        accumulate_rigid_gradient(pose->coords + 3*i, pose->center, aux_f + 3*i, translation, rotation);
     }
-    tile.sync();
-    // gradient over position
-    tmp4[0] = cg::reduce(cg_tile(tile), tmp4[0], cg::plus<Real>());
-    tmp4[1] = cg::reduce(cg_tile(tile), tmp4[1], cg::plus<Real>());
-    tmp4[2] = cg::reduce(cg_tile(tile), tmp4[2], cg::plus<Real>());
-    // (\bar f) \outer (\bar x)
-    mat[0] = cg::reduce(cg_tile(tile), mat[0], cg::plus<Real>());
-    mat[1] = cg::reduce(cg_tile(tile), mat[1], cg::plus<Real>());
-    mat[2] = cg::reduce(cg_tile(tile), mat[2], cg::plus<Real>());
-    mat[3] = cg::reduce(cg_tile(tile), mat[3], cg::plus<Real>());
-    mat[4] = cg::reduce(cg_tile(tile), mat[4], cg::plus<Real>());
-    mat[5] = cg::reduce(cg_tile(tile), mat[5], cg::plus<Real>());
-    mat[6] = cg::reduce(cg_tile(tile), mat[6], cg::plus<Real>());
-    mat[7] = cg::reduce(cg_tile(tile), mat[7], cg::plus<Real>());
-    mat[8] = cg::reduce(cg_tile(tile), mat[8], cg::plus<Real>());
-    tile.sync();
-
-
-    // write gradient of center
-    if ((!FLAG_CONSTRAINT_DOCK) and (tile.thread_rank() == 0)){
-        out_g[0] = tmp4[0];
-        out_g[STRIDE_G] = tmp4[1];
-        out_g[2 * STRIDE_G] = tmp4[2];
-        DPrint("Total force: %f, %f, %f\n", tmp4[0], tmp4[1], tmp4[2]);
-        // DPrint("mat: \n%f, %f, %f\n%f, %f, %f\n%f, %f, %f\n",
-            // mat[0], mat[1], mat[2], mat[3], mat[4], mat[5], mat[6], mat[7], mat[8]);
-
-        // gradient of rotation over vector
-        // DPrint("pose.orientation (rotvec in real): %f, %f, %f\n", pose->rot_vec[0], pose->rot_vec[1], pose->rot_vec[2]);
-        for (int i = 0; i < 3; ++i){
-            Real dR_dv[9] = {0.};
-            cal_grad_of_rot_over_vec(dR_dv, pose->rot_vec, i);
-            // DPrint("dR/dv_%d: \n%f, %f, %f\n%f, %f, %f\n%f, %f, %f\n", i,
-            //     dR_dv[0], dR_dv[1], dR_dv[2], dR_dv[3], dR_dv[4], dR_dv[5], dR_dv[6], dR_dv[7], dR_dv[8]);
-
-            // Mirzaei, H., Beglov, D., Paschalidis, I. C., Vajda, S., Vakili, P., & Kozakov, D. (2012).
-            // Rigid body energy minimization on manifolds for molecular docking. Journal of Chemical
-            // Theory and Computation, 8(11), 4374–4380. https://doi.org/10.1021/ct300272j
-            out_g[(3 + i) * STRIDE_G] = frobenius_product(mat, dR_dv);
+    for (int k = 0; k < 3; ++k){
+        const Real dt = cg::reduce(cg_tile(tile), translation[k], cg::plus<Real>());
+        const Real dr = cg::reduce(cg_tile(tile), rotation[k], cg::plus<Real>());
+        if (tile.thread_rank() == 0){
+            out_g[k * STRIDE_G] = dt;
+            out_g[(3 + k) * STRIDE_G] = dr;
         }
-        DPrint("orientation_g: %f, %f, %f\n", out_g[3 * STRIDE_G], out_g[4 * STRIDE_G], out_g[5 * STRIDE_G]);
-
     }
     tile.sync();
 }
@@ -1008,34 +952,30 @@ __device__ __forceinline__ Real cal_e_f_warp(const Tile& tile,
     //    hundreds of times while their neighbors idled. Forces of both atoms go to s_force.
     // Small ligands: the per-lane neighbor walk over the symmetric CSR list is cheaper
     // (dense enough, no atomics). Large / imbalanced ones use the compacted pair list.
-    constexpr int INTRA_COMPACT_MIN_PAIRS = 4096;
-    if (flex_param.npair_intra <= INTRA_COMPACT_MIN_PAIRS){
+    if (flex_param.npair_intra <= INTRA_CSR_MAX_PAIRS){
         for (int i1 = tile.thread_rank(); i1 < natom; i1 += tile.num_threads()){
             const int t1 = flex_param.atom_types[i1];
             const Real x1 = pose->coords[i1 * 3], y1 = pose->coords[i1 * 3 + 1], z1 = pose->coords[i1 * 3 + 2];
             const Real r1 = s_vdw[t1];
             Real fx = 0., fy = 0., fz = 0.;
-            if constexpr (PREFETCH){
-                // Software-pipelined walk: the coordinates and type of neighbour k+1 and the index of k+2
-                // are loaded before pair k is scored, so their latency overlaps the pair math instead of
-                // heading the next pair's dependent chain. Loads beyond the CSR row are predicated off
-                // (the fallback index is a valid atom whose data is never scored); the body exists once.
-                // The list pointer is read unconditionally here: read inside the predicated loads, it was
-                // re-fetched from flex_param on every iteration, a dependent load ahead of the index load.
-                const int* const nbr = flex_param.intra_nbr;
+            if (PREFETCH && flex_param.intra_screen){
+                // Fetch coordinates one edge ahead and packed neighbor data two edges ahead.
+                // At the end of the row repeat the last valid load without scoring it again.
+                const int* const nbr = flex_param.intra_screen;
                 const int k_end = flex_param.intra_start[i1 + 1];
                 int k = flex_param.intra_start[i1];
-                int i2 = k < k_end ? nbr[k] : i1;
-                int i2_next = k + 1 < k_end ? nbr[k + 1] : i2;
+                if (k == k_end) continue;
+                int word = nbr[k];
+                int next = k + 1 < k_end ? nbr[k + 1] : word;
+                int i2 = word >> intra_screen::INDEX_SHIFT;
                 Real x2 = pose->coords[i2 * 3], y2 = pose->coords[i2 * 3 + 1], z2 = pose->coords[i2 * 3 + 2];
-                int t2 = flex_param.atom_types[i2];
 #pragma unroll 1
                 for (; k < k_end; k++){
-                    const int i2_after = k + 2 < k_end ? nbr[k + 2] : i2_next;
+                    const int after = k + 2 < k_end ? nbr[k + 2] : next;
+                    const int i2_next = next >> intra_screen::INDEX_SHIFT;
                     const Real x2_next = pose->coords[i2_next * 3];
                     const Real y2_next = pose->coords[i2_next * 3 + 1];
                     const Real z2_next = pose->coords[i2_next * 3 + 2];
-                    const int t2_next = flex_param.atom_types[i2_next];
                     const Real r_vec_x = x2 - x1;
                     const Real r_vec_y = y2 - y1;
                     const Real r_vec_z = z2 - z1;
@@ -1043,7 +983,9 @@ __device__ __forceinline__ Real cal_e_f_warp(const Tile& tile,
                     if (!(rr >= r2_cutoff)){  // same NaN behaviour as the former `if (rr >= r2_cutoff) continue;`
                         Real r = sqrtf(rr);
                         Real f_div_r = 0;
-                        Real e_tmp = Score.eval_ef(r - (r1 + s_vdw[t2]), t1, t2, &f_div_r, atp);
+                        const int t2 = word & intra_screen::TYPE_MASK;
+                        Real e_tmp = Score.eval_ef_pair(r - (r1 + s_vdw[t2]), word & intra_screen::HYDROGEN,
+                                                       word & intra_screen::HYDROPHOBIC, word & intra_screen::HBOND, &f_div_r);
                         e_tmp *= w_intra; f_div_r *= w_intra;
                         curl_warp(e_tmp, f_div_r, v_cap);
                         if (i1 < i2) energy += e_tmp;  // each pair is visited from both ends; count once
@@ -1053,7 +995,7 @@ __device__ __forceinline__ Real cal_e_f_warp(const Tile& tile,
                         fy -= f_div_r * r_vec_y;
                         fz -= f_div_r * r_vec_z;
                     }
-                    i2 = i2_next; i2_next = i2_after; t2 = t2_next;
+                    i2 = i2_next; word = next; next = after;
                     x2 = x2_next; y2 = y2_next; z2 = z2_next;
                 }
             } else {
@@ -1248,6 +1190,8 @@ __device__ __forceinline__ Real g_dot_product_warp(const Tile& tile,
 }
 
 
+#include "dof_metric_coupled.cuh"
+
 // TORLIB (here and below): the kernel variant for launches with torsion-library ranges (TORLIB = true: wrap-aware range
 // clamp, active set and bent line-search step); false compiles to the code without them.
 template<bool TORLIB = false, class Tile>
@@ -1435,12 +1379,18 @@ __device__ __forceinline__ Real clip_torsion_step(Real step, Real lim){
  * @param scratch ntorsion Reals, STRIDE_G apart, free for this call (a DOF vector slot of the BFGS state)
  * @param lim TORLIB only: nullptr, or per-torsion limits of the increment (a DOF vector, torsion components read),
  * applied by clip_torsion_step
+ * @param reset_on_lane0 Optional lane-local flag, overwritten on each trial.
+ * Only lane 0 reports whether an axis actually took the midpoint branch.
+ * @return False for an infeasible CHECK_BOX trial. The caller must discard
+ * the entire working pose, including the already applied torsion increments.
  */
-template<bool TORLIB = false, bool RECENTER_RIGID = false, class Tile>
-__device__ __forceinline__ void apply_grad_update_pose_warp(const Tile& tile,
+template<bool TORLIB = false, bool RECENTER_RIGID = false, bool CHECK_BOX = false, class Tile>
+__device__ __forceinline__ bool apply_grad_update_pose_warp(const Tile& tile,
                                                             FlexPose* out_x, const Real* g,
                                                             const FlexTopo& flex_topo,
-                                                            Real alpha, Real* scratch, const Real* lim = nullptr){
+                                                            Real alpha, Real* scratch, const Real* lim = nullptr,
+                                                            bool* reset_on_lane0 = nullptr){
+    if (reset_on_lane0) *reset_on_lane0 = false;
     // -------------- torsion increment --------------
     // apply_grad_update_dihe_warp for torsions 0 .. ntorsion - 1 in turn, then the center update it does after the last
     // one, regrouped: the clamped new dihedral of a torsion depends only on its own value and increment, so the lanes
@@ -1497,20 +1447,36 @@ __device__ __forceinline__ void apply_grad_update_pose_warp(const Tile& tile,
         tmp1[0] = out_x->center[0];
         tmp1[1] = out_x->center[1];
         tmp1[2] = out_x->center[2];
+        tile.sync();  // all lanes need the old pivot before lane 0 updates it
+
+        // Rotation leaves this centroid unchanged. Check the actual post-torsion
+        // pivot plus translation, including the shift of a large mobile branch.
+        if constexpr (CHECK_BOX){
+            const Real x = tmp1[0] + alpha * g[0];
+            const Real y = tmp1[1] + alpha * g[STRIDE_G];
+            const Real z = tmp1[2] + alpha * g[2 * STRIDE_G];
+            const bool inside = x >= BOX_X_LO && x <= BOX_X_HI && y >= BOX_Y_LO &&
+                                y <= BOX_Y_HI && z >= BOX_Z_LO && z <= BOX_Z_HI;
+            if (!cg_tile(tile).all(inside)) return false;
+            if (tile.thread_rank() == 0){
+                out_x->center[0] = x;
+                out_x->center[1] = y;
+                out_x->center[2] = z;
+            }
+        } else if (tile.thread_rank() == 0){
+            out_x->center[0] = clamp_to_center(tmp1[0] + alpha * g[0], BOX_X_HI, BOX_X_LO, reset_on_lane0);
+            out_x->center[1] = clamp_to_center(tmp1[1] + alpha * g[STRIDE_G], BOX_Y_HI, BOX_Y_LO, reset_on_lane0);
+            out_x->center[2] = clamp_to_center(tmp1[2] + alpha * g[2 * STRIDE_G], BOX_Z_HI, BOX_Z_LO, reset_on_lane0);
+        }
 
         if (tile.thread_rank() == 0){
-            // then update center
-            out_x->center[0] = clamp_to_center(tmp1[0] + alpha * g[0], BOX_X_HI, BOX_X_LO);
-            out_x->center[1] = clamp_to_center(tmp1[1] + alpha * g[STRIDE_G], BOX_Y_HI, BOX_Y_LO);
-            out_x->center[2] = clamp_to_center(tmp1[2] + alpha * g[2 * STRIDE_G], BOX_Z_HI, BOX_Z_LO);
-
             // and update orientation
             tmp2[0] = g[3 * STRIDE_G] * alpha;
             tmp2[1] = g[4 * STRIDE_G] * alpha;
             tmp2[2] = g[5 * STRIDE_G] * alpha;
             rotvec_to_quaternion(q, tmp2);
             DPrint1("RotVec: %f, %f, %f, q: %f, %f, %f, %f\n", tmp2[0], tmp2[1], tmp2[2], q[0], q[1], q[2], q[3]);
-            out_x->rot_vec[0] = tmp2[0]; // record rotvec fixme
+            out_x->rot_vec[0] = tmp2[0]; // last increment
             out_x->rot_vec[1] = tmp2[1];
             out_x->rot_vec[2] = tmp2[2];
         }
@@ -1536,6 +1502,7 @@ __device__ __forceinline__ void apply_grad_update_pose_warp(const Tile& tile,
         }
         tile.sync();
     }
+    return true;
 }
 
 
@@ -1732,9 +1699,11 @@ __device__ __forceinline__ Real clipped_decrease_warp(const Tile& tile, const Re
  * the increment taken / the alpha of that trial, so that the BFGS update sees the step taken
  * @param aux_lim TORLIB only: nullptr, or a DOF vector free for this call: the limited torsions then stop at the
  * boundary of their allowed set (torsion_step_limits_warp) while the other DOFs take the full alpha * p
+ * @return Warp-uniform skip decision for the retained trial, including the
+ * last evaluated trial on Armijo exhaustion. Earlier rejections do not count.
  */
 template<bool GRID = false, bool PREFETCH = false, bool TORLIB = false, class Tile>
-__device__ __forceinline__ void line_search_warp(const Tile& tile,
+__device__ __forceinline__ bool line_search_warp(const Tile& tile,
                                                  const FixMol& fix_mol, const FixParamVina& fix_param,
                                                  const FlexParamVina& flex_param, const FlexPose* x,
                                                  const Real* g, const FlexTopo& flex_topo,
@@ -1742,10 +1711,15 @@ __device__ __forceinline__ void line_search_warp(const Tile& tile,
                                                  Real* aux_f,
                                                  FlexPose* out_x_new, Real* out_g_new, Real* aux_scratch,
                                                  const Real e0, int dim_g, int dim_x, Real* out_e, Real* out_alpha,
-                                                 Real v_cap = CURL_V_CU, Real* aux_lim = nullptr){
-    Real alpha = 1.0; // step length, which is the target of BLS
+                                                 Real v_cap = CURL_V_CU, Real* aux_lim = nullptr,
+                                                 Real initial_alpha = 1){
+    Real alpha = initial_alpha; // step length, which is the target of BLS
     Real e_new = 0.; // energy of tried step
-    Real alpha_kept = alpha; // TORLIB: alpha of the kept trial (the returned alpha is halved once more when every trial fails)
+    constexpr bool check_box = UD2_MC_BOX_BACKTRACK && GRID && !TORLIB;
+    constexpr bool keep_alpha = UD2_MC_KEPT_ALPHA && GRID && !TORLIB;
+    constexpr bool track_reset = UD2_MC_SKIP_RESET_UPDATE && GRID && !TORLIB && !check_box;
+    bool reset_on_lane0 = false;
+    Real alpha_kept = alpha;
     int n_clip = 0; // TORLIB: torsions clipped in the latest trial
 
     const Real pg = g_dot_product_warp(tile, p, g, dim_g);
@@ -1771,7 +1745,27 @@ __device__ __forceinline__ void line_search_warp(const Tile& tile,
         // DPrint1("coord_0: %f, %f, %f\n\n", out_x_new->coords[0], out_x_new->coords[1], out_x_new->coords[2]);
 
         // apply alpha * gradient, get new x
-        apply_grad_update_pose_warp<TORLIB>(tile, out_x_new, p, flex_topo, alpha, aux_scratch, aux_lim); // apply gradient increment
+        const bool feasible = apply_grad_update_pose_warp<TORLIB, false, check_box>(
+            tile, out_x_new, p, flex_topo, alpha, aux_scratch, aux_lim,
+            track_reset ? &reset_on_lane0 : nullptr);
+        if constexpr (check_box){
+            if (!feasible){
+                PROF_MARK(PROF_LS_UPDATE);
+                if (trial + 1 == LINE_SEARCH_STEPS){
+                    // No usable final trial. Do not evaluate a partial pose or
+                    // turn the preceding trial's forces into a new gradient.
+                    PROF_COUNT(PROF_LS_EXHAUSTED);
+                    duplicate_pose_warp(tile, out_x_new, x, dim_x, flex_topo.natom);
+                    duplicate_grad_warp(tile, out_g_new, g, dim_g);
+                    *out_e = e0;
+                    *out_alpha = 0;
+                    return false;
+                }
+                alpha *= LINE_SEARCH_MULTIPLIER;
+                continue;
+            }
+        }
+        if constexpr (keep_alpha) alpha_kept = alpha;
         Real d_clip = 0;
         if constexpr (TORLIB){
             if (aux_lim != nullptr){
@@ -1852,7 +1846,6 @@ __device__ __forceinline__ void line_search_warp(const Tile& tile,
         PROF_ADD(PROF_LS_CLAMPED_TRIALS, prof_clamped);
         PROF_ADD(PROF_LS_CLAMPED_TRIALS_FAIL, prof_clamped_fail);
         PROF_ADD(PROF_LS_FREE_TRIALS_FAIL, prof_free_fail);
-        PROF_ADD(PROF_LS_EXHAUSTED, trial == LINE_SEARCH_STEPS);
         PROF_ADD(PROF_BFGS_STEPS_ANY_CLAMP, prof_clamped > 0);
         PROF_ADD(PROF_TRIALS_IN_ANY_CLAMP_STEPS, prof_clamped > 0 ? n_trials : 0);
         PROF_ADD(PROF_BFGS_STEPS_PINNED, prof_pinned > 0);
@@ -1864,6 +1857,7 @@ __device__ __forceinline__ void line_search_warp(const Tile& tile,
 #endif
     }
 
+    PROF_ADD(PROF_LS_EXHAUSTED, trial == LINE_SEARCH_STEPS);
     // fixme: WHY? this version will lead to active lock (100% occupancy of GPU, never stop)
     // fixme: requiring fact-checking @25-03-20
     // if (tile.thread_rank() == 0){ // check why the active lock appears
@@ -1874,9 +1868,11 @@ __device__ __forceinline__ void line_search_warp(const Tile& tile,
 
     // this version works, no lock
     *out_e = e_new; //
-    *out_alpha = alpha;
+    *out_alpha = keep_alpha && !FLAG_CONSTRAINT_DOCK ? alpha_kept : alpha;
 
     tile.sync();
+    if constexpr (track_reset) return tile.shfl(int(reset_on_lane0), 0) != 0;
+    return false;
 }
 
 
@@ -1992,6 +1988,24 @@ __forceinline__ __device__ void bfgs_warp(const Tile& tile,
     init_tri_mat_warp(tile, aux_h, dim_g, 0); // set zero
     set_tri_mat_diagonal_warp(tile, aux_h, dim_g, 1); // set diagonal to 1
 
+    const bool scaled = UD2_MC_DOF_SCALE && GRID && !TORLIB && !FLAG_CONSTRAINT_DOCK;
+    constexpr bool use_coupling = UD2_MC_DOF_SCALE && GRID && !TORLIB &&
+                                  UD2_MC_DOF_METRIC != dof_metric::A && dof_metric::coupling > 0;
+    bool coupled = false;
+    if constexpr (use_coupling){
+        if (scaled){
+            coupled = dof_metric::initialize_coupled<UD2_MC_DOF_METRIC>(
+                tile, out_x, flex_topo, aux_h, dof_metric::coupling);
+            if (!coupled){
+                PROF_COUNT(PROF_METRIC_FALLBACK);
+                // The packed cross entries may still hold the intermediate P.
+                init_tri_mat_warp(tile, aux_h, dim_g, 0);
+                set_tri_mat_diagonal_warp(tile, aux_h, dim_g, 1);
+            }
+        }
+    }
+    if (scaled && !coupled) dof_metric::initialize(tile, out_x, flex_topo, aux_h);
+
     // Initialize aux_g_new
     duplicate_grad_warp(tile, aux_g_new, aux_g, dim_g);
     // Initialize aux_pose_new
@@ -2034,18 +2048,40 @@ __forceinline__ __device__ void bfgs_warp(const Tile& tile,
             break; // at a minimum within the torsion ranges: keep the current pose, energy and gradient
         }
 
+        Real initial_alpha = 1;
+        if constexpr (GRID && !TORLIB && UD2_MC_STEP_ANGSTROM > 0){
+            if (step == 0 && !FLAG_CONSTRAINT_DOCK){
+                initial_alpha = dof_metric::initial_step(tile, out_x, flex_topo, aux_p,
+                                                        aux_x_new->coords, Real(UD2_MC_STEP_ANGSTROM));
+            }
+        }
+
         // find the best alpha, and updates x_new & aux_g_new. f1 is the new energy
-        line_search_warp<GRID, PREFETCH, TORLIB>(tile, fix_mol, fix_param, flex_param, out_x, aux_g, flex_topo,
-                                                 aux_p, aux_f->f, aux_x_new, aux_g_new, aux_y, E, dim_g, dim_x, &E1, &alpha,
-                                                 v_cap, limited ? aux_minus_hy : nullptr);
+        const bool skip_reset_update = line_search_warp<GRID, PREFETCH, TORLIB>(
+            tile, fix_mol, fix_param, flex_param, out_x, aux_g, flex_topo,
+            aux_p, aux_f->f, aux_x_new, aux_g_new, aux_y, E, dim_g, dim_x, &E1, &alpha,
+            v_cap, limited ? aux_minus_hy : nullptr, initial_alpha);
         PROF_RESET();
         DPrint1("Alpha is %f, New Energy is %f\n", alpha, E1);
 
+        if constexpr (GRID && !TORLIB && UD2_MC_BOX_BACKTRACK){
+            if (alpha == 0) break; // unchanged pose, no secant pair
+        }
         // aux_y = aux_g_new - aux_g
+        bool invalid_step = false;
         for (int i = tile.thread_rank(); i < dim_g; i += tile.num_threads()){
             aux_y[i * STRIDE_G] = aux_g_new[i * STRIDE_G] - aux_g[i * STRIDE_G];
+            if constexpr (use_coupling){
+                invalid_step |= !isfinite(aux_y[i * STRIDE_G]) || !isfinite(aux_p[i * STRIDE_G]);
+            }
         }
         tile.sync();
+        if constexpr (use_coupling){
+            if (scaled && (!isfinite(E1) || cg_tile(tile).any(invalid_step))){
+                PROF_COUNT(PROF_INVALID_STEP);
+                break; // keep the last finite pose, without incorporating this secant pair
+            }
+        }
         if(tile.thread_rank() == 0){
             DPrint1("p is \n", 1);
             print_g(aux_p, dim_g);
@@ -2071,13 +2107,29 @@ __forceinline__ __device__ void bfgs_warp(const Tile& tile,
         // Update aux_g:= aux_g_new
         duplicate_grad_warp(tile, aux_g, aux_g_new, dim_g);
 
+        // The retained pose and gradient are valid, but alpha*p no longer
+        // describes the move. Preserve H, including its original scale on
+        // step zero. The next iteration uses the new gradient with this H.
+        if (skip_reset_update){
+            PROF_MARK(PROF_BFGS_ALGEBRA);
+            continue;
+        }
+
         // Choose a better initial hessian
-        if (step == 0){
+        if (step == 0 && scaled){
+            const Real yp = g_dot_product_warp(tile, aux_y, aux_p, dim_g);
+            if (coupled)
+                dof_metric::rescale_coupled(tile, aux_h, aux_y, dim_g, alpha * yp, aux_minus_hy);
+            else
+                dof_metric::rescale(tile, aux_h, aux_y, dim_g, alpha * yp);
+        } else if (step == 0){
             Real yy = g_dot_product_warp(tile, aux_y, aux_y, dim_g);
             if (fabs(yy) > EPSILON_cu){
                 // yp = aux_y * -Hg
                 Real yp = g_dot_product_warp(tile, aux_y, aux_p, dim_g);
-                set_tri_mat_diagonal_warp(tile, aux_h, dim_g, alpha * yp / yy); // heuristic value
+                if (!UD2_MC_CURVATURE_GUARD || !GRID || TORLIB || FLAG_CONSTRAINT_DOCK || alpha * yp >= EPSILON_cu){
+                    set_tri_mat_diagonal_warp(tile, aux_h, dim_g, alpha * yp / yy);
+                }
 
                 DExec(
                     printf("yy is %f, yp is %f\n", yy, yp);

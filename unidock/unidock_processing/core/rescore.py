@@ -12,6 +12,18 @@ import sys
 logger = logging.getLogger(__name__)
 
 
+class CNNGridError(RuntimeError):
+    """A resident scorer rejected a raw pool before scoring any poses."""
+
+    def __init__(self, message: str, outside_grid: dict[str, list[int]]):
+        super().__init__(message)
+        self.outside_grid = outside_grid
+
+    def __reduce__(self):
+        # A second rejection can cross a process boundary in screen_batches.
+        return type(self), (str(self), self.outside_grid)
+
+
 def engine_num_pose(requested: int, rescore_pool: int, cnn_on: bool, template_or_covalent: bool,
                     keeps_engine_order: bool = False) -> int:
     """Poses per ligand the engine writes: num_pose, raised to the rescore pool when the CNN stage will run.
@@ -37,6 +49,7 @@ def run_cnn_rescore(
     pool_written: Optional[int] = None,
     ranking: str = "raw",
     out: Optional[str] = None,
+    require_resident: bool = False,
 ) -> None:
     """Reorder each ligand's poses by the gnina pose-CNN ensemble or the requested blend.
 
@@ -65,9 +78,15 @@ def run_cnn_rescore(
     else:
         use_server = True
     reply = rescore_via_server(socket_path, request) if use_server else None
+    if require_resident and reply is None:
+        raise RuntimeError("Resident CNN server unavailable during batch screening")
     if reply is not None:                      # a resident scorer (rescore.py --serve) answered: models already loaded
         if not reply.get('ok'):
-            raise RuntimeError(f"CNN rescoring server failed: {reply.get('error')}; the engine SDF is unchanged")
+            message = f"CNN rescoring server failed: {reply.get('error')}; the engine SDF is unchanged"
+            outside_grid = reply.get('outside_grid')
+            if ranking == "raw" and isinstance(outside_grid, dict) and outside_grid:
+                raise CNNGridError(message, outside_grid)
+            raise RuntimeError(message)
         if 'n_written' not in reply and keep < pool_written:
             raise RuntimeError("CNN rescoring server predates the keep count and wrote every pose; restart it from "
                                "this checkout (python unidock_processing/cnn_rescore/rescore.py --serve)")
