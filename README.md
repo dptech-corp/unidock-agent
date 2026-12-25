@@ -41,8 +41,10 @@ Conda detects an NVIDIA driver supporting CUDA 12.8 or newer. If your Conda conf
 channel priority, append `--no-channel-priority` to the create command so it can select the matching
 PyTorch and libtorch builds from Anaconda. This option applies to that command only.
 
-For CNN rescoring with the packaged engine and alignment plugin, add `'molgrid=0.5.5=cuda*' 'openbabel=3.1'`
-to the GPU create command. For the optimized engine and scorer from this checkout, use the
+GPU packages built from this checkout install CUDA molgrid 0.5.5 and Open Babel 3.1 automatically.
+Both `unidock-agent-gpu` and `ud2align-gpu` include them. Enable rescoring with `--cnn_rescore`.
+For older packages through `v0.0.1`, add `'molgrid=0.5.5=cuda*' 'openbabel=3.1'` to the GPU create command.
+To build from this checkout on a 4090, use the
 [RTX 4090 installer profile](#rtx-4090-installation-for-docking-with-cnn-rescoring).
 
 For CPU docking, including on a GPU machine, use:
@@ -162,9 +164,11 @@ unidock2 --version && unidock2 docking --help
 The core version comes from git (setuptools-scm), so install from a clone, not from a copied directory.
 The optional `ud2align` bias plugin is a separate package and is not included in this repository.
 
-### 4. Optional: the GPU gridder for `--cnn_rescore`
+### 4. Optional source build of the GPU gridder for `--cnn_rescore`
 
-Install what the build needs, then build libmolgrid into the env:
+Skip this step for the GPU Conda package and the RTX 4090 installer. Use it in a separate
+source environment, for example with the general `--profile gpu` installer on an older driver.
+The build script requires an environment without a Conda-managed copy of molgrid.
 
 ```sh
 conda install -n unidock-agent -c "$UD2_CHANNEL" -c conda-forge --no-repodata-use-zst \

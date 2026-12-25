@@ -13,18 +13,16 @@ docking run starts by itself runs on `cuda:<gpu_device_id>`, so it needs a CUDA 
 used only by a `rescore.py` that you start yourself with `--device cpu`, either on a docked SDF or as a resident scorer
 (below), which docking runs then use. `torch` comes with `unidock-agent` (the conda package depends
 on `pytorch` in every build; the CPU package pins the CPU build).
-`molgrid` is optional: `scripts/build_molgrid.sh` (README, step 4) builds libmolgrid 0.5.5 with GPU machine code for
-sm_70/75/80/86/89/90, which runs on any CUDA 12 driver. The `unidock-agent` conda package does not depend on `molgrid`.
-conda-forge's build of it holds machine code for sm_52 only plus PTX (ISA 8.5): on a driver older than CUDA
-12.5/12.6 its kernel fails with `the provided PTX was compiled with an unsupported toolchain`, and because the default
-`auto` gridder uses molgrid whenever it imports, the stage stops; set `UD2_CNN_GRIDDER=torch` there. molgrid 0.5.5 links
-openbabel 3.1's library without bounding the version, so with openbabel 3.2 `import molgrid` fails and the stage falls
-back to the torch gridder with a logged warning. The atom typing comes from our DMS
-tables; the density grids come from libmolgrid's CUDA GridMaker when `molgrid` imports in that interpreter, otherwise
-(CPU builds, macOS) from the torch gridder in `cnn_rescore/grid.py`, which paints the same grids (agreement 1e-5).
-`UD2_CNN_GRIDDER=torch` (or `--gridder`) forces the torch path. The
-stage does no OpenBabel typing (molgrid only links its library). It runs outside the main process so that torch and the networks are loaded once per
-server rather than once per docking run. Default off.
+
+The GPU Conda recipe installs CUDA molgrid 0.5.5 and Open Babel 3.1 automatically.
+Open Babel supplies a shared library required by molgrid. Atom types still come from the DMS tables.
+On CUDA, the default `auto` setting selects molgrid when it imports and falls back to torch if the
+import fails. CPU scoring uses the torch gridder.
+
+An older driver can load molgrid but fail when the first kernel runs. For an unsupported PTX error,
+set `UD2_CNN_GRIDDER=torch` before starting the scorer or follow the
+[source build instructions](installation.md#4-optional-libmolgrid-source-build)
+in a separate environment. To check the CUDA path, use the [single-pose test](installation.md#51-packages-and-start-up).
 
 Two ways to run it:
 - **Resident scorer (recommended when docking many ligands or many runs):** start once,

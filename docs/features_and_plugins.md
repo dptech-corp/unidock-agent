@@ -16,7 +16,7 @@ Uni-Dock2 has three layers:
 | feature | where it lives | install |
 |---|---|---|
 | free docking, re-docking, screening, score-only | engine + core | `unidock-agent` |
-| CNN rescoring (`--cnn_rescore`) | core | included: `pytorch` in every build, with the torch gridder (same scores, slower). A docking run starts the stage on CUDA; on the CPU it needs a resident scorer started with `--device cpu`. libmolgrid's CUDA gridder is optional (`scripts/build_molgrid.sh`, README step 4); the `unidock-agent` conda package depends on neither `molgrid` nor `openbabel`. |
+| CNN rescoring (`--cnn_rescore`) | core | Every build includes PyTorch. The GPU Conda recipe also installs CUDA molgrid 0.5.5 and Open Babel 3.1. A docking run starts the stage on CUDA. For CPU scoring, start a resident scorer with `--device cpu`. |
 | energy decomposition (`--decomp`) | engine | included |
 | torsion-library sampling ranges | engine + core | included |
 | receptor preparation from a PDB | core | included fallback: MDAnalysis + PDBFixer + AmberTools `tleap`. `fepfixer` is used instead when it is on PATH; it is not a declared dependency. |
