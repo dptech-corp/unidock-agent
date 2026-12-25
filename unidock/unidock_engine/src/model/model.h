@@ -355,6 +355,11 @@ struct DockParam{
     int mc_steps = 20; // MC steps
     int opt_steps = -1; // optimization steps in MC process. Zero if only pure MC search is required.
     int refine_steps = 5; // optimization steps after MC, namely a pure local refinement
+    // 0 skips final refinement, -1 refines all representatives. Positive limits apply
+    // to CUDA grid search and are raised to at least max(num_pose, rescore_pool).
+    static constexpr int default_refine_top_k = 32;
+    int refine_top_k = default_refine_top_k;
+    bool refinement_enabled() const { return refine_steps > 0 && refine_top_k != 0; }
     int num_pose = 10; // poses written per ligand
     // Cluster representatives (by search energy, within energy_range) that enter the re-ranking stages:
     // hydrogen placement, FF minimisation, the pose pass and the affinity pass. The pose pass sorts this
@@ -424,14 +429,14 @@ struct DockParam{
         spdlog::info("DockParam: seed={}, search_score={}, opt_score={}, \n"
                      "box: x_lo={} Angstrom, x_hi={} Angstrom, y_lo={} Angstrom, y_hi={} Angstrom, z_lo={} Angstrom, z_hi={} Angstrom, \n"
                      "constraint_docking={}, exhaustiveness={}, \n"
-                     "mc_steps={}, opt_steps={}, refine_steps={}, \n"
+                     "mc_steps={}, opt_steps={}, refine_steps={}, refine_top_k={}, \n"
                      "num_pose={}, rescore_pool={}, rmsd_limit={} Angstrom, \n"
                      "tor_prec={}, box_prec={}, \n"
                      "bias_type={}, bias_k={}, ff_minimize_mode={}.",
                      seed, static_cast<int>(search_score), static_cast<int>(opt_score),
                      box.x_lo, box.x_hi, box.y_lo, box.y_hi, box.z_lo, box.z_hi,
                      policy.static_root, exhaustiveness,
-                     mc_steps, opt_steps, refine_steps,
+                     mc_steps, opt_steps, refine_steps, refine_top_k,
                      num_pose, rescore_pool, rmsd_limit,
                      tor_prec, box_prec,
                      static_cast<int>(bias_type), bias_k,

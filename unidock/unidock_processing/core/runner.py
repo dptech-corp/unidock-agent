@@ -95,6 +95,7 @@ class UnidockProtocolRunner(object):
         plugins: Optional[List[Plugin]] = None,
         cnn_ranking: Optional[str] = None,
         ff_minimize_mode: str | int = "internal",
+        refine_top_k: int = 32,
     ) -> None:
         """*plugins*: configured plugin instances for this run (``Plugin.from_config`` builds them from the YAML
         blocks), each taking the place of the registry's instance of the same name. The template and covalent
@@ -137,6 +138,10 @@ class UnidockProtocolRunner(object):
         self.mc_steps = mc_steps
         self.opt_steps = opt_steps
         self.refine_steps = refine_steps
+        if type(refine_top_k) is not int or not -1 <= refine_top_k <= 2**31 - 1:
+            raise ValueError("refine_top_k must be an integer from -1 to 2147483647 "
+                             "(-1 for all, 0 to skip refinement)")
+        self.refine_top_k = refine_top_k
         self.num_pose = num_pose
         self.rescore_pool = rescore_pool
         self.rmsd_limit = rmsd_limit
@@ -745,6 +750,7 @@ with open("{atom_info_json_path}", "w") as f:
             mc_steps=self.mc_steps,
             opt_steps=self.opt_steps,
             refine_steps=self.refine_steps,
+            refine_top_k=self.refine_top_k,
             rmsd_limit=self.rmsd_limit,
             num_pose=self._engine_num_pose(),
             rescore_pool=self.rescore_pool,

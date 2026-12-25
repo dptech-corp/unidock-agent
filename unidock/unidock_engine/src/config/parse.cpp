@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <stdexcept>
 #include <thread>
 #include <spdlog/spdlog.h>
 
@@ -134,6 +135,12 @@ static T get_config_with_err(const YAML::Node& config, const std::string& sectio
     }
 }
 
+static void set_refine_top_k(DockParam& dp, int limit){
+    if (limit < -1)
+        throw std::invalid_argument("refine_top_k must be -1 (all), 0 (off), or a positive integer");
+    dp.refine_top_k = limit;
+}
+
 DockParam parse_config(const YAML::Node& config, RunConfig& run){
     int mc_steps = 0;
     DockParam dock_param;
@@ -154,6 +161,9 @@ DockParam parse_config(const YAML::Node& config, RunConfig& run){
     }
 
     dock_param.refine_steps = get_config_with_err<int>(config, "Advanced", "refine_steps", dock_param.refine_steps);
+    if (config["Advanced"] && config["Advanced"]["refine_top_k"]) {
+        set_refine_top_k(dock_param, get_config_with_err<int>(config, "Advanced", "refine_top_k", dock_param.refine_top_k));
+    }
     dock_param.use_grid = get_config_with_err<bool>(config, "Advanced", "use_grid", dock_param.use_grid);
     dock_param.grid_spacing = get_config_with_err<Real>(config, "Advanced", "grid_spacing", dock_param.grid_spacing);
     dock_param.grid_margin = get_config_with_err<Real>(config, "Advanced", "grid_margin", dock_param.grid_margin);
@@ -392,6 +402,7 @@ DockParam param_from_args(const PipelineArgs& args){
     dock_param.mc_steps = args.mc_steps;
     dock_param.opt_steps = args.opt_steps;
     dock_param.refine_steps = args.refine_steps;
+    set_refine_top_k(dock_param, args.refine_top_k);
     dock_param.num_pose = args.num_pose;
     dock_param.rescore_pool = args.rescore_pool;
     dock_param.rmsd_limit = args.rmsd_limit;

@@ -11,6 +11,7 @@ set(common_sources
         ext/test_bias_term.cpp
         ext/test_ring_bias.cpp
         config/test_parse.cpp
+        cluster/test_refine_selection.cpp
         format/test_sdf_writer.cpp
         geometry/test_quaternion.cpp
         geometry/test_rotation.cpp

@@ -21,6 +21,7 @@ class CLICommand:
         mc_steps: 20
         opt_steps: -1
         refine_steps: 5
+        refine_top_k: 32        # CUDA grid analytic refinement, 0 to skip, -1 for all representatives
         num_pose: 10
         rescore_pool: 10
         rmsd_limit: 1.0
@@ -118,6 +119,15 @@ class CLICommand:
                  '(torch, and molgrid in the CUDA builds, come with unidock2; UD2_CNN_PYTHON runs the stage in another '
                  'interpreter; '
                  'equivalent to Settings: cnn_rescore: true)',
+        )
+
+        parser.add_argument(
+            '--refine_top_k',
+            type=int,
+            default=None,
+            help='Number of cluster representatives for analytic refinement after CUDA grid search '
+                 '(default 32, 0 to skip refinement, -1 for all). Positive values are raised to cover '
+                 'num_pose and rescore_pool.',
         )
 
         parser.add_argument(
@@ -258,7 +268,7 @@ class CLICommand:
         ## Handle --decomp flag
         decomp = getattr(args, 'decomp', False)
 
-        for name in ('ff_minimize_steps', 'ff_minimize_mode'):
+        for name in ('refine_top_k', 'ff_minimize_steps', 'ff_minimize_mode'):
             value = getattr(args, name, None)
             if value is not None:
                 kwargs_dict[name] = value

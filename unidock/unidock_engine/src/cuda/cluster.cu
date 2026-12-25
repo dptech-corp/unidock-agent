@@ -95,11 +95,13 @@ __global__ void get_pose_energy(const FlexPose* poses, Real* out_list_e, int nfl
  * @param nflex
  * @param exhaustiveness
  * @param rmsd_limit
+ * @param refine_limit Positive limits prune per ligand. Both 0 (skip) and -1 (refine all) keep every representative.
+ * @return Total cluster representatives before applying the limit.
  */
-void cluster_cu(int* out_clustered_pose_inds_cu, int* out_npose_clustered, std::vector<std::vector<int>>* clustered_pose_inds_list,
+int cluster_cu(int* out_clustered_pose_inds_cu, int* out_npose_clustered, std::vector<std::vector<int>>* clustered_pose_inds_list,
                 const FlexPose* poses_cu, const FlexTopo* list_flex_topo,
                 Real* aux_list_e_cu, int* aux_list_cluster_cu, int* aux_rmsd_ij_cu,
-                int nflex, int exhaustiveness, Real rmsd_limit){
+                int nflex, int exhaustiveness, Real rmsd_limit, int refine_limit){
     const int block_size = TILE_SIZE; // One block for one tile (for 32, namely one warp per block)
     int npair_per_flex = exhaustiveness * (exhaustiveness - 1) / 2;
 
@@ -124,21 +126,23 @@ void cluster_cu(int* out_clustered_pose_inds_cu, int* out_npose_clustered, std::
 
 
     std::vector<int> clustered_pose_inds;
-    // std::vector<int> sorted_indices(exhaustiveness); // find the best num_modes poses for each flex
+    int total_clusters = 0;
     for (int i = 0; i < nflex; i++){
-        int tmp = i * exhaustiveness;
-        std::vector<int> list_tmp;
+        const int offset = i * exhaustiveness;
+        clustered_pose_inds_list->emplace_back();
+        auto& ids = clustered_pose_inds_list->back();
         for (int j = 0; j < exhaustiveness; j++){
-            if (list_cluster_states[tmp + j] == 1){
-                clustered_pose_inds.push_back(tmp + j);
-                list_tmp.push_back(tmp+j);
-            }
+            if (list_cluster_states[offset + j] == 1) ids.push_back(offset + j);
         }
-        clustered_pose_inds_list->push_back(list_tmp);
+        total_clusters += static_cast<int>(ids.size());
+        // Grid search has already re-evaluated these poses with the analytic search energy.
+        select_refinement_candidates(ids, list_e, refine_limit);
+        clustered_pose_inds.insert(clustered_pose_inds.end(), ids.begin(), ids.end());
     }
 
     *out_npose_clustered = clustered_pose_inds.size();
     checkCUDA(
         cudaMemcpy(out_clustered_pose_inds_cu, clustered_pose_inds.data(), clustered_pose_inds.size() * sizeof(int),
             cudaMemcpyHostToDevice));
+    return total_clusters;
 }

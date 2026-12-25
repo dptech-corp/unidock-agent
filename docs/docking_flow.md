@@ -139,6 +139,7 @@ Advanced:
   mc_steps: 40                    # used with search_mode: free (the other modes override it)
   opt_steps: -1                   # -1 = heuristic: (25 + largest atom count in the batch) / 3
   refine_steps: 5
+  refine_top_k: 32
   num_pose: 10
   rescore_pool: 10                # cluster representatives re-ranked by the pose pass; num_pose of them are written
   rmsd_limit: 1.0
@@ -184,6 +185,7 @@ Advanced:
   mc_steps: 40                    # used with search_mode: free (the other modes override it)
   opt_steps: -1                   # -1 = heuristic: (25 + largest atom count in the batch) / 3
   refine_steps: 5
+  refine_top_k: 32
   num_pose: 10
   rescore_pool: 10                # cluster representatives re-ranked by the pose pass; num_pose of them are written
   rmsd_limit: 1.0
@@ -536,7 +538,7 @@ pipeline.run_docking_pipeline(
     task="screen", search_mode="balance",
     exhaustiveness=512, randomize=True,
     mc_steps=40, opt_steps=-1,
-    refine_steps=5, num_pose=10,
+    refine_steps=5, refine_top_k=32, num_pose=10,
     rescore_pool=10,
     rmsd_limit=1.0, energy_range=5.0,
     seed=1234567,
@@ -580,8 +582,8 @@ DockTask::run()
  │
  ├── run_search()        Monte Carlo + BFGS  ← main compute
  ├── run_rescore()       CUDA with receptor maps only: re-score the search poses pairwise
- ├── run_cluster()       RMSD-based clustering
- ├── run_refine()        Optional: BFGS on cluster representatives
+ ├── run_cluster()       RMSD clustering and selection for CUDA grid refinement
+ ├── run_refine()        Optional: BFGS on selected cluster representatives
  │                       (CUDA with receptor maps: at least (25 + natom_max) / 3 steps)
  ├── run_filter()        Keep the re-ranking pool: max(rescore_pool, num_pose) within energy_range
  ├── run_place_h()       Turn cone-donor H (-OH, -NH3+, pyramidal -NH2) toward the credited acceptors (H only)
@@ -791,20 +793,31 @@ Per-ligand greedy clustering (CPU backend):
 the pair is itself dropped by a third one). RMSD is taken over all ligand
 atoms, including hydrogens, and `cluster_atom_indices` is not used.
 
-### 8.2 Filtering
+### 8.2 Optional refinement
 
-After clustering:
-1. Keep the best pose from each cluster
-2. Sort clusters by energy
-3. With `inner_box`, drop poses whose heavy-atom centroid left it (all are kept if none is inside)
-4. Keep at most `max(rescore_pool, num_pose)` poses (the re-ranking pool)
-5. Keep only poses within `energy_range` kcal/mol of the best
-6. `run_score()` then re-ranks the pool by `vina_pose_score` (plus the bias energy in a biased run) and writes the first `num_pose`
+CUDA grid docking recomputes the analytic pairwise search energy of each pose
+before clustering. After clustering, it selects the representatives with the
+lowest pre-refinement energies per ligand for analytic BFGS refinement.
+Only the selected poses proceed to filtering.
 
-### 8.3 Optional Refinement
+| `Advanced.refine_top_k` | Final analytic BFGS after clustering |
+|---|---|
+| `0` | Skip refinement and send every representative to filtering. |
+| `-1` | Refine every representative before filtering. |
+| Positive integer (default `32`) | On CUDA grid searches, refine up to `max(refine_top_k, num_pose, rescore_pool)` representatives per ligand. CPU and non-grid searches refine all representatives. |
 
-If `refine_steps > 0`, run BFGS on each cluster representative to polish
-the geometry. This runs after clustering and before the filtering of 8.2.
+`refine_steps: 0` always skips final refinement and passes all representatives
+to filtering, even with `refine_top_k: -1`. These options leave the local BFGS
+steps inside Monte Carlo search unchanged.
+
+### 8.3 Filtering and ranking
+
+1. Sort representatives by search energy, using the updated energies if refinement ran.
+2. With `inner_box`, drop poses whose heavy-atom centroid left it (all are kept if none is inside).
+3. Keep up to `max(rescore_pool, num_pose)` poses within `energy_range` kcal/mol of the best remaining pose.
+4. `run_score()` ranks this pool by `vina_pose_score` (plus bias energy in a biased run).
+5. The engine writes up to `num_pose` poses. With [CNN rescoring](cnn_rescore.md) enabled,
+   the runner requests the entire pool from the engine and applies the final `num_pose` limit after CNN ranking.
 
 ---
 
@@ -1080,7 +1093,7 @@ See Section 10.6 for how to inject custom FF parameters.
 | `score` | binary + pybind | Single-point scoring: no randomization, no search, no clustering. exhaustiveness=1, num_pose=1 |
 | `mc` | binary + pybind | MC random walk: randomize → MC (no BFGS, no refine). Clustering still runs. |
 | `randomize` | binary only | Randomize only: generate `exhaustiveness` random poses, no MC, no BFGS, no refine, no clustering (rmsd_limit=0) |
-| `optimize` | binary only | Refine input pose: no randomization, no MC, no BFGS. Uses `refine_steps` BFGS on the single input pose. exhaustiveness=1, num_pose=1 |
+| `optimize` | binary only | Apply final BFGS to the single input pose without randomization or MC. Setting `refine_top_k: 0` or `refine_steps: 0` skips this optimization. `exhaustiveness=1`, `num_pose=1` |
 
 ### 10.6 Custom Atom Type / FF Parameter Injection
 

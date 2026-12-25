@@ -11,7 +11,7 @@ TemplatePlugin must reproduce them byte for byte, and they are skipped when plug
 (test/core passes without it). The two covalent goldens were written the same way at 705460d (step 2, before the
 covalent plugin): the covalent run of test_covalent_docking.py and a covalent run with the CNN stage on (the pool is
 not raised, num_pose stays 3); the compatibility constructor's CovalentPlugin must reproduce them byte for byte, and
-they are skipped when plugins/covalent is not installed.
+they are skipped when plugins/covalent is not installed. All include the new refine_top_k default.
 """
 import importlib.util
 import logging
@@ -202,9 +202,14 @@ def test_pybind11_forwards_core_block_keys_and_refuses_other_blocks(monkeypatch)
 
     engine_mod.run_engine(cfg, {'Advanced': {'bias': 'align', 'bias_k': 0.05}})
     assert len(calls) == 1 and calls[0]['bias'] == 'align' and calls[0]['bias_k'] == 0.05
+    assert calls[0]['refine_top_k'] == 32
     assert calls[0]['ligand_dms_path'] == '/work/run1/ligand_enriched.dms' and calls[0]['seed'] == 1234567
+    cfg.refine_top_k = 0
     engine_mod.run_engine(cfg)                                    # the plain call: no extra keyword
+    assert calls[1]['refine_top_k'] == 0
+    cfg.refine_top_k = -1
     engine_mod.run_engine(cfg, {})
+    assert calls[2]['refine_top_k'] == -1
     assert set(calls[1]) == set(calls[2]) == set(calls[0]) - {'bias', 'bias_k'}
     engine_mod.run_engine(cfg, {'bias': {'type': 'pos', 'k': 0.3}})            # the bias plugin's block
     assert calls[3]['bias'] == 'pos' and calls[3]['bias_k'] == 0.3 and set(calls[3]) == set(calls[0])
@@ -657,6 +662,45 @@ class _EngineOrderPlugin(Plugin):
 
     def keeps_engine_order(self):
         return True
+
+
+@pytest.mark.parametrize('value', [-2, 1.5, True, 2**31])
+def test_reject_invalid_refine_top_k(tmp_path, monkeypatch, value):
+    from unidock_processing.io.yaml import UnidockConfig
+
+    with pytest.raises(ValueError, match='refine_top_k'):
+        UnidockConfig.from_dict({'Advanced': {'refine_top_k': value}})
+    with pytest.raises(ValueError, match='refine_top_k'):
+        _runner(tmp_path, monkeypatch, dict(target_center=CENTER_A, refine_top_k=value), {})
+
+
+@pytest.mark.parametrize('advanced, settings, flags, expected, top_k', [
+    ({}, {'cnn_rescore': True}, [], 1.0, 32),
+    ({'refine_top_k': 64}, {}, ['--cnn_rescore'], 1.0, 64),
+    ({'rmsd_limit': 1.0, 'refine_top_k': 16}, {}, ['--cnn_rescore', '--refine_top_k', '0'], 1.0, 0),
+    ({'rmsd_limit': 0.8, 'refine_top_k': 0}, {'cnn_rescore': True}, [], 0.8, 0),
+    ({'refine_top_k': -1}, {'cnn_rescore': True}, [], 1.0, -1),
+    ({'refine_top_k': 0}, {}, ['--cnn_rescore', '--refine_top_k', '-1'], 1.0, -1),
+])
+def test_top_one_clustering_from_cli(tmp_path, monkeypatch, advanced, settings, flags, expected, top_k):
+    import argparse
+    from unidock_processing.cli.docking import CLICommand
+    from unidock_processing.core import runner as runner_mod
+
+    config = tmp_path / 'config.yaml'
+    config.write_text(yaml.safe_dump({'Advanced': {'num_pose': 1, **advanced}, 'Settings': settings,
+                                      'Preprocessing': {'temp_dir_name': str(tmp_path)}}))
+    parser = argparse.ArgumentParser()
+    CLICommand.add_arguments(parser)
+    calls = []
+    monkeypatch.setattr(runner_mod.UnidockProtocolRunner, 'run_unidock_protocol',
+                        runner_mod.UnidockProtocolRunner._run_engine)
+    monkeypatch.setattr(runner_mod, 'run_engine', lambda cfg, blocks: calls.append(cfg))
+    CLICommand.run(parser.parse_args(['-cf', str(config), '-r', 'rec.pdb', '-l', 'lig.sdf', *flags]))
+    cfg, = calls
+    assert (cfg.rmsd_limit, cfg.num_pose) == (expected, 10)
+    assert cfg.refine_top_k == top_k
+    assert yaml.safe_load(render_yaml(cfg))['Advanced']['refine_top_k'] == top_k
 
 
 def _record_cnn_calls(monkeypatch):

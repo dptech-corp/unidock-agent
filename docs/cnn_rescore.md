@@ -81,11 +81,17 @@ For a free-docking screen that should save the highest raw CNN score per ligand,
 
 ```yaml
 Advanced:
+  refine_top_k: 32
   num_pose: 1
   rescore_pool: 10
 Settings:
   cnn_rescore: true
 ```
+
+With this configuration, CUDA grid docking refines up to 32 representatives
+per ligand selected by lowest analytic search energy. After filtering and pose scoring, the runner sends
+up to ten candidates to the CNN and writes the top one. A positive `refine_top_k` expands to cover larger
+requested pools.
 
 The scorer reads the engine's temporary batch SDFs, ranks candidates by the ensemble output before rounding
 and writes up to `num_pose` records per ligand to the final SDF. Exact ties retain engine file order.

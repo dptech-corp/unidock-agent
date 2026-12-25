@@ -217,6 +217,7 @@ unidock2 docking -r receptor.dms -lb ligand_list.txt -cf config.yaml      # one 
 | `-o` | output pose SDF (default `unidock2_pose.sdf`) |
 | `-cf`, `--configurations` | the YAML file with every other option |
 | `--cnn_rescore` | rescore each ligand's poses with the gnina pose-CNN ensemble |
+| `--refine_top_k N` | refine the top N cluster representatives per ligand after CUDA grid search (default 32, 0 skips final BFGS, -1 refines all) |
 | `--decomp` | per-atom and per-residue energy decomposition |
 | `--ff_minimize_steps N` | force-field minimisation steps per selected output pose (default 0, off). With CNN ranking, minimisation follows CNN selection. |
 | `--template_docking`, `--reference_sdf_file_name`, `--core_atom_mapping_dict_list` | template plugin |
@@ -238,6 +239,7 @@ Advanced:
   mc_steps: 40
   opt_steps: -1              # -1 = per-ligand heuristic
   refine_steps: 5
+  refine_top_k: 32           # 0 skips final BFGS, -1 refines every cluster representative
   num_pose: 10               # maximum final poses per ligand (use 1 for the top pose)
   rescore_pool: 10           # clustered poses the pose pass re-ranks before writing num_pose
   rmsd_limit: 1.0            # clustering RMSD between output poses
@@ -262,6 +264,12 @@ Preprocessing:
 
 The values shown are the defaults. `search_mode` presets are CUDA 128/20, 256/30 and 512/40 (exhaustiveness /
 mc_steps) and half the exhaustiveness on CPU; write `search_mode: free` to use your own values.
+
+After clustering, CUDA grid docking selects up to 32 representatives per ligand with the lowest
+analytic search energies for BFGS refinement. A positive `Advanced.refine_top_k` expands to at least
+`max(num_pose, rescore_pool)`. Set `refine_top_k: -1` to refine every representative.
+Setting either `refine_top_k: 0` or `refine_steps: 0` skips final BFGS and sends all cluster
+representatives to filtering. Pose scoring and optional CNN ranking follow filtering.
 
 For fixed-pose scoring without a GPU, set `Settings.task` to `score`, keep `cnn_rescore: false`
 and leave `ff_minimize_steps` at 0. Both engine builds score the input coordinates on the CPU.

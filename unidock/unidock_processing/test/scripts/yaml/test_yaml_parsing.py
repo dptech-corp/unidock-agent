@@ -30,6 +30,7 @@ def test_yaml_parsing(
     assert yaml_params.advanced.mc_steps == 20
     assert yaml_params.advanced.opt_steps == -1
     assert yaml_params.advanced.refine_steps == 5
+    assert yaml_params.advanced.refine_top_k == 32
     assert yaml_params.advanced.num_pose == 10
     assert yaml_params.advanced.rmsd_limit == 1.0
     assert yaml_params.advanced.energy_range == 3.0
@@ -62,12 +63,15 @@ def test_yaml_parsing(
                                  'mc_steps': 20,
                                  'opt_steps': -1,
                                  'refine_steps': 5,
+                                 'refine_top_k': 32,
                                  'num_pose': 10,
                                  'rescore_pool': 10,
                                  'rmsd_limit': 1.0,
                                  'energy_range': 3.0,
                                  'seed': 12345,
                                  'use_tor_lib': False,
+                                 'ff_minimize_steps': 0,
+                                 'ff_minimize_mode': 'internal',
                                  'n_cpu': None,
                                  'gpu_device_id': 0,
                                  'box_size': (30.0, 30.0, 30.0),

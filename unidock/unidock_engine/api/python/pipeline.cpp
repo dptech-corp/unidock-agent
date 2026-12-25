@@ -63,7 +63,8 @@ void RunDockingPipeline(
 
     // Hardware parameters
     int gpu_device_id = 0,
-    std::string selected_poses = ""
+    std::string selected_poses = "",
+    int refine_top_k = DockParam::default_refine_top_k
 ) {
     auto start = std::chrono::high_resolution_clock::now();
 
@@ -94,6 +95,7 @@ void RunDockingPipeline(
     args.mc_steps = mc_steps;
     args.opt_steps = opt_steps;
     args.refine_steps = refine_steps;
+    args.refine_top_k = refine_top_k;
     args.num_pose = num_pose;
     args.rescore_pool = rescore_pool;
     args.rmsd_limit = rmsd_limit;
@@ -282,6 +284,7 @@ PYBIND11_MODULE(pipeline, m) {
         py::arg("bias") = "no",
         py::arg("bias_k") = 0.0,
         py::arg("gpu_device_id") = 0,
-        py::arg("selected_poses") = ""
+        py::arg("selected_poses") = "",
+        py::arg("refine_top_k") = DockParam::default_refine_top_k
     );
 }

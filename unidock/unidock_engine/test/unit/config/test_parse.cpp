@@ -75,6 +75,7 @@ void require_same_param(const DockParam& a, const DockParam& b){
     REQUIRE(a.constraint_docking == b.constraint_docking); REQUIRE(a.exhaustiveness == b.exhaustiveness);
     REQUIRE(a.randomize == b.randomize); REQUIRE(a.mc_steps == b.mc_steps); REQUIRE(a.opt_steps == b.opt_steps);
     REQUIRE(a.refine_steps == b.refine_steps); REQUIRE(a.num_pose == b.num_pose); REQUIRE(a.rescore_pool == b.rescore_pool);
+    REQUIRE(a.refine_top_k == b.refine_top_k);
     REQUIRE(a.energy_range == b.energy_range); REQUIRE(a.rmsd_limit == b.rmsd_limit);
     REQUIRE(a.tor_prec == b.tor_prec); REQUIRE(a.box_prec == b.box_prec); REQUIRE(a.decomp == b.decomp);
     REQUIRE(a.cluster_atom_indices_per_flex == b.cluster_atom_indices_per_flex);
@@ -283,4 +284,26 @@ TEST_CASE("param_from_args equals parse_config for the same values (search_mode 
     args.search_mode = "balance";
     DockParam balance = param_from_args(args);
     REQUIRE((balance.exhaustiveness == 64 && balance.mc_steps == 200 && balance.opt_steps == 5));
+}
+
+TEST_CASE("YAML and pipeline refinement limits default to 32, zero skips and -1 refines all", "[config][refine_top_k]") {
+    RunConfig run;
+    auto config = YAML::Load(BASE_YAML);
+    PipelineArgs args;
+    REQUIRE(parse_config(config, run).refine_top_k == 32);
+    REQUIRE(param_from_args(args).refine_top_k == 32);
+    for (int limit : {-1, 0, 8, 64}) {
+        config["Advanced"]["refine_top_k"] = limit;
+        args.refine_top_k = limit;
+        const auto yaml_param = parse_config(config, run);
+        const auto api_param = param_from_args(args);
+        REQUIRE(yaml_param.refine_top_k == limit);
+        REQUIRE(api_param.refine_top_k == limit);
+        REQUIRE(yaml_param.refinement_enabled() == (limit != 0));
+        REQUIRE(api_param.refinement_enabled() == (limit != 0));
+    }
+    config["Advanced"]["refine_top_k"] = -2;
+    args.refine_top_k = -2;
+    REQUIRE_THROWS_AS(parse_config(config, run), std::invalid_argument);
+    REQUIRE_THROWS_AS(param_from_args(args), std::invalid_argument);
 }

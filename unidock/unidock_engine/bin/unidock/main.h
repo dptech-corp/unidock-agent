@@ -15,7 +15,9 @@ Advanced:
   randomize: !!bool true    # whether to randomize input pose before performing the global search
   mc_steps: !!int 40        # Monte Carlo random walk steps
   opt_steps: !!int -1       # optimization steps after each MC walk step; -1 to use heuristic strategy
-  refine_steps: !!int 5     # refinement steps after clustering
+  refine_steps: !!int 5     # refinement steps after clustering (0 = off)
+  refine_top_k: !!int 32    # representatives to refine per ligand (0 = off, -1 = all)
+                            # positive limits apply to CUDA grid search and expand to at least max(num_pose, rescore_pool)
   rmsd_limit: !!float 1.0   # minimum RMSD between output poses
   num_pose: !!int 10        # number of the finally generated poses to output
   energy_range: !!float 10  # maximum energy difference between output poses and the best pose
