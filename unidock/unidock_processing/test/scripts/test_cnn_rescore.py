@@ -3,6 +3,7 @@ import os
 import tempfile
 
 import numpy as np
+import pytest
 
 from unidock_processing.cnn_rescore.atom_types import add_properties, gnina_type, iter_records
 from unidock_processing.cnn_rescore.rescore import blend_order, fits_grid, zscore
@@ -74,6 +75,8 @@ def test_config_plumbing():
 
 
 def test_fits_grid_extent_rule():
+    from unidock_processing.cnn_rescore.atom_types import fits_grid as cpu_fits_grid
+    assert fits_grid is cpu_fits_grid
     small = [(0.0, 0.0, 0.0), (5.0, 0.0, 0.0), (0.0, 5.0, 0.0)]
     assert fits_grid(small, [2, 2, 2])
     long = [(0.0, 0.0, 0.0), (30.0, 0.0, 0.0)]                 # 15 A from the centroid: outside the 11.75 A half-edge
@@ -244,6 +247,61 @@ def test_raw_winner_before_rounding_and_stable_exact_ties(tmp_path):
     run(src, lig, rec, out, TiedScorer(), keep=1, ranking="raw")
     [(_, props, _, _)] = iter_records(out)
     assert props["ud2_pose_index"] == "1" and props["ud2_cnn_pose_score"] == "0.9000"
+
+
+def test_raw_grid_error_indices_and_blend(tmp_path, monkeypatch):
+    from unidock_processing.cnn_rescore import rescore
+
+    lig, rec = _minimal_dms_pair(tmp_path)
+    monkeypatch.setattr(rescore, "ligand_types", lambda _: {"lig": [2, 7], "ok": [2, 7], "bad": [2, 7]})
+    good = RECORD.format(k=0, score=-10)
+    bad = RECORD.format(k=9, score=-8).replace("    1.5000", "   31.5000")
+    untagged = bad.replace(">  <ud2_pose_index>\n9\n\n", "")
+    src = tmp_path / "poses.sdf"
+    src.write_text(good + bad + good.replace("lig", "ok") + untagged + bad.replace("lig", "bad"))
+    out = tmp_path / "out.sdf"
+    out.write_text("existing output")
+    with pytest.raises(ValueError) as exc:
+        rescore.run(src, lig, rec, str(out), object(), keep=1, ranking="raw")
+    assert str(exc.value) == "No raw CNN ranking for ligands outside the scoring grid: bad, lig"
+    assert exc.value.outside_grid == {"lig": [9, 2], "bad": [9]}
+    assert out.read_text() == "existing output"
+    reply = rescore.run(src, lig, rec, str(out), _LastPoseScorer(), keep=1, ranking="blend")
+    assert reply["n_skipped"] == 2 and reply["n_poses"] == 1
+    assert [(name, props.get("ud2_cnn_rank")) for name, props, _, _ in iter_records(out)] == [
+        ("lig", None), ("ok", "0"), ("bad", None),
+    ]
+
+
+def test_server_grid_error_propagates_without_touching_sdf(monkeypatch):
+    import threading
+    from pathlib import Path
+    from unidock_processing.cnn_rescore.client import rescore_via_server
+    from unidock_processing.cnn_rescore.rescore import serve
+    from unidock_processing.core.rescore import CNNGridError, run_cnn_rescore
+
+    with tempfile.TemporaryDirectory() as tmp:
+        lig, rec = _minimal_dms_pair(tmp)
+        src = os.path.join(tmp, "poses.sdf")
+        bad = RECORD.format(k=9, score=-8).replace("    1.5000", "   31.5000")
+        Path(src).write_text(bad)
+        sock = os.path.join(tmp, "s.sock")
+        monkeypatch.setenv("UD2_CNN_SOCKET", sock)
+        threading.Thread(target=serve, args=(sock, _LastPoseScorer()), daemon=True).start()
+        for _ in range(200):
+            if rescore_via_server(sock, {"ping": True}, timeout=10):
+                break
+            threading.Event().wait(0.02)
+        else:
+            pytest.fail("CNN test server did not start")
+        with pytest.raises(CNNGridError) as exc:
+            run_cnn_rescore(src, lig, rec, keep=1, gpu_device_id=0)
+        assert isinstance(exc.value, RuntimeError)
+        assert str(exc.value) == ("CNN rescoring server failed: ValueError: No raw CNN ranking for ligands "
+                                  "outside the scoring grid: lig; the engine SDF is unchanged")
+        assert exc.value.outside_grid == {"lig": [9]}
+        assert Path(src).read_text() == bad
+        assert rescore_via_server(sock, {"ping": True}, timeout=10)["ok"]
 
 
 def test_server_honours_keep():

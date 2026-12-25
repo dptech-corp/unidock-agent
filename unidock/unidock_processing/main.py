@@ -18,6 +18,7 @@ logo_description = r"""
 
 available_commands = [
     ('docking', 'unidock_processing.cli.docking'),
+    ('screen_batches', 'unidock_processing.cli.screen_batches'),
     ('protein_prep','unidock_processing.cli.protein_prep')
 ]
 

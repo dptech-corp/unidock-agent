@@ -56,6 +56,32 @@ For a second worker, change the visible GPU to `1` and the socket suffix to `gpu
 in both shells. Each process sees only one GPU, so its local device index stays `0`.
 The docking log reports `CNN rescoring via server` when the worker uses the resident models.
 
+### Overlap screening batches on one GPU
+
+With a resident server from this checkout running as above, use one command per visible GPU.
+
+```bash
+unidock2 screen_batches --retry-pool 48 batch01.yaml batch02.yaml batch03.yaml
+```
+
+Each docking YAML needs a prepared receptor DMS, one ligand SDF with unique nonempty titles,
+and its own output SDF. Set `task: screen`, `search_mode: free`, `cnn_rescore: true`,
+`cnn_ranking: raw`, `num_pose: 1`, `ff_minimize_steps: 0` and local `gpu_device_id: 0`.
+Leave docking plugins disabled. Two CPU processes prepare batches and take turns using
+the GPU. Allow CPU capacity for both processes during startup.
+
+The raw CNN checks grid coverage before inference. If any pose exceeds the grid,
+the worker redocks just the affected ligands together, using their original SDF input
+order, seed and clustering cutoff. It requests 48 poses per affected ligand by default.
+The retry pool must exceed `rescore_pool`. The worker replaces each affected pool
+with the first `rescore_pool` fitting poses in engine index order. Unaffected
+poses stay in place. The CNN scores the complete batch once, preserving FP16 batch order.
+
+Each job publishes its output atomically after verifying one raw-CNN winner per input.
+A missing winner, insufficient replacements or a lost server stops the job and leaves
+its previous output intact. Other jobs already in progress may finish independently.
+The regular `unidock2 docking` command retains its existing failure behavior.
+
 ## What it does
 
 1. Types every atom from the enriched DMS files (engine Vina type + aromatic flag -> gnina atom class; receptor

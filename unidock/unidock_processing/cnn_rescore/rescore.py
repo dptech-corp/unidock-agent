@@ -24,30 +24,29 @@ import numpy as np
 
 if __package__ in (None, ""):                       # run by file path: keep the package __init__ out of this process
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from atom_types import add_properties, iter_records, ligand_types, receptor_atoms
+    from atom_types import GRID_HALF_EDGE, add_properties, fits_grid, iter_records, ligand_types, receptor_atoms
     import grid as _grid
     import models as _models
 else:
-    from unidock_processing.cnn_rescore.atom_types import add_properties, iter_records, ligand_types, receptor_atoms
+    from unidock_processing.cnn_rescore.atom_types import (
+        GRID_HALF_EDGE, add_properties, fits_grid, iter_records, ligand_types, receptor_atoms,
+    )
     from unidock_processing.cnn_rescore import grid as _grid
     from unidock_processing.cnn_rescore import models as _models
 
 logger = logging.getLogger("unidock_processing.cnn_rescore")
-GRID_HALF_EDGE = 23.5 / 2.0          # molgrid dimension of the published models / 2
+
+
+class _OutsideGrid(ValueError):
+    def __init__(self, outside_grid):
+        super().__init__("No raw CNN ranking for ligands outside the scoring grid: " + ", ".join(sorted(outside_grid)))
+        self.outside_grid = outside_grid
 
 
 def zscore(values):
     v = np.asarray(values, dtype=np.float64)
     sd = v.std()
     return (v - v.mean()) / sd if sd > 0 else np.zeros_like(v)
-
-
-def fits_grid(xyz, types, half_edge=GRID_HALF_EDGE):
-    """True when every heavy atom of the pose lies inside the cube the network sees (centred on the heavy-atom centroid)."""
-    heavy = np.asarray([c for c, t in zip(xyz, types) if t >= 0], dtype=np.float64)
-    if len(heavy) == 0:
-        return False
-    return bool(np.all(np.abs(heavy - heavy.mean(axis=0)) <= half_edge))
 
 
 def blend_order(pose_scores, cnn_scores, weight):
@@ -113,10 +112,19 @@ def run(sdf_path, ligand_dms, receptor_dms, out_path, scorer, weight=1.5, batch=
         poses.setdefault(name, []).append((props, xyz, record))
     if not poses:
         raise RuntimeError(f"no poses in {sdf_path}")
-    # ligands the grid cannot hold keep the engine order and get no CNN tags
-    skipped = {name for name, plist in poses.items() if not all(fits_grid(xyz, types[name]) for _, xyz, _ in plist)}
-    if skipped and ranking == "raw":
-        raise ValueError("No raw CNN ranking for ligands outside the scoring grid: " + ", ".join(sorted(skipped)))
+    # Raw ranking needs the full pool. Report all offending indices before scoring or writing anything.
+    skipped = set()
+    outside_grid = {}
+    for name, plist in poses.items():
+        for position, (props, xyz, _) in enumerate(plist):
+            if fits_grid(xyz, types[name]):
+                continue
+            if ranking == "blend":  # keep this ligand in engine order without CNN tags
+                skipped.add(name)
+                break
+            outside_grid.setdefault(name, []).append(int(props.get("ud2_pose_index", position)))
+    if outside_grid:
+        raise _OutsideGrid(outside_grid)
     scored = {name: plist for name, plist in poses.items() if name not in skipped}
     n_poses = sum(len(v) for v in scored.values())
     for name in sorted(skipped):
@@ -191,6 +199,8 @@ def serve(socket_path, scorer, batch=64):
                                                     float(req.get("weight", 1.5)), batch,
                                                     keep=int(req["keep"]) if req.get("keep") is not None else None,
                                                     ranking=req.get("ranking", "raw")))
+                except _OutsideGrid as e:
+                    reply = dict(ok=False, error=f"ValueError: {e}", outside_grid=e.outside_grid)
                 except Exception as e:  # noqa: BLE001 - report to the client, keep serving
                     logger.exception("request failed")
                     reply = dict(ok=False, error=f"{type(e).__name__}: {e}")
