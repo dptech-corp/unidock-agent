@@ -39,6 +39,23 @@ Two ways to run it:
 Precision: fp16 autocast by default. `--precision fp32` on the server, or `UD2_CNN_PRECISION=fp32` for the per-run process, restores the
 reference numbers.
 
+### Repeated batches on multiple GPUs
+
+Run one resident scorer per GPU. Each server handles one request at a time, so give every
+worker its own Unix socket. The following example starts the first server from the repository root.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+export UD2_CNN_SOCKET="${TMPDIR:-/tmp}/ud2_cnn_${USER}_gpu0.sock"
+python unidock/unidock_processing/cnn_rescore/rescore.py --serve "$UD2_CNN_SOCKET" --device cuda:0
+```
+
+Wait for the server to report that the models are loaded. In a second shell, repeat the two
+`export` commands and run the docking batches with `Hardware.gpu_device_id` set to `0`.
+For a second worker, change the visible GPU to `1` and the socket suffix to `gpu1.sock`
+in both shells. Each process sees only one GPU, so its local device index stays `0`.
+The docking log reports `CNN rescoring via server` when the worker uses the resident models.
+
 ## What it does
 
 1. Types every atom from the enriched DMS files (engine Vina type + aromatic flag -> gnina atom class; receptor

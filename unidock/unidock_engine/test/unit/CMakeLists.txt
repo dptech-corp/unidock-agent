@@ -32,6 +32,7 @@ if(USE_CUDA)
             cuda/test_bfgs.cpp
             cuda/pose_step.cu
             cuda/metric_probe.cu
+            cuda/screening_probe.cu
             cuda/test_dof_metric.cpp
             cuda/test_cu_common.cpp
             cuda/test_score_gpu_vs_cpu.cpp

@@ -952,34 +952,30 @@ __device__ __forceinline__ Real cal_e_f_warp(const Tile& tile,
     //    hundreds of times while their neighbors idled. Forces of both atoms go to s_force.
     // Small ligands: the per-lane neighbor walk over the symmetric CSR list is cheaper
     // (dense enough, no atomics). Large / imbalanced ones use the compacted pair list.
-    constexpr int INTRA_COMPACT_MIN_PAIRS = 4096;
-    if (flex_param.npair_intra <= INTRA_COMPACT_MIN_PAIRS){
+    if (flex_param.npair_intra <= INTRA_CSR_MAX_PAIRS){
         for (int i1 = tile.thread_rank(); i1 < natom; i1 += tile.num_threads()){
             const int t1 = flex_param.atom_types[i1];
             const Real x1 = pose->coords[i1 * 3], y1 = pose->coords[i1 * 3 + 1], z1 = pose->coords[i1 * 3 + 2];
             const Real r1 = s_vdw[t1];
             Real fx = 0., fy = 0., fz = 0.;
-            if constexpr (PREFETCH){
-                // Software-pipelined walk: the coordinates and type of neighbour k+1 and the index of k+2
-                // are loaded before pair k is scored, so their latency overlaps the pair math instead of
-                // heading the next pair's dependent chain. Loads beyond the CSR row are predicated off
-                // (the fallback index is a valid atom whose data is never scored); the body exists once.
-                // The list pointer is read unconditionally here: read inside the predicated loads, it was
-                // re-fetched from flex_param on every iteration, a dependent load ahead of the index load.
-                const int* const nbr = flex_param.intra_nbr;
+            if (PREFETCH && flex_param.intra_screen){
+                // Fetch coordinates one edge ahead and packed neighbor data two edges ahead.
+                // At the end of the row repeat the last valid load without scoring it again.
+                const int* const nbr = flex_param.intra_screen;
                 const int k_end = flex_param.intra_start[i1 + 1];
                 int k = flex_param.intra_start[i1];
-                int i2 = k < k_end ? nbr[k] : i1;
-                int i2_next = k + 1 < k_end ? nbr[k + 1] : i2;
+                if (k == k_end) continue;
+                int word = nbr[k];
+                int next = k + 1 < k_end ? nbr[k + 1] : word;
+                int i2 = word >> intra_screen::INDEX_SHIFT;
                 Real x2 = pose->coords[i2 * 3], y2 = pose->coords[i2 * 3 + 1], z2 = pose->coords[i2 * 3 + 2];
-                int t2 = flex_param.atom_types[i2];
 #pragma unroll 1
                 for (; k < k_end; k++){
-                    const int i2_after = k + 2 < k_end ? nbr[k + 2] : i2_next;
+                    const int after = k + 2 < k_end ? nbr[k + 2] : next;
+                    const int i2_next = next >> intra_screen::INDEX_SHIFT;
                     const Real x2_next = pose->coords[i2_next * 3];
                     const Real y2_next = pose->coords[i2_next * 3 + 1];
                     const Real z2_next = pose->coords[i2_next * 3 + 2];
-                    const int t2_next = flex_param.atom_types[i2_next];
                     const Real r_vec_x = x2 - x1;
                     const Real r_vec_y = y2 - y1;
                     const Real r_vec_z = z2 - z1;
@@ -987,7 +983,9 @@ __device__ __forceinline__ Real cal_e_f_warp(const Tile& tile,
                     if (!(rr >= r2_cutoff)){  // same NaN behaviour as the former `if (rr >= r2_cutoff) continue;`
                         Real r = sqrtf(rr);
                         Real f_div_r = 0;
-                        Real e_tmp = Score.eval_ef(r - (r1 + s_vdw[t2]), t1, t2, &f_div_r, atp);
+                        const int t2 = word & intra_screen::TYPE_MASK;
+                        Real e_tmp = Score.eval_ef_pair(r - (r1 + s_vdw[t2]), word & intra_screen::HYDROGEN,
+                                                       word & intra_screen::HYDROPHOBIC, word & intra_screen::HBOND, &f_div_r);
                         e_tmp *= w_intra; f_div_r *= w_intra;
                         curl_warp(e_tmp, f_div_r, v_cap);
                         if (i1 < i2) energy += e_tmp;  // each pair is visited from both ends; count once
@@ -997,7 +995,7 @@ __device__ __forceinline__ Real cal_e_f_warp(const Tile& tile,
                         fy -= f_div_r * r_vec_y;
                         fz -= f_div_r * r_vec_z;
                     }
-                    i2 = i2_next; i2_next = i2_after; t2 = t2_next;
+                    i2 = i2_next; word = next; next = after;
                     x2 = x2_next; y2 = y2_next; z2 = z2_next;
                 }
             } else {

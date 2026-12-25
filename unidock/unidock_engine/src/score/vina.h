@@ -144,6 +144,9 @@ struct FlexParamVina{
     // them wastes about half of every warp in the receptor loop.
     int* heavy_ids = nullptr;    // size: nheavy. indices into the pose coordinate array
     int  nheavy = 0;
+
+    // Optional CUDA screening view in the same order as intra_nbr, with per-pair type flags.
+    const int* intra_screen = nullptr;
 };
 FlexParamVina* alloccp_FlexParamVina_gpu(const FlexParamVina& flex_param_vina, int natom);
 void free_FlexParamVina_gpu(FlexParamVina* flex_param_vina_cu);
@@ -424,6 +427,13 @@ public:
      * @return energy
      */
     SCOPE_INLINE Real eval_ef(Real d, int at1, int at2, Real* out_f, const AtomTypeProps& atp){
+        return eval_ef_pair(d, atp.is_hydrogen[at1] || atp.is_hydrogen[at2],
+                            vn_is_hydrophobic(at1, atp) && vn_is_hydrophobic(at2, atp),
+                            xs_h_bond_possible(at1, at2, atp), out_f);
+    }
+
+    // The CUDA screening loop can resolve these three predicates once per ligand.
+    SCOPE_INLINE Real eval_ef_pair(Real d, bool hydrogen, bool hydrophobic, bool hbond, Real* out_f){
         // add all items of geometrical energy
         Real e = 0;
         *out_f = 0;
@@ -431,7 +441,7 @@ public:
         Real e_tmp = 0;
 
         // ignore all hydrogen atoms (data-driven)
-        if (atp.is_hydrogen[at1] || atp.is_hydrogen[at2]){
+        if (hydrogen){
             return e;
         }
 
@@ -447,12 +457,12 @@ public:
         e += e_tmp;
         *out_f += weight_repulsion * f;
 
-        if (vn_is_hydrophobic(at1, atp) && vn_is_hydrophobic(at2, atp)){
+        if (hydrophobic){
             e_tmp = weight_hydrophobic * vina_hydrophobic(d, &f);
             e += e_tmp;
             *out_f += weight_hydrophobic * f;
         }
-        if (xs_h_bond_possible(at1, at2, atp)){
+        if (hbond){
             e_tmp = weight_hbond * vina_hbond(d, &f);
             e += e_tmp;
             *out_f += weight_hbond * f;

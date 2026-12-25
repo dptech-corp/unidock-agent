@@ -97,6 +97,36 @@ void init_constants(const DockParam& dock_param, const AtomTypeProps& type_props
 void build_intra_csr(const int* pairs, int npair, int natom,
                      std::vector<int>& out_start, std::vector<int>& out_nbr);
 
+// Above this count the compacted kernel reads the pair list instead of the CSR view.
+constexpr int INTRA_CSR_MAX_PAIRS = 4096;
+
+// One int per directed edge. The low byte holds the neighbor type and the
+// symmetric scoring predicates. The remaining bits hold a nonnegative index.
+namespace intra_screen {
+constexpr int TYPE_MASK = 31;
+constexpr int HYDROGEN = 32;
+constexpr int HYDROPHOBIC = 64;
+constexpr int HBOND = 128;
+constexpr int INDEX_SHIFT = 8;
+constexpr int MAX_INDEX = std::numeric_limits<int>::max() >> INDEX_SHIFT;
+static_assert(MAX_VN_TYPES <= TYPE_MASK + 1, "Neighbor type must fit in five bits");
+
+inline void pack(int* dst, int natom, const int* start, const int* nbr,
+                 const int* types, const AtomTypeProps& atp){
+    for (int i = 0; i < natom; ++i){
+        const int t = types[i];
+        for (int k = start[i]; k < start[i + 1]; ++k){
+            const int j = nbr[k], u = types[j];
+            int word = (j << INDEX_SHIFT) | u;
+            if (atp.is_hydrogen[t] || atp.is_hydrogen[u]) word |= HYDROGEN;
+            if (vn_is_hydrophobic(t, atp) && vn_is_hydrophobic(u, atp)) word |= HYDROPHOBIC;
+            if (xs_h_bond_possible(t, u, atp)) word |= HBOND;
+            dst[k] = word;
+        }
+    }
+}
+}  // namespace intra_screen
+
 /**
  * @brief Reorder an intra pair list round-robin over the first atom (host side).
  * The device scores 32 consecutive pairs per batch with shared-memory atomics on both
