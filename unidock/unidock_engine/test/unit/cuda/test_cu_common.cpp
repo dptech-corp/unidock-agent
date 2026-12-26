@@ -4,6 +4,12 @@
 #include "cuda/common.cuh"
 #include "cuda/maps.cuh"
 
+bool check_initial_pose_gpu();
+
+TEST_CASE("Initial pose draws have one owner per stream and valid center bins", "[test_cuda][initial_pose]") {
+    REQUIRE(check_initial_pose_gpu());
+}
+
 std::vector<Real> screening_probe_gpu(const std::vector<Real>& coords, const FlexParamVina& param,
                                       const int* words);
 
