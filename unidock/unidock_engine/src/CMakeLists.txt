@@ -116,13 +116,15 @@ if(USE_CUDA)
     if(NOT UD2_MC_STEP_ANGSTROM MATCHES "^(0|[1-9][0-9]*)([.][0-9]+)?$")
         message(FATAL_ERROR "UD2_MC_STEP_ANGSTROM requires a non-negative decimal number")
     endif()
+    # CUDA probes include the same BFGS templates and must see the engine's metric.
+    target_compile_definitions(${LIB_NAME} PUBLIC
+        UD2_MC_DOF_SCALE=$<BOOL:${UD2_MC_DOF_SCALE}>
+        UD2_MC_DOF_METRIC=${metric_mode}
+        UD2_MC_DOF_COUPLING=${UD2_MC_DOF_COUPLING})
     target_compile_definitions(${LIB_NAME} PRIVATE
         UD2_MC_BOX_BACKTRACK=$<BOOL:${UD2_MC_BOX_BACKTRACK}>
         UD2_MC_KEPT_ALPHA=$<BOOL:${UD2_MC_KEPT_ALPHA}>
         UD2_MC_SKIP_RESET_UPDATE=$<BOOL:${UD2_MC_SKIP_RESET_UPDATE}>
-        UD2_MC_DOF_SCALE=$<BOOL:${UD2_MC_DOF_SCALE}>
-        UD2_MC_DOF_METRIC=${metric_mode}
-        UD2_MC_DOF_COUPLING=${UD2_MC_DOF_COUPLING}
         UD2_MC_CURVATURE_GUARD=$<BOOL:${UD2_MC_CURVATURE_GUARD}>
         UD2_MC_STEP_ANGSTROM=${UD2_MC_STEP_ANGSTROM})
     # OpenMP for the host tail of a task only: task/DockTask.cpp (final scoring over ligands) and

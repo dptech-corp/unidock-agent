@@ -2,7 +2,7 @@
 // Included by bfgs.cuh after the packed matrix-vector and vector dot products.
 #include <limits>
 #ifndef UD2_MC_DOF_METRIC
-#define UD2_MC_DOF_METRIC 0
+#define UD2_MC_DOF_METRIC (UD2_MC_DOF_SCALE ? dof_metric::D3TR : dof_metric::A)
 #endif
 #ifndef UD2_MC_DOF_COUPLING
 #define UD2_MC_DOF_COUPLING 0.95

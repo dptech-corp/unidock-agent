@@ -2,7 +2,7 @@
 // Optional metrics for the first local step of each unconstrained grid MC proposal.
 // All atom coordinates (including hydrogens) and translation are in angstroms.
 #ifndef UD2_MC_DOF_SCALE
-#define UD2_MC_DOF_SCALE 0
+#define UD2_MC_DOF_SCALE 1
 #endif
 #ifndef UD2_MC_CURVATURE_GUARD
 #define UD2_MC_CURVATURE_GUARD 0
