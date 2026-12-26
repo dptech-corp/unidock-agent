@@ -369,15 +369,17 @@ __global__ void __launch_bounds__(TILE_SIZE, MINB) mc_kernel(FlexPose* out_poses
             duplicate_pose_warp(tile, &out_pose, &pose_accepted, dim, flex_topo.natom);
         }
         else{
-            for (int step = 0; step < mc_steps; step++){
-                // 1. mutate conf, PRODUCE a random conf
-                DPrint1("========= MC step %d \n", step);
-
-                PROF_RESET(); PROF_COUNT(PROF_N_MC_STEP);
+            // Score a supplied start once with the same objective and local budget as a proposal.
+            // This extra evaluation competes for best without consuming a mutation or changing the chain.
+            for (int step = randomize ? 0 : -1; step < mc_steps; step++){
+                PROF_RESET();
                 duplicate_pose_warp(tile, &pose_candidate, &pose_accepted, dim, flex_topo.natom);
-
-                mutate_pose_warp<TORLIB>(tile, &pose_candidate, &flex_topo, &state);
-                PROF_MARK(PROF_MUTATE);
+                if (step >= 0){
+                    DPrint1("========= MC step %d \n", step);
+                    PROF_COUNT(PROF_N_MC_STEP);
+                    mutate_pose_warp<TORLIB>(tile, &pose_candidate, &flex_topo, &state);
+                    PROF_MARK(PROF_MUTATE);
+                }
 
                 // todo: add clash-detection for efficiency
 
@@ -405,6 +407,14 @@ __global__ void __launch_bounds__(TILE_SIZE, MINB) mc_kernel(FlexPose* out_poses
                                                       flex_param, fix_param,
                                                       &aux_pose_new, &aux_pose_ori,
                                                       bfgs_v, bfgs_h, &aux_f, opt_steps, CURL_V_CU);
+                }
+
+                if (step < 0){
+                    if (isfinite(pose_candidate.energy)){
+                        duplicate_pose_warp(tile, &out_pose, &pose_candidate, dim, flex_topo.natom);
+                        best_e = pose_candidate.energy;
+                    }
+                    continue;
                 }
 
                 // 2. Metropolis
