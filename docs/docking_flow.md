@@ -788,6 +788,34 @@ Per-ligand greedy clustering (CPU backend):
   - Useful for PROTAC / multi-component systems where only the
     pharmacophore atoms should be compared
 
+**CPU cutoff arithmetic.** For a nonempty selection, `cal_rmsd_pair_cpu`
+subtracts corresponding coordinates, sums the squared components over the
+selected atoms, divides by the selected count and takes the square root.
+Clustering compares the resulting `Real` value using strict `< rmsd_limit`.
+At equality the pair remains separate. The default build uses float and
+`USE_DOUBLE=ON` uses double.
+
+For example, let the limit be 8 Å and let `q` be one quarter of the gap
+from 8 to the next representable value below it. For a single selected
+atom at x coordinates 8 and `q` with equal y and z, the exact separation
+is below 8. Subtraction rounded to nearest in the build precision gives
+8, so the poses can remain separate. Squaring an already rounded difference
+cannot recover the lost offset. Accumulation across axes can also round a
+near tie to the threshold. Precision and contraction settings can affect
+such decisions.
+
+The Catch2 filter `[rmsd_boundary]` exercises 1 and 8 Å, their immediate
+neighbors, two selected atoms and near ties in both precisions when run in
+each CPU build. It checks clustering against the computed RMSD.
+
+Host rescoring and decomposition in `score/score.h` admit a ligand–receptor
+pair when its computed squared distance is strictly below 64 Å². The
+`[contact_boundary]` test checks both paths using a single carbon pair.
+Under round-to-nearest evaluation in the build precision, the offset above
+and a two-axis example both give 64 Å² despite exact separations below
+8 Å. These are arithmetic fixtures for the host pair loop. They do not
+measure how often near ties occur in a docking run.
+
 **CUDA backend (`cluster.cu`):** for every pair of poses with RMSD <
 `rmsd_limit` the higher-energy one is dropped (also when the other pose of
 the pair is itself dropped by a third one). RMSD is taken over all ligand
