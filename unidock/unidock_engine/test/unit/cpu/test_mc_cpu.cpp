@@ -143,6 +143,57 @@ struct MCTestFixture {
 };
 
 
+TEST_CASE("mc_cpu samples a full orientation spiral for each ligand", "[mc][cpu]") {
+    MCTestFixture f{};
+    f.build(0, 0, 0, 0, 0, 0);
+    constexpr int chains = 4, seed = 123;
+    // Rigid, centered unit bonds in four different starting directions.
+    Real inputs[][6] = {
+        {0.5, 0, 0, -0.5, 0, 0}, {0, 0.5, 0, 0, -0.5, 0},
+        {0, 0, 0.5, 0, 0, -0.5}, {-0.5, 0, 0, 0.5, 0, 0},
+    };
+    const std::vector<std::vector<int>> batches = {
+        {0}, {0, 1, 2, 3}, {3, 2, 1, 0}, {0, 1}, {2, 3},
+    };
+    for (const auto& batch : batches) {
+        const int nflex = static_cast<int>(batch.size());
+        std::vector<FlexTopo> topologies(nflex, f.topo);
+        std::vector<FlexParamVina> params(nflex, f.flex_param.param);
+        std::vector<FlexPose> poses(nflex * chains, f.pose);
+        std::vector<Real> coords(nflex * chains * 6);
+        for (int slot = 0; slot < nflex * chains; ++slot) {
+            poses[slot].coords = coords.data() + slot * 6;
+            FlexPose input = f.pose;
+            input.coords = inputs[batch[slot / chains]];
+            duplicate_pose_cpu(&poses[slot], &input, dof_x, 2);
+        }
+
+        // Zero steps exposes initialization without mutation or minimization.
+        mc_cpu(poses.data(), topologies.data(), f.fix_mol, params.data(), f.fix_param,
+               0, 0, nflex, chains, seed, true);
+        for (int slot = 0; slot < nflex * chains; ++slot) {
+            const int ligand = batch[slot / chains], chain = slot % chains;
+            CAPTURE(nflex, ligand, chain, slot);
+            // Replay the single-ligand initializer using the slot's original seed.
+            CPURandom rng(seed + slot * 1000);
+            FlexPose input = f.pose, expected{};
+            input.coords = inputs[ligand];
+            Real reference[6];
+            expected.coords = reference;
+            randomize_pose_cpu(&expected, &input, f.topo, rng, chain, chains);
+            for (int i = 0; i < 6; ++i) {
+                REQUIRE_THAT(poses[slot].coords[i], Catch::Matchers::WithinAbs(reference[i], 1e-6));
+            }
+            if (ligand == 0) {
+                // For a unit x bond, the rotated x component is 2r^2 - 1.
+                const Real dx = poses[slot].coords[0] - poses[slot].coords[3];
+                REQUIRE_THAT(dx, Catch::Matchers::WithinAbs(2 * (chain + 0.5) / chains - 1, 1e-5));
+            }
+        }
+    }
+}
+
+
 // ===================== TEST 1: energy decreases =====================
 
 TEST_CASE("mc_single_pose energy decreases after search", "[mc][cpu]") {
