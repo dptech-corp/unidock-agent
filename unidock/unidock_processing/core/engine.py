@@ -14,14 +14,18 @@ the ring tables against a pipeline module older than that version (its ``__versi
 """
 from contextlib import closing
 from dataclasses import dataclass, field, fields
+from numbers import Integral
 from typing import Any, Dict, List, Optional, Tuple
 import importlib
 import json
+import logging
 import os
 import re
 import sqlite3
 import subprocess
 from shutil import which
+
+import yaml
 
 # The blocks of the core YAML, in the order render_yaml writes them; a plugin block of one of these names is merged
 # into the core block (its keys after the core keys), any other name is a new top-level block after them.
@@ -70,6 +74,12 @@ class EngineConfig:
 
 
 def _yaml_scalar(value: Any) -> str:
+    if isinstance(value, (str, os.PathLike)):
+        text = os.fspath(value)
+        # Quote line breaks so a scalar cannot introduce another block or key.
+        style = '"' if len(text.splitlines()) > 1 or text.endswith(('\r', '\n')) else None
+        scalar = yaml.safe_dump(text, allow_unicode=True, default_style=style, width=2**31 - 1)
+        return scalar.removesuffix('\n...\n').removesuffix('\n')
     if isinstance(value, bool):
         return str(value).lower()
     if isinstance(value, (list, tuple)):
@@ -80,7 +90,33 @@ def _yaml_scalar(value: Any) -> str:
 
 
 def _block_lines(block: Dict[str, Any]) -> str:
-    return "".join(f"  {key}: {_yaml_scalar(value)}\n" for key, value in block.items())
+    return "".join(f"  {_yaml_scalar(key)}: {_yaml_scalar(value)}\n" for key, value in block.items())
+
+
+def _index(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral) or not 0 <= value <= 2**31 - 1:
+        raise ValueError(f"{field_name} requires a non-negative 32-bit integer, got {value!r}")
+    return int(value)
+
+
+def _merge_field(block, name, key, value):
+    if key in block and (type(block[key]) is not type(value) or block[key] != value):
+        raise ValueError(f"Conflicting values for {name}.{key}")
+    block[key] = value
+
+
+def merge_engine_blocks(target: Dict[str, Dict[str, Any]], incoming: Dict[str, Dict[str, Any]]) -> None:
+    """Merge plugin and engine fields by block. Never modify plugin-owned mappings."""
+    for name, fields in incoming.items():
+        block = target.setdefault(name, {})
+        for key, value in fields.items():
+            if (name, key) == ('Advanced', 'cluster_atom_indices'):
+                if value is None:
+                    continue
+                value = [[] if row is None else [_index(i, key) for i in row] for row in value]
+            elif (name, key) == ('Hardware', 'gpu_device_id'):
+                value = _index(value, key)
+            _merge_field(block, name, key, value)
 
 
 def split_extra_blocks(
@@ -98,91 +134,70 @@ def split_extra_blocks(
     return merged, appended
 
 
-def render_yaml(cfg: EngineConfig, extra_blocks: Optional[Dict[str, Dict[str, Any]]] = None) -> str:
-    """The engine YAML text: the core blocks from *cfg*, with the keys of a plugin block named after a core block
-    appended to that block, then one top-level block per other entry of *extra_blocks*."""
-    merged, appended = split_extra_blocks(extra_blocks)
-    extra = {name: _block_lines(block) for name, block in merged.items()}
-    # Build FF-related YAML lines: always pass DMS paths when available
-    # (enables FF energy reporting even without minimization)
-    ff_yaml_lines = ""
+def _resolve_blocks(cfg, extra_blocks):
+    """Build the shared engine settings and keep new plugin arguments for pybind11."""
+    blocks = {
+        'Advanced': {
+            'seed': cfg.seed, 'exhaustiveness': cfg.exhaustiveness, 'randomize': cfg.randomize,
+            'mc_steps': cfg.mc_steps, 'opt_steps': cfg.opt_steps, 'refine_steps': cfg.refine_steps,
+            'refine_top_k': cfg.refine_top_k, 'rmsd_limit': cfg.rmsd_limit, 'num_pose': cfg.num_pose,
+            'rescore_pool': cfg.rescore_pool, 'energy_range': cfg.energy_range, 'tor_lib': cfg.use_tor_lib,
+        },
+        'Hardware': {'ncpu': cfg.ncpu, 'gpu_device_id': _index(cfg.gpu_device_id, 'gpu_device_id')},
+        'Settings': {
+            'task': cfg.task, 'search_mode': cfg.search_mode, 'constraint_docking': cfg.constraint_docking,
+            'decomp': cfg.decomp, 'center_x': cfg.center[0], 'center_y': cfg.center[1], 'center_z': cfg.center[2],
+            'size_x': cfg.box_size[0], 'size_y': cfg.box_size[1], 'size_z': cfg.box_size[2],
+        },
+        'Outputs': {'dir': cfg.output_dir},
+        'Inputs': dict(cfg.inputs),
+    }
+    core_keys = {name: set(block) for name, block in blocks.items()}
+    merge_engine_blocks(blocks, extra_blocks or {})
+    # The FF paths also enable energy reporting without minimization.
     if cfg.ligand_dms and cfg.protein_dms:
-        ff_yaml_lines = (
-            f"  ff_minimize_steps: {cfg.ff_minimize_steps}\n"
-            f"  ligand_dms: {cfg.ligand_dms}\n"
-            f"  protein_dms: {cfg.protein_dms}"
-        )
+        ff = {'ff_minimize_steps': cfg.ff_minimize_steps, 'ligand_dms': cfg.ligand_dms,
+              'protein_dms': cfg.protein_dms}
+        merge_engine_blocks(blocks, {'Advanced': ff})
+        core_keys['Advanced'].update(ff)
+    merge_engine_blocks(blocks, {'Advanced': {'cluster_atom_indices': cfg.cluster_atom_indices_list}})
+    extras = {name: {k: v for k, v in blocks[name].items() if k not in keys}
+              for name, keys in core_keys.items()}
+    return blocks, extras
 
-    # Per-ligand clustering atom indices (optional)
-    cluster_yaml_line = ""
-    if cfg.cluster_atom_indices_list is not None:
-        # Encode as YAML sequence of sequences; None/empty => [] (heavy-atom default)
-        encoded = []
-        for inds in cfg.cluster_atom_indices_list:
-            if inds:
-                encoded.append(list(inds))
-            else:
-                encoded.append([])
-        cluster_yaml_line = f"  cluster_atom_indices: {json.dumps(encoded)}\n"
 
-    # Build enriched DMS input lines (for DMS-only engine path)
-    dms_input_lines = "\n".join(f"  {key}: {value}" for key, value in cfg.inputs.items())
-
-    yaml_content = f"""Advanced:
-  seed: {cfg.seed}
-  exhaustiveness: {cfg.exhaustiveness}
-  randomize: {str(cfg.randomize).lower()}
-  mc_steps: {cfg.mc_steps}
-  opt_steps: {cfg.opt_steps}
-  refine_steps: {cfg.refine_steps}
-  refine_top_k: {cfg.refine_top_k}
-  rmsd_limit: {cfg.rmsd_limit}
-  num_pose: {cfg.num_pose}
-  rescore_pool: {cfg.rescore_pool}
-  energy_range: {cfg.energy_range}
-  tor_lib: {str(cfg.use_tor_lib).lower()}
-{extra['Advanced']}{ff_yaml_lines}
-{cluster_yaml_line}
-Hardware:
-  ncpu: {cfg.ncpu}
-{extra['Hardware']}
-Settings:
-  task: {cfg.task}
-  search_mode: {cfg.search_mode}
-  constraint_docking: {str(cfg.constraint_docking).lower()}
-  decomp: {str(cfg.decomp).lower()}
-  center_x: {cfg.center[0]}
-  center_y: {cfg.center[1]}
-  center_z: {cfg.center[2]}
-  size_x: {cfg.box_size[0]}
-  size_y: {cfg.box_size[1]}
-  size_z: {cfg.box_size[2]}
-{extra['Settings']}
-Outputs:
-  dir: {cfg.output_dir}
-{extra['Outputs']}
-Inputs:
-{dms_input_lines}
-{extra['Inputs']}"""
-    for name, block in appended.items():
-        yaml_content += f"\n{name}:\n" + _block_lines(block)
-    return yaml_content
+def render_yaml(cfg: EngineConfig, extra_blocks: Optional[Dict[str, Dict[str, Any]]] = None) -> str:
+    """Render merged engine settings with exactly one entry per field."""
+    blocks, _ = _resolve_blocks(cfg, extra_blocks)
+    sections = []
+    for name, block in blocks.items():
+        lines = _block_lines(block)
+        if name == 'Advanced' and not (cfg.ligand_dms and cfg.protein_dms):
+            lines += '\n'
+        if name == 'Inputs' and not block:
+            lines += '\n'
+        sections.append(f"{_yaml_scalar(name)}:\n{lines}")
+    return '\n'.join(sections)
 
 
 def find_ud2_binary() -> Optional[str]:
-    """Find the ud2 binary. Check PATH first, then known build locations."""
+    """Prefer PATH, then search each installed or source namespace-package root."""
     ud2_path = which('ud2')
     if ud2_path:
         return ud2_path
 
-    # Check known build locations relative to this package
-    import unidock_engine
-    engine_dir = os.path.dirname(os.path.dirname(unidock_engine.__file__))
-    for build_dir in ['build_cpu', 'build']:
-        candidate = os.path.join(engine_dir, 'unidock_engine', build_dir, 'bin', 'ud2')
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
+    try:
+        import unidock_engine
+    except ModuleNotFoundError as error:
+        if error.name != 'unidock_engine':
+            raise
+        return None
 
+    for root in unidock_engine.__path__:
+        for build_dir in ('build_cpu', 'build', 'api/python'):
+            candidate = os.path.join(root, build_dir, 'bin', 'ud2')
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
     return None
 
 
@@ -302,9 +317,10 @@ def run_engine_subprocess(
     if cfg.ff_minimize_steps > 0:
         _require_ff_version(cfg, extra_blocks, ud2_version(ud2_bin))
     require_engine_blocks(ud2_bin, extra_blocks, cfg.inputs.get('ligand_dms_full'))
+    text = render_yaml(cfg, extra_blocks)
     config_yaml_path = os.path.join(cfg.working_dir, '_ud2_engine_config.yaml')
-    with open(config_yaml_path, 'w') as f:
-        f.write(render_yaml(cfg, extra_blocks))
+    with open(config_yaml_path, 'w', encoding='utf-8') as f:
+        f.write(text)
 
     result = subprocess.run(
         [ud2_bin, config_yaml_path],
@@ -337,14 +353,18 @@ def run_engine_pybind11(cfg: EngineConfig, extra_blocks: Optional[Dict[str, Dict
     A ligand DMS with the ring-bias tables is refused against a pipeline module older than RING_BIAS_MIN_VERSION or
     without a version (pipeline_version; such a module ignores the tables and docks without the ring term, no
     warning); a DMS without them runs on any module."""
-    merged, appended = split_extra_blocks(extra_blocks)
+    blocks, merged = _resolve_blocks(cfg, extra_blocks)
+    _, appended = split_extra_blocks(blocks)
     bias_block = appended.pop('bias', None)
     if appended:
         raise RuntimeError(
             f"the pybind11 engine call has no argument for the plugin blocks {sorted(appended)}; "
             "the ud2 binary is needed for them"
         )
-    extra_kwargs = {key: value for block in merged.values() for key, value in block.items()}
+    extra_kwargs = {}
+    for block in merged.values():
+        for key, value in block.items():
+            _merge_field(extra_kwargs, 'pipeline', key, value)
     if bias_block is not None:
         unknown = sorted(set(bias_block) - set(BIAS_BLOCK_ARGS))
         if unknown:
@@ -357,7 +377,19 @@ def run_engine_pybind11(cfg: EngineConfig, extra_blocks: Optional[Dict[str, Dict
             "pybind11 engine requires enriched DMS files. "
             "Ensure DMS enrichment succeeded."
         )
-    pipeline = importlib.import_module('unidock_engine.api.python.pipeline')
+    # Older native modules exit the interpreter for unknown tasks and silently skip benchmark_one.
+    if cfg.task not in ('screen', 'score', 'mc'):
+        raise ValueError(f"Unsupported pybind11 task {cfg.task!r}. Expected screen, score or mc.")
+    try:
+        pipeline = importlib.import_module('unidock_engine.api.python.pipeline')
+    except ImportError as error:
+        raise RuntimeError(
+            "Cannot load the ud2 Python pipeline. Install the engine or put a working ud2 binary on PATH."
+        ) from error
+    logging.getLogger(__name__).warning(
+        "Using pybind11 pipeline %s (version %s). Search presets may differ from the ud2 binary.",
+        getattr(pipeline, '__file__', 'unknown'), getattr(pipeline, '__version__', 'unknown'),
+    )
     if cfg.ff_minimize_steps > 0:
         _require_ff_version(cfg, extra_blocks, pipeline_version(pipeline) or ())
     if 'selected_poses' in cfg.inputs:
@@ -399,6 +431,6 @@ def run_engine_pybind11(cfg: EngineConfig, extra_blocks: Optional[Dict[str, Dict
         constraint_docking=cfg.constraint_docking,
         decomp=cfg.decomp,
         ff_minimize_steps=cfg.ff_minimize_steps,
-        gpu_device_id=cfg.gpu_device_id,
+        gpu_device_id=blocks['Hardware']['gpu_device_id'],
         **extra_kwargs,
     )

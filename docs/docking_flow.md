@@ -253,8 +253,12 @@ Pybind11 (`pipeline.so`):
 | free | (user values) | (user values) | (user values) |
 
 **Note:** The two entry points use different preset values. The Python runner
-calls the `ud2` binary; its pybind11 fallback in `core/engine.py` is currently
-not reached, because with no `ud2` on PATH `find_ud2_binary()` raises `TypeError`.
+prefers `ud2` on PATH, then checks the engine package for a binary and finally
+tries the pybind11 pipeline. Record the entry point and effective search budget
+when comparing runs. The same mode name can select different budgets.
+The fallback logs the loaded module path and version. It accepts only
+`screen`, `score` and `mc`. Older extensions can terminate the calling
+interpreter on native errors. Use the binary for process isolation.
 
 ---
 
