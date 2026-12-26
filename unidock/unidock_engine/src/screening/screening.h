@@ -37,6 +37,11 @@ static constexpr int NTorsionThresholds[NGroup] = {SmallConfig.MAX_NUM_OF_TORSIO
 /// Select the backend and return the batch budget in MB. Fixed poses need only host memory.
 int setup_screening_backend(const DockParam& params, int gpu_device_id);
 
+// Rows in the request follow the original ligand order, even when grouping changes it.
+void validate_atom_selections(const DockParam& params, const UDFlexMolList& ligands);
+DockParam batch_parameters(const DockParam& params, const std::vector<int>& group,
+                           int offset, int count);
+
 void run_screening(UDFixMol & dpfix_mol, UDFlexMolList &dpflex_mols, const std::vector<std::string>& fns_flex,
                    const std::string &dp_out, DockParam& dock_param, int device_max_memory,
                    const std::vector<Real>& vdw_radii = {},

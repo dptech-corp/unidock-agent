@@ -197,13 +197,6 @@ void RunDockingPipeline(
     if (task == "score") set_score_task(dock_param);
     const int max_memory = setup_screening_backend(dock_param, gpu_device_id);
 
-    if (!dock_param.constrained_atom_indices_per_flex.empty() &&
-        dock_param.constrained_atom_indices_per_flex.size() != flex_mol_list.size()) {
-        spdlog::warn("constrained_atom_indices size ({}) != nflex ({}); ignoring.",
-                     dock_param.constrained_atom_indices_per_flex.size(), flex_mol_list.size());
-        dock_param.constrained_atom_indices_per_flex.clear();
-    }
-
     // Create output directory if it doesn't exist
     if (!std::filesystem::exists(output_dir)) {
         try {

@@ -2,6 +2,44 @@
 #include <limits>
 #include <numeric>
 #include "cluster/cluster.h"
+#include "screening/screening.h"
+
+TEST_CASE("Atom selections follow original IDs across grouping and split batches", "[cluster][batch]") {
+    DockParam p;
+    p.cluster_atom_indices_per_flex = {{0}, {}, {2, 1}};
+    p.constrained_atom_indices_per_flex = {{}, {0}, {1}};
+    UDFlexMolList ligands(3);
+    for (int i = 0; i < 3; ++i) ligands[i].natom = i + 1;
+    REQUIRE_NOTHROW(validate_atom_selections(p, ligands));
+    const std::vector<int> group{2, 0, 1};
+    const auto first = batch_parameters(p, group, 0, 2);
+    const auto last = batch_parameters(p, group, 2, 1);
+    using Rows = std::vector<std::vector<int>>;
+    REQUIRE(first.cluster_atom_indices_per_flex == Rows{{2, 1}, {0}});
+    REQUIRE(first.constrained_atom_indices_per_flex == Rows{{1}, {}});
+    REQUIRE(last.cluster_atom_indices_per_flex == Rows{{}});
+    REQUIRE(last.constrained_atom_indices_per_flex == Rows{{0}});
+    p.cluster_atom_indices_per_flex.clear();
+    REQUIRE(batch_parameters(p, group, 1, 1).cluster_atom_indices_per_flex.empty());
+    REQUIRE(p.constrained_atom_indices_per_flex == Rows{{}, {0}, {1}});
+}
+
+TEST_CASE("Invalid atom selections fail before batching", "[cluster][batch]") {
+    UDFlexMolList ligands(2);
+    ligands[0].natom = 3;
+    ligands[1].natom = 1;
+    DockParam p;
+    REQUIRE_NOTHROW(validate_atom_selections(p, ligands));
+    for (auto* rows : {&p.cluster_atom_indices_per_flex, &p.constrained_atom_indices_per_flex}) {
+        *rows = {{0}};
+        REQUIRE_THROWS_AS(validate_atom_selections(p, ligands), std::invalid_argument);
+        *rows = {{}, {-1}};
+        REQUIRE_THROWS_AS(validate_atom_selections(p, ligands), std::invalid_argument);
+        *rows = {{}, {1}};
+        REQUIRE_THROWS_AS(validate_atom_selections(p, ligands), std::invalid_argument);
+        rows->clear();
+    }
+}
 
 TEST_CASE("Only active grid refinement limits the cluster list", "[cluster][refine_top_k]") {
     DockParam p;
