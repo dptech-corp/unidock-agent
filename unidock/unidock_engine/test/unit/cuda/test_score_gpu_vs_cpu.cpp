@@ -365,6 +365,38 @@ TEST_CASE("gpu vs cpu: angular hbond, receptor hydroxyl (cone hydrogen) ... liga
 }
 
 
+// A central difference across the hard 8 Å pair cutoff includes the energy
+// jump. In TYK2, +2e-4 rad on torsion 0 moves ligand atom 14 past that cutoff
+// for receptor particle 1441. Choose the step from geometry alone.
+static Real tyk2_fd_step(const FixMol& fix, const FlexTopo& topo, const FlexPose& pose, int tor){
+    auto same_contacts = [&](Real step){
+        std::vector<Real> xyz(pose.coords, pose.coords + 3 * topo.natom);
+        std::vector<Real> angles(pose.dihedrals, pose.dihedrals + topo.ntorsion);
+        FlexPose trial = pose;
+        trial.coords = xyz.data();
+        trial.dihedrals = angles.data();
+        apply_grad_update_dihe_cpu(&trial, &topo, tor, step, true);
+        for (int i = 0; i < topo.natom; ++i){
+            if (topo.vn_types[i] == VN_TYPE_H) continue;
+            for (int j = 0; j < fix.natom; ++j){
+                auto inside = [&](const Real* coords){
+                    const Real dx = coords[3*i] - fix.coords[3*j];
+                    const Real dy = coords[3*i+1] - fix.coords[3*j+1];
+                    const Real dz = coords[3*i+2] - fix.coords[3*j+2];
+                    return dx*dx + dy*dy + dz*dz < Real(64);
+                };
+                if (inside(pose.coords) != inside(trial.coords)) return false;
+            }
+        }
+        return true;
+    };
+    Real h = Real(2e-4);
+    if (!same_contacts(h) || !same_contacts(-h)) h /= 2;
+    REQUIRE(same_contacts(h));
+    REQUIRE(same_contacts(-h));
+    return h;
+}
+
 TEST_CASE("gpu vs cpu: real system tyk2 (enriched DMS)", "[gpu_vs_cpu][real]"){
     AtomTypeProps atp; init_default_atom_type_props(atp);
 
@@ -447,8 +479,7 @@ TEST_CASE("gpu vs cpu: real system tyk2 (enriched DMS)", "[gpu_vs_cpu][real]"){
         if (elec) REQUIRE(std::fabs(c.e - e_no_elec) > Real(0.01));  // the Coulomb term changes the energy
 
         // Central finite differences of the torsion gradient (CPU dihedral update on copies).
-        // Two step sizes: convergence toward the analytic value distinguishes curvature from a
-        // wrong gradient. Only the converged (smaller) step is asserted.
+        // The coarse step is diagnostic. Assert the smaller, contact-preserving step.
         auto e_gpu_at = [&](int i_tor, Real dtheta){
             std::vector<Real> c2 = coords, d2 = dihedrals;
             FlexPose p2 = pose; p2.coords = c2.data(); p2.dihedrals = d2.data();
@@ -456,13 +487,13 @@ TEST_CASE("gpu vs cpu: real system tyk2 (enriched DMS)", "[gpu_vs_cpu][real]"){
             return eval_gpu(fix, fp, param, p2, topo).e;
         };
         for (int i_tor = 0; i_tor < topo.ntorsion; i_tor++){
-            const Real h1 = 1e-3, h2 = 2e-4;
+            const Real h1 = 1e-3, h2 = tyk2_fd_step(fix, topo, pose, i_tor);
             Real fd1 = (e_gpu_at(i_tor, h1) - e_gpu_at(i_tor, -h1)) / (2 * h1);
             Real fd2 = (e_gpu_at(i_tor, h2) - e_gpu_at(i_tor, -h2)) / (2 * h2);
-            printf("[tyk2 angular=%d grid=%d] torsion %d: axis(%d->%d) rotated %d atoms | cpu grad %.4f | gpu grad %.4f | central fd h=1e-3 %.4f h=2e-4 %.4f\n",
+            printf("[tyk2 angular=%d grid=%d] torsion %d: axis(%d->%d) rotated %d atoms | cpu grad %.4f | gpu grad %.4f | central fd h=1e-3 %.4f h=%g %.4f\n",
                    (int)angular, (int)use_device_grid, i_tor, topo.axis_atoms[i_tor*2], topo.axis_atoms[i_tor*2+1],
                    topo.rotated_inds[i_tor*2+1] - topo.rotated_inds[i_tor*2] + 1,
-                   c.dihe_g[i_tor], g.dihe_g[i_tor], fd1, fd2);
+                   c.dihe_g[i_tor], g.dihe_g[i_tor], fd1, h2, fd2);
             CHECK_THAT(g.dihe_g[i_tor], Catch::Matchers::WithinAbs(fd2, Real(0.05) * std::max(Real(1), std::fabs(fd2))));
         }
         require_same(c, g, topo.ntorsion, tol);
@@ -856,10 +887,10 @@ TEST_CASE("gpu vs cpu: real system tyk2 with position bias", "[gpu_vs_cpu][real]
             return eval_gpu(fix, fp, param, p2, topo).e;
         };
         for (int i_tor = 0; i_tor < topo.ntorsion; i_tor++){
-            const Real h2 = 2e-4;
+            const Real h2 = tyk2_fd_step(fix, topo, pose, i_tor);
             Real fd2 = (e_gpu_at(i_tor, h2) - e_gpu_at(i_tor, -h2)) / (2 * h2);
-            printf("[tyk2 bias=%s] torsion %d | cpu grad %.4f | gpu grad %.4f | central fd h=2e-4 %.4f\n",
-                   bias_name(bt), i_tor, c.dihe_g[i_tor], g.dihe_g[i_tor], fd2);
+            printf("[tyk2 bias=%s] torsion %d | cpu grad %.4f | gpu grad %.4f | central fd h=%g %.4f\n",
+                   bias_name(bt), i_tor, c.dihe_g[i_tor], g.dihe_g[i_tor], h2, fd2);
             CHECK_THAT(g.dihe_g[i_tor], Catch::Matchers::WithinAbs(fd2, Real(0.05) * std::max(Real(1), std::fabs(fd2))));
         }
         require_same(c, g, topo.ntorsion, tol);

@@ -267,7 +267,7 @@ void DockTask::run_cluster(){
     const int limit = grid_refinement_limit(dock_param, use_grid_now);
     const int total = cluster_cu(clustered_pose_inds_cu, &npose_clustered, &clustered_pose_inds_list, flex_pose_list_cu, flex_topo_list_cu,
         aux_list_e_cu, aux_list_cluster_cu, aux_rmsd_ij_cu,
-        nflex, dock_param.exhaustiveness, dock_param.rmsd_limit, limit);
+        nflex, dock_param.exhaustiveness, dock_param.rmsd_limit, limit, dock_param.cluster_atom_indices_per_flex);
     spdlog::info("Clustering is done. {} poses are left.", total);
     if (limit > 0)
         spdlog::info("GRID refinement selected {} of {} poses (limit {} per ligand).", npose_clustered, total, limit);

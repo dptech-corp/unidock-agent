@@ -61,7 +61,7 @@ CDK4_3LIG_SDF = os.path.join(BATCH_LIGAND_DATA_DIR, 'cdk4_3lig.sdf')
 EXPECTED_ATOM_COUNTS = {'MOL_0': 39, 'MOL_1': 53, 'MOL_2': 39}
 
 
-def _mock_read_gaff2_types_from_dms(dms_path):
+def _mock_read_gaff2_types_from_dms(dms_path, rdkit_mol=None):
     """Return dummy GAFF2 types matching the atom count encoded in the DMS filename."""
     for mol_name, n_atoms in EXPECTED_ATOM_COUNTS.items():
         if mol_name in os.path.basename(dms_path):
@@ -123,7 +123,7 @@ def test_batch_ligand_topology_single_ligand(_mock_msys):
 
         with patch(
             'unidock_processing.core.dms.read_gaff2_types_from_dms',
-            side_effect=lambda p: (['ca'] * 39, [0.0] * 39),
+            side_effect=lambda p, mol: (['ca'] * 39, [0.0] * 39),
         ):
             builder = UnidockLigandTopologyBuilder(
                 [single_sdf],

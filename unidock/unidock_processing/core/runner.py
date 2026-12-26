@@ -372,30 +372,22 @@ class UnidockProtocolRunner(object):
         atom_info_json_path = os.path.join(self.working_dir_name, '_receptor_atom_info.json')
         dms_path = builder.receptor_parameterized_dms_file_name
 
-        script = f'''
-import msys, json, sys
-from unidock_processing.unidocktools.protein_topology import prepare_receptor_residue_mol_list
-from unidock_processing.unidocktools.unidock_vina_atom_types import VINA_ATOM_TYPE_DICT
+        # Keep MSYS conversion isolated, while using the same particle-ID
+        # mapping as in-process analysis. Paths are data, not Python literals.
+        script = """
+import json
+import sys
+from unidock_processing.unidocktools.unidock_receptor_topology_builder import UnidockReceptorTopologyBuilder
 
-receptor_sys = msys.LoadDMS("{dms_path}")
-protein_mol, protein_residues, cofactor_residues = prepare_receptor_residue_mol_list(receptor_sys)
-
-atom_info_list = []
-for res_list in [protein_residues, cofactor_residues]:
-    for res_mol in res_list:
-        for atom in res_mol.GetAtoms():
-            atom_info_list.append([
-                atom.GetDoubleProp("x"), atom.GetDoubleProp("y"), atom.GetDoubleProp("z"),
-                VINA_ATOM_TYPE_DICT[atom.GetProp("vina_atom_type")],
-                atom.GetDoubleProp("atom_charge"),
-            ])
-
-with open("{atom_info_json_path}", "w") as f:
-    json.dump(atom_info_list, f)
-'''
+builder = UnidockReceptorTopologyBuilder(sys.argv[1])
+builder.generate_receptor_topology()
+builder.analyze_receptor_topology()
+with open(sys.argv[2], "w") as output:
+    json.dump(builder.atom_info_nested_list, output)
+"""
         try:
             result = subprocess.run(
-                [sys.executable, '-c', script],
+                [sys.executable, '-c', script, dms_path, atom_info_json_path],
                 capture_output=True, timeout=600
             )
             if result.returncode == 0 and os.path.exists(atom_info_json_path):
@@ -520,6 +512,13 @@ with open("{atom_info_json_path}", "w") as f:
         unidock_ligand_topology_builder.generate_batch_ligand_topology()
         unidock_ligand_topology_builder.get_summary_ligand_info_dict()
 
+        # Use the same molecular graph for enrichment as for DMS generation.
+        # The covalent plugin removes its attachment markers before writing DMS.
+        for plugin in self.plugins:
+            unidock_ligand_topology_builder.ligand_mol_list = [
+                plugin.ligand_for_dms(mol) for mol in unidock_ligand_topology_builder.ligand_mol_list
+            ]
+
         ## Enrich DMS files with topology data for C++ engine
         self._produce_enriched_dms(
             unidock_ligand_topology_builder,
@@ -545,6 +544,12 @@ with open("{atom_info_json_path}", "w") as f:
                 minimize_selected_sdf(selected, self.docking_pose_sdf_file_name,
                                       self.working_dir_name, self._run_engine)
         else:
+            # Both raw CNN and the SDF collector read the whole directory.
+            # Keep previous batches intact when a caller reuses a working directory.
+            if os.listdir(self.unidock2_output_dir_name):
+                self.unidock2_output_dir_name = tempfile.mkdtemp(
+                    prefix="unidock2_output_", dir=self.working_dir_name
+                )
             self._run_engine()
             if not raw_cnn:
                 self._collect_engine_poses(self.unidock2_output_dir_name, self.docking_pose_sdf_file_name)
@@ -557,11 +562,12 @@ with open("{atom_info_json_path}", "w") as f:
     @staticmethod
     def _collect_engine_poses(directory, destination):
         files = sorted(name for name in os.listdir(directory) if name.endswith(".sdf"))
-        if files:
-            with open(destination, "w") as out:
-                for name in files:
-                    with open(os.path.join(directory, name)) as inp:
-                        shutil.copyfileobj(inp, out)
+        if not files:
+            raise FileNotFoundError(f"Engine wrote no SDF files in {directory}")
+        with open(destination, "w") as out:
+            for name in files:
+                with open(os.path.join(directory, name)) as inp:
+                    shutil.copyfileobj(inp, out)
 
     def _prepare_receptor(self) -> 'UnidockReceptorTopologyBuilder':
         """The receptor topology builder, prepared: the plugins' annotate_receptor runs on the constructed builder

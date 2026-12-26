@@ -8,6 +8,7 @@
 #include <spdlog/spdlog.h>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <set>
 #include <numeric>
@@ -61,7 +62,10 @@ struct SqliteStmt {
     }
 
     bool step() {
-        return sqlite3_step(stmt) == SQLITE_ROW;
+        const int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) return true;
+        if (rc == SQLITE_DONE) return false;
+        throw std::runtime_error(sqlite3_errmsg(sqlite3_db_handle(stmt)));
     }
 
     int col_int(int i)    { return sqlite3_column_int(stmt, i); }
@@ -121,6 +125,74 @@ void read_atom_params(sqlite3* db, FFAtomParams& out, const TableScope& scope = 
 int count_particles(sqlite3* db) {
     SqliteStmt q(db, "SELECT COUNT(*) FROM particle");
     return q.step() ? q.col_int(0) : 0;
+}
+
+// Check storage class and range before SQLite can coerce NULL, text or a large
+// integer to a valid-looking 32-bit atom index.
+int read_index(SqliteStmt& q, int col, const char* field) {
+    if (sqlite3_column_type(q.stmt, col) != SQLITE_INTEGER)
+        throw std::runtime_error(fmt::format("Expected an integer in {}", field));
+    const auto index = sqlite3_column_int64(q.stmt, col);
+    if (index < 0 || index > std::numeric_limits<int>::max())
+        throw std::runtime_error(fmt::format("Invalid {} {}", field, index));
+    return static_cast<int>(index);
+}
+
+enum class AtomSource { receptor, ligand, merged };
+
+// Match the default Vina element rules used by the DMS writers. Met_D also
+// covers elements with no specific type. The receptor writer falls back to it
+// for B and At, which have dedicated types in the ligand writer.
+bool matches_element(int type, int anum, AtomSource source) {
+    static constexpr int elements[] = {
+        1, 5, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 9, 14, 15, 16, 17, 35, 53, 85
+    };
+    static_assert(std::size(elements) == VN_TYPE_Met_D);
+    if (type != VN_TYPE_Met_D) return elements[type] == anum;
+    if (source == AtomSource::receptor && (anum == 5 || anum == 85)) return true;
+    return std::find(std::begin(elements), std::end(elements), anum) == std::end(elements);
+}
+
+// Merge two ordered cursors in a single pass. An inner join would hide orphans
+// and missing assignments. Validate every atom before any box or H filtering.
+template<class Consume>
+void read_typed_atoms(sqlite3* db, const AtomTypeProps& types, AtomSource source, Consume consume) {
+    SqliteStmt p(db, source == AtomSource::receptor ?
+        "SELECT id, x, y, z, charge, anum, resname, resid, chain, name FROM particle ORDER BY id" :
+        "SELECT id, x, y, z, charge, anum FROM particle ORDER BY id");
+    SqliteStmt a(db, source == AtomSource::merged ?
+        "SELECT atom_id, vina_type, molecule_id FROM ud2_atom_props ORDER BY atom_id" :
+        "SELECT atom_id, vina_type FROM ud2_atom_props ORDER BY atom_id");
+    int previous = -1;
+    while (p.step()) {
+        const int id = read_index(p, 0, "particle.id");
+        if (id == previous)
+            throw std::runtime_error(fmt::format("Duplicate particle.id {}", id));
+        if (!a.step())
+            throw std::runtime_error(fmt::format("Missing ud2_atom_props for atom {}", id));
+        const int key = read_index(a, 0, "ud2_atom_props.atom_id");
+        if (key < id)
+            throw std::runtime_error(fmt::format("Duplicate or orphan ud2_atom_props for atom {}", key));
+        if (key > id)
+            throw std::runtime_error(fmt::format("Missing ud2_atom_props for atom {}", id));
+        if (sqlite3_column_type(a.stmt, 1) != SQLITE_INTEGER ||
+            sqlite3_column_type(p.stmt, 5) != SQLITE_INTEGER)
+            throw std::runtime_error(fmt::format(
+                "Expected integer ud2_atom_props.vina_type and particle.anum for atom {}", id));
+        const auto type = sqlite3_column_int64(a.stmt, 1);
+        const auto anum = sqlite3_column_int64(p.stmt, 5);
+        if (type < 0 || type >= types.num_types || type > VN_TYPE_Met_D ||
+            anum < 1 || anum > 118 || !matches_element(type, anum, source))
+            throw std::runtime_error(fmt::format(
+                "Invalid ud2_atom_props for atom {}: vina_type {} with atomic number {}", id, type, anum));
+        const int mol_id = source == AtomSource::merged ? read_index(a, 2, "ud2_atom_props.molecule_id") : 0;
+        consume(p, id, static_cast<int>(type), mol_id);
+        previous = id;
+    }
+    if (a.step())
+        throw std::runtime_error(fmt::format("Duplicate or orphan ud2_atom_props for atom {}",
+                                             read_index(a, 0, "ud2_atom_props.atom_id")));
+    if (previous < 0) throw std::runtime_error("Cannot read ud2_atom_props for an empty particle table");
 }
 
 } // anonymous namespace
@@ -827,22 +899,14 @@ void read_ligand_dms_full(const std::string& dms_path,
     // --- 1. Read per-atom data ---
     // Coordinates and charges from particle table; vina types from ud2_atom_props
     {
-        SqliteStmt q(db.db,
-            "SELECT p.id, p.x, p.y, p.z, p.charge, "
-            "       ua.vina_type "
-            "FROM particle p "
-            "JOIN ud2_atom_props ua ON p.id = ua.atom_id "
-            "ORDER BY p.id");
-
         Real coords_sum[3] = {0};
-        while (q.step()) {
-            if (sqlite3_column_int64(q.stmt, 0) != static_cast<sqlite3_int64>(out_flex.charges.size()))
-                throw std::runtime_error("Misaligned ligand ud2_atom_props in " + dms_path);
+        read_typed_atoms(db.db, type_props, AtomSource::ligand, [&](SqliteStmt& q, int id, int vina_type, int) {
+            if (static_cast<size_t>(id) != out_flex.charges.size())
+                throw std::runtime_error(fmt::format("Misaligned ligand ud2_atom_props for atom {}", id));
             Real x = static_cast<Real>(q.col_dbl(1));
             Real y = static_cast<Real>(q.col_dbl(2));
             Real z = static_cast<Real>(q.col_dbl(3));
             Real charge = static_cast<Real>(q.col_dbl(4));
-            int vina_type = q.col_int(5);
 
             out_flex.coords.push_back(x);
             out_flex.coords.push_back(y);
@@ -852,10 +916,8 @@ void read_ligand_dms_full(const std::string& dms_path,
             coords_sum[0] += x;
             coords_sum[1] += y;
             coords_sum[2] += z;
-        }
+        });
         out_flex.natom = static_cast<int>(out_flex.charges.size());
-        if (out_flex.natom != count_particles(db.db))
-            throw std::runtime_error("Incomplete ligand ud2_atom_props in " + dms_path);
         if (out_flex.natom > 0) {
             out_flex.center[0] = coords_sum[0] / out_flex.natom;
             out_flex.center[1] = coords_sum[1] / out_flex.natom;
@@ -1014,6 +1076,37 @@ void read_ligand_dms_full(const std::string& dms_path,
 }
 
 
+Box receptor_read_box(const DockParam& params, const std::string& ligand_path, bool score_task) {
+    Box box = params.box;
+    // Fixed scoring loads its receptor before the individual batches and ranks.
+    // Expand only its read bounds. Keep the ordinary search and FF crops intact.
+    if (score_task && params.ff_minimize_steps == 0) {
+        auto include = [&](Real x, Real y, Real z) {
+            box.x_lo = std::min(box.x_lo, x); box.x_hi = std::max(box.x_hi, x);
+            box.y_lo = std::min(box.y_lo, y); box.y_hi = std::max(box.y_hi, y);
+            box.z_lo = std::min(box.z_lo, z); box.z_hi = std::max(box.z_hi, z);
+        };
+        if (params.selected_poses.empty()) {
+            SqliteDB db(ligand_path);
+            SqliteStmt atoms(db.db, "SELECT x, y, z FROM particle");
+            while (atoms.step()) include(atoms.col_dbl(0), atoms.col_dbl(1), atoms.col_dbl(2));
+        } else {
+            SqliteDB db(params.selected_poses);
+            SqliteStmt ranks(db.db, "SELECT xyz FROM selected_poses");
+            while (ranks.step()) {
+                std::istringstream xyz(ranks.col_str(0));
+                Real x, y, z;
+                while (xyz >> x >> y >> z) include(x, y, z);
+            }
+        }
+    }
+    constexpr Real cutoff = 8;
+    box.x_lo -= cutoff; box.x_hi += cutoff;
+    box.y_lo -= cutoff; box.y_hi += cutoff;
+    box.z_lo -= cutoff; box.z_hi += cutoff;
+    return box;
+}
+
 void read_receptor_dms_full(const std::string& dms_path,
                             const Box& box,
                             UDFixMol& out_fix,
@@ -1022,32 +1115,23 @@ void read_receptor_dms_full(const std::string& dms_path,
     spdlog::info("Reading enriched receptor DMS: {}", dms_path);
     SqliteDB db(dms_path);
 
-    bool has_ud2 = table_exists(db.db, "ud2_atom_props");
-
-    // DMS atom ID → compacted heavy-atom index (for RecDonorHTopo)
+    // Keep all H coordinates for donor geometry, even outside the heavy-atom crop.
+    struct HCoord { Real x, y, z, q; };
+    std::unordered_map<int, HCoord> h_atoms;
     std::unordered_map<int, int> dms_id_to_compact;
-
-    if (has_ud2) {
-        // Read from enriched DMS: particle + ud2_atom_props
-        SqliteStmt q(db.db,
-            "SELECT p.id, p.x, p.y, p.z, p.charge, "
-            "       ua.vina_type, p.resname, p.resid, p.chain, p.name "
-            "FROM particle p "
-            "JOIN ud2_atom_props ua ON p.id = ua.atom_id "
-            "ORDER BY p.id");
-
+    {
         int compact_idx = 0;
         std::map<ResidueKey, int> res_map;
-        while (q.step()) {
-            int dms_id = q.col_int(0);
-            int vina_type = q.col_int(5);
-            if (type_props.is_hydrogen[vina_type]) continue;  // skip H
-
+        read_typed_atoms(db.db, type_props, AtomSource::receptor, [&](SqliteStmt& q, int dms_id, int vina_type, int) {
             Real x = static_cast<Real>(q.col_dbl(1));
             Real y = static_cast<Real>(q.col_dbl(2));
             Real z = static_cast<Real>(q.col_dbl(3));
 
-            if (!box.is_inside(x, y, z)) continue;  // box filter
+            if (type_props.is_hydrogen[vina_type]) {
+                h_atoms[dms_id] = {x, y, z, static_cast<Real>(q.col_dbl(4))};
+                return;
+            }
+            if (!box.is_inside(x, y, z)) return;
 
             out_fix.coords.push_back(x);
             out_fix.coords.push_back(y);
@@ -1071,9 +1155,7 @@ void read_receptor_dms_full(const std::string& dms_path,
                 res_idx = it->second;
             }
             out_fix.atom_to_residue.push_back(res_idx);
-        }
-    } else {
-        spdlog::warn("Receptor DMS has no ud2_atom_props; cannot populate UDFixMol");
+        });
     }
 
     out_fix.natom = static_cast<int>(out_fix.charges.size());
@@ -1081,31 +1163,10 @@ void read_receptor_dms_full(const std::string& dms_path,
     spdlog::info("  Receptor residues in box: {}", out_fix.residues.size());
 
     // Build RecDonorHTopo: receptor donor-H side table for angular HBond scoring
-    if (has_ud2 && out_fix.natom > 0) {
-        // Step 1: Read H atom coordinates (DMS ID → coords)
-        struct HCoord { Real x, y, z, q; };
-        std::unordered_map<int, HCoord> h_atoms;
-        {
-            SqliteStmt q(db.db,
-                "SELECT p.id, p.x, p.y, p.z, ua.vina_type, p.charge "
-                "FROM particle p "
-                "JOIN ud2_atom_props ua ON p.id = ua.atom_id "
-                "ORDER BY p.id");
-            while (q.step()) {
-                int vina_type = q.col_int(4);
-                if (!type_props.is_hydrogen[vina_type]) continue;
-                int dms_id = q.col_int(0);
-                h_atoms[dms_id] = {
-                    static_cast<Real>(q.col_dbl(1)),
-                    static_cast<Real>(q.col_dbl(2)),
-                    static_cast<Real>(q.col_dbl(3)),
-                    static_cast<Real>(q.col_dbl(5))
-                };
-            }
-        }
+    if (out_fix.natom > 0) {
         out_fix.charges_ua = out_fix.charges;  // heavy-atom charges, hydrogens folded in below
 
-        // Step 2: Read bond table, collect bonded H coords per compacted donor and one
+        // Read bond table, collect bonded H coords per compacted donor and one
         //         bonded heavy neighbour (antecedent) per compacted atom
         std::vector<std::vector<Real>> h_coords_per_atom(out_fix.natom);
         std::vector<int> antecedent(out_fix.natom, -1);
@@ -1211,19 +1272,22 @@ static std::vector<MolBoundary> read_mol_boundaries(sqlite3* db) {
         "FROM ud2_molecules ORDER BY molecule_id");
     while (q.step()) {
         MolBoundary mb;
-        mb.molecule_id = q.col_int(0);
+        mb.molecule_id = read_index(q, 0, "ud2_molecules.molecule_id");
         const char* name = reinterpret_cast<const char*>(
             sqlite3_column_text(q.stmt, 1));
         mb.mol_name = name ? name : "";
-        mb.atom_offset = q.col_int(2);
-        mb.natom = q.col_int(3);
+        mb.atom_offset = read_index(q, 2, "ud2_molecules.atom_offset");
+        mb.natom = read_index(q, 3, "ud2_molecules.natom");
+        if (!mb.natom || mb.atom_offset > std::numeric_limits<int>::max() - mb.natom ||
+            (!result.empty() && mb.molecule_id == result.back().molecule_id))
+            throw std::runtime_error(fmt::format("Invalid ud2_molecules boundary for molecule {}", mb.molecule_id));
         result.push_back(mb);
     }
     return result;
 }
 
 
-/// Rows of one molecule-keyed table (ud2_atom_props, ud2_root_atoms, ...) grouped by molecule_id.
+/// Rows of one molecule-keyed table (ud2_root_atoms, ud2_torsions, ...) grouped by molecule_id.
 /// The protocol runner writes these tables without a molecule_id index, so a "WHERE molecule_id = k"
 /// query per ligand scans the whole table: quadratic in the ligand count (16.6 s of a 2,000-ligand
 /// read, 66 s at 4,000). Each table is read once instead, on first use, and a ligand takes its rows
@@ -1296,7 +1360,26 @@ void read_multi_ligand_dms_full(const std::string& dms_path,
 
     // Molecule-keyed tables, each read once (see MolBuckets). A row keeps the column values exactly as
     // the per-ligand loop reads them (same sqlite3_column_* call on the same stored value).
-    struct AtomRow { sqlite3_int64 id; bool id_int; double x, y, z, charge; int vina_type; };
+    struct AtomRow { int id, vina_type; Real x, y, z, charge; };
+    std::unordered_map<int, std::vector<AtomRow>> atoms;
+    for (const auto& mb : boundaries) atoms.try_emplace(mb.molecule_id);
+    read_typed_atoms(db.db, type_props, AtomSource::merged, [&](SqliteStmt& q, int id, int type, int mol_id) {
+        auto bucket = atoms.find(mol_id);
+        if (bucket == atoms.end())
+            throw std::runtime_error(fmt::format("Unknown molecule {} in ud2_atom_props for atom {}", mol_id, id));
+        bucket->second.push_back({id, type, static_cast<Real>(q.col_dbl(1)), static_cast<Real>(q.col_dbl(2)),
+                                  static_cast<Real>(q.col_dbl(3)), static_cast<Real>(q.col_dbl(4))});
+    });
+    for (const auto& mb : boundaries) {
+        const auto& rows = atoms.at(mb.molecule_id);
+        if (rows.size() != static_cast<size_t>(mb.natom))
+            throw std::runtime_error(fmt::format("Incomplete ligand ud2_atom_props for molecule {}", mb.molecule_id));
+        for (int i = 0; i < mb.natom; ++i) {
+            if (rows[i].id != mb.atom_offset + i)
+                throw std::runtime_error(fmt::format("Misaligned ud2_atom_props for molecule {} at atom {}",
+                                                     mb.molecule_id, rows[i].id));
+        }
+    }
     struct TorsionRow {
         sqlite3_int64 key; bool key_int; int tor_id; int atoms[4]; double dihedral;
         bool mobile_null; std::string mobile;
@@ -1305,7 +1388,6 @@ void read_multi_ligand_dms_full(const std::string& dms_path,
     struct ChargeRow { int atom_id, formal_charge; };
     struct StereoRow { int p0, p1, stereo; };
     struct PropRow { bool both; std::string key, value; };
-    MolBuckets<AtomRow> atom_buckets;
     MolBuckets<int> root_buckets;
     MolBuckets<TorsionRow> torsion_buckets;
     MolBuckets<RangeRow> range_buckets;
@@ -1313,17 +1395,6 @@ void read_multi_ligand_dms_full(const std::string& dms_path,
     MolBuckets<StereoRow> stereo_buckets;
     MolBuckets<PropRow> prop_buckets;
     bool props_scan_order = false;   // ud2_sdf_properties has no index: per-ligand rows come in rowid order
-    auto atom_row = [](SqliteStmt& q, int c) {
-        AtomRow r;
-        r.id_int = sqlite3_column_type(q.stmt, c) == SQLITE_INTEGER;
-        r.id = sqlite3_column_int64(q.stmt, c);
-        r.x = q.col_dbl(c + 1);
-        r.y = q.col_dbl(c + 2);
-        r.z = q.col_dbl(c + 3);
-        r.charge = q.col_dbl(c + 4);
-        r.vina_type = q.col_int(c + 5);
-        return r;
-    };
     auto torsion_row = [](SqliteStmt& q, int c) {
         TorsionRow r;
         r.key_int = sqlite3_column_type(q.stmt, c) == SQLITE_INTEGER;
@@ -1358,56 +1429,16 @@ void read_multi_ligand_dms_full(const std::string& dms_path,
 
         // --- 1. Per-atom data (coords, types) ---
         {
-            if (!atom_buckets.loaded) {
-                load_mol_buckets(db.db,
-                    "SELECT ua.molecule_id, p.id, p.x, p.y, p.z, p.charge, ua.vina_type "
-                    "FROM particle p "
-                    "JOIN ud2_atom_props ua ON p.id = ua.atom_id",
-                    atom_buckets, [&](SqliteStmt& q) { return atom_row(q, 1); });
-            }
-            // ORDER BY p.id: the sorted bucket is that order when the ids are distinct integers
-            std::vector<AtomRow> rows;
-            bool from_bucket = atom_buckets.usable;
-            if (from_bucket) {
-                rows = atom_buckets.of(mol_id);
-                for (const auto& r : rows) from_bucket = from_bucket && r.id_int;
-            }
-            if (from_bucket) {
-                std::sort(rows.begin(), rows.end(),
-                          [](const AtomRow& a, const AtomRow& b) { return a.id < b.id; });
-                for (size_t i = 1; i < rows.size(); i++) from_bucket = from_bucket && rows[i - 1].id < rows[i].id;
-            }
-            if (!from_bucket) {
-                std::string sql =
-                    "SELECT p.id, p.x, p.y, p.z, p.charge, "
-                    "       ua.vina_type "
-                    "FROM particle p "
-                    "JOIN ud2_atom_props ua ON p.id = ua.atom_id "
-                    "WHERE ua.molecule_id = " + std::to_string(mol_id) +
-                    " ORDER BY p.id";
-                rows = query_rows<AtomRow>(db.db, sql, [&](SqliteStmt& q) { return atom_row(q, 0); });
-            }
-
             Real coords_sum[3] = {0};
-            if (static_cast<int>(rows.size()) != na)
-                throw std::runtime_error(fmt::format("Incomplete ligand ud2_atom_props for molecule {}", mol_id));
-            for (const auto& r : rows) {
-                if (r.id != off + static_cast<int>(flex.charges.size()))
-                    throw std::runtime_error(fmt::format("Misaligned ligand ud2_atom_props for molecule {}", mol_id));
-                Real x = static_cast<Real>(r.x);
-                Real y = static_cast<Real>(r.y);
-                Real z = static_cast<Real>(r.z);
-                Real charge = static_cast<Real>(r.charge);
-                int vina_type = r.vina_type;
-
-                flex.coords.push_back(x);
-                flex.coords.push_back(y);
-                flex.coords.push_back(z);
-                flex.vina_types.push_back(vina_type);
-                flex.charges.push_back(charge);
-                coords_sum[0] += x;
-                coords_sum[1] += y;
-                coords_sum[2] += z;
+            for (const auto& r : atoms.at(mol_id)) {
+                flex.coords.push_back(r.x);
+                flex.coords.push_back(r.y);
+                flex.coords.push_back(r.z);
+                flex.vina_types.push_back(r.vina_type);
+                flex.charges.push_back(r.charge);
+                coords_sum[0] += r.x;
+                coords_sum[1] += r.y;
+                coords_sum[2] += r.z;
             }
             flex.natom = static_cast<int>(flex.charges.size());
             if (flex.natom > 0) {

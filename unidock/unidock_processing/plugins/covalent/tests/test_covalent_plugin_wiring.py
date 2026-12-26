@@ -265,6 +265,9 @@ def _stub_receptor_builder(monkeypatch, tmp_path, **kwargs):
     DMS (no fepfixer / utop / msys conversion here)."""
     from unidock_processing.unidocktools import unidock_receptor_topology_builder as receptor_mod
     residues = [_residue('GLY', 24, '', GLY_ATOMS, GLY_BONDS), _residue('CYX', 25, '', CYS_ATOMS, CYS_BONDS)]
+    for idx, atom in enumerate(a for residue in residues for a in residue.GetAtoms()):
+        atom.SetIntProp('internal_atom_idx', idx)
+    monkeypatch.setattr(receptor_mod, '_particle_ids', lambda path: list(range(len(GLY_ATOMS) + len(CYS_ATOMS))))
     monkeypatch.setattr(receptor_mod.msys, 'LoadDMS', lambda path: path)
     monkeypatch.setattr(receptor_mod, 'prepare_receptor_residue_mol_list', lambda system: (None, residues, []))
     builder = receptor_mod.UnidockReceptorTopologyBuilder('receptor.dms', working_dir_name=str(tmp_path), **kwargs)

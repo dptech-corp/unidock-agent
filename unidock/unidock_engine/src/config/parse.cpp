@@ -140,6 +140,32 @@ static void set_refine_top_k(DockParam& dp, int limit){
     dp.refine_top_k = limit;
 }
 
+// Use the same screen policy for YAML and the binding. Task overrides and
+// the per-batch opt_steps heuristic are applied later.
+static void apply_search_preset(DockParam& dp, const std::string& mode, bool constrained){
+    constexpr int factor = USE_CUDA ? 2 : 1;
+    if (mode == "fast"){
+        dp.exhaustiveness = 64 * factor;
+        dp.mc_steps = 20;
+    } else if (mode == "balance"){
+        dp.exhaustiveness = 128 * factor;
+        dp.mc_steps = 30;
+    } else if (mode == "detail"){
+        dp.exhaustiveness = 256 * factor;
+        dp.mc_steps = 40;
+    } else if (mode != "free"){
+        throw std::invalid_argument("Unsupported search_mode '" + mode +
+                                    "' (expected fast, balance, detail or free)");
+    }
+
+    if (dp.opt_steps < 0){
+        dp.opt_steps = -1;
+        spdlog::info("Use heuristic method to decide opt_steps");
+    }
+    set_constraint_docking(dp, constrained);
+    if (constrained) set_randomize(dp, false);
+}
+
 // Capture the typed inputs before presets, task overrides and batch sizing.
 // The binding already filled its defaults. Only YAML distinguishes omitted keys.
 static void log_search_preset(const char* route, const std::string& mode, const DockParam& dp,
@@ -175,10 +201,6 @@ DockParam parse_config(const YAML::Node& config, RunConfig& run){
     dock_param.mc_steps = get_config_with_err<int>(config, "Advanced", "mc_steps", mc_steps);
     dock_param.opt_steps = get_config_with_err<int>(config, "Advanced", "opt_steps", dock_param.opt_steps);
     const int requested_opt_steps = dock_param.opt_steps;
-    if (dock_param.opt_steps < 0){ //heuristic
-        dock_param.opt_steps = -1;
-        spdlog::info("Use heuristic method to decide opt_steps");
-    }
 
     dock_param.refine_steps = get_config_with_err<int>(config, "Advanced", "refine_steps", dock_param.refine_steps);
     if (config["Advanced"] && config["Advanced"]["refine_top_k"]) {
@@ -318,42 +340,13 @@ DockParam parse_config(const YAML::Node& config, RunConfig& run){
     const int requested_chains = dock_param.exhaustiveness;
     const int requested_mc_steps = dock_param.mc_steps;
     const bool requested_randomize = dock_param.randomize;
-    if (search_mode == "fast"){
-#if USE_CUDA
-        dock_param.exhaustiveness = 128;
-#else
-        dock_param.exhaustiveness = 64;
-#endif
-        dock_param.mc_steps = 20;
-    } else if (search_mode == "balance"){
-#if USE_CUDA
-        dock_param.exhaustiveness = 256;
-#else
-        dock_param.exhaustiveness = 128;
-#endif
-        dock_param.mc_steps = 30;
-    } else if (search_mode == "detail"){
-#if USE_CUDA
-        dock_param.exhaustiveness = 512;
-#else
-        dock_param.exhaustiveness = 256;
-#endif
-        dock_param.mc_steps = 40;
-    } else if (search_mode == "free"){
-        //
-    } else{
-        spdlog::critical("Not supported search_mode: {} doesn't belong to (fast, balance, detail, free)" , search_mode);
-        exit(1);
-    }
+    const bool constrained = get_config_with_err<bool>(config, "Settings", "constraint_docking", false);
+    apply_search_preset(dock_param, search_mode, constrained);
 
     if (dock_param.exhaustiveness < ncpu) {
         spdlog::warn("Low exhaustiveness doesn't utilize all CPUs");
     }
 
-    set_constraint_docking(dock_param, get_config_with_err<bool>(config, "Settings", "constraint_docking", false));
-    if (dock_param.constraint_docking){
-        set_randomize(dock_param, false);
-    }
     dock_param.decomp = get_config_with_err<bool>(config, "Settings", "decomp", false);
     dock_param.angular_hbond = get_config_with_err<bool>(config, "Settings", "angular_hbond", true);
 
@@ -452,36 +445,11 @@ DockParam param_from_args(const PipelineArgs& args){
     // Bias
     set_bias(dock_param, bias_type_from_name(args.bias), args.bias_k);
 
-    if (args.search_mode == "fast"){
-        dock_param.exhaustiveness = 64;
-        dock_param.mc_steps = 30;
-        dock_param.opt_steps = 3;
-    } else if (args.search_mode == "balance"){
-        dock_param.exhaustiveness = 64;
-        dock_param.mc_steps = 200;
-        dock_param.opt_steps = 5;
-    } else if (args.search_mode == "detail"){
-        dock_param.exhaustiveness = 512;
-        dock_param.mc_steps = 300;
-        dock_param.opt_steps = 5;
-    } else if (args.search_mode == "free"){
-        //
-    } else{
-        throw std::invalid_argument("Unsupported search_mode '" + args.search_mode +
-                                    "' (expected fast, balance, detail or free)");
-    }
+    apply_search_preset(dock_param, args.search_mode, args.constraint_docking);
 
     if (dock_param.exhaustiveness < std::thread::hardware_concurrency()) {
         spdlog::warn("Low exhaustiveness doesn't utilize all CPUs");
     }
-
-    set_constraint_docking(dock_param, args.constraint_docking);
-    // NOTE: constraint docking used to force randomize=false here, which meant
-    // randomize_pose_cpu never ran and every pose started from the same input
-    // conformation -- exhaustiveness bought short MC walks from one point, not
-    // independent starts.  randomize_pose_cpu already honours the constraint
-    // (it zeroes the centre/orientation update and randomises only torsions),
-    // so the caller's choice is respected.
 
     dock_param.cluster_atom_indices_per_flex = args.cluster_atom_indices;
     dock_param.constrained_atom_indices_per_flex = args.constrained_atom_indices;

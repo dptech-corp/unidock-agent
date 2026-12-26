@@ -19,6 +19,10 @@
 
 struct sqlite3;   // <sqlite3.h> typedefs this struct; the readers below take the open handle
 
+/// The receptor crop includes the interaction shell around every fixed pose.
+/// The box used for the ligand's out-of-box penalty remains unchanged.
+Box receptor_read_box(const DockParam& params, const std::string& ligand_path, bool score_task);
+
 /// Per-atom force field parameters read from a DMS file.
 struct FFAtomParams {
     std::vector<Real> sigma;     // LJ sigma, Angstrom

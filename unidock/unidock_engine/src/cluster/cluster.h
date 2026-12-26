@@ -35,6 +35,7 @@ inline void select_refinement_candidates(std::vector<int>& ids, const std::vecto
 int cluster_cu(int* out_clustered_pose_inds_cu, int* out_npose_clustered, std::vector<std::vector<int>>* clustered_pose_inds_list,
                 const FlexPose* poses_cu, const FlexTopo* list_flex_topo,
                 Real* aux_list_e_cu, int* aux_list_cluster_cu, int* aux_rmsd_ij_cu,
-                int nflex, int exhaustiveness, Real rmsd_limit, int refine_limit);
+                int nflex, int exhaustiveness, Real rmsd_limit, int refine_limit,
+                const std::vector<std::vector<int>>& atom_indices = {});
 
 #endif //CLUSTER_H

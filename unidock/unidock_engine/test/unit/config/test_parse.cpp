@@ -1,7 +1,7 @@
 //
 // config/parse.cpp: the bias block (with its ring sub-block) and its Advanced aliases give the same DockParam, the block wins when both are
 // given, constraint docking turns randomize off and sets the policy, and the pipeline's param_from_args equals
-// parse_config for the same values (search_mode free: the two routes keep their own presets otherwise).
+// parse_config for the same search settings.
 //
 
 #include <catch2/catch_amalgamated.hpp>
@@ -281,22 +281,17 @@ TEST_CASE("param_from_args equals parse_config for the same values (search_mode 
         require_same_param(from_yaml, from_args);
     }
 
-    // the pipeline honours the caller's randomize under constraint docking (the binary turns it off)
+    // Both routes preserve the supplied constrained start.
     args.bias = "no"; args.bias_k = 0.0;
     args.constraint_docking = true; args.randomize = true;
     DockParam constrained = param_from_args(args);
     REQUIRE((constrained.constraint_docking && constrained.policy.static_root && constrained.policy.keep_template_hydrogens));
-    REQUIRE((constrained.randomize && constrained.policy.randomize));
+    REQUIRE((!constrained.randomize && !constrained.policy.randomize));
     args.cluster_atom_indices = {{0, 1}, {}};
     args.constrained_atom_indices = {{3}, {4, 5}};
     DockParam lists = param_from_args(args);
     REQUIRE(lists.cluster_atom_indices_per_flex == args.cluster_atom_indices);
     REQUIRE(lists.constrained_atom_indices_per_flex == args.constrained_atom_indices);
-
-    // the pipeline's own presets (unchanged from pipeline.cpp)
-    args.search_mode = "balance";
-    DockParam balance = param_from_args(args);
-    REQUIRE((balance.exhaustiveness == 64 && balance.mc_steps == 200 && balance.opt_steps == 5));
 }
 
 TEST_CASE("YAML and pipeline refinement limits default to 32, zero skips and -1 refines all", "[config][refine_top_k]") {
@@ -337,17 +332,17 @@ struct BudgetLog {
 };
 }
 
-TEST_CASE("Search budgets retain route-specific presets and report the original request", "[config][budget]") {
-    struct Preset { const char* mode; int cli_chains, cli_mc, api_chains, api_mc, api_opt; };
+TEST_CASE("Search presets match across routes and report the original request", "[config][budget]") {
+    struct Preset { const char* mode; int chains, mc; };
     const int factor = USE_CUDA ? 2 : 1;
     const Preset presets[] = {
-        {"fast", 64 * factor, 20, 64, 30, 3},
-        {"balance", 128 * factor, 30, 64, 200, 5},
-        {"detail", 256 * factor, 40, 512, 300, 5},
-        {"free", 11, 13, 11, 13, 0},
+        {"fast", 64 * factor, 20},
+        {"balance", 128 * factor, 30},
+        {"detail", 256 * factor, 40},
+        {"free", 11, 13},
     };
     for (const auto& preset : presets) {
-        for (int opt : {-1, 7}) {
+        for (int opt : {-2, -1, 0, 7}) {
             for (bool constrained : {false, true}) {
                 CAPTURE(preset.mode, opt, constrained);
                 auto config = YAML::Load(BASE_YAML);
@@ -367,10 +362,12 @@ TEST_CASE("Search budgets retain route-specific presets and report the original 
                 for (bool api : {false, true}) {
                     BudgetLog log;
                     const auto dp = api ? param_from_args(args) : parse_config(config, run);
-                    REQUIRE(dp.exhaustiveness == (api ? preset.api_chains : preset.cli_chains));
-                    REQUIRE(dp.mc_steps == (api ? preset.api_mc : preset.cli_mc));
-                    REQUIRE(dp.opt_steps == (api && preset.api_opt ? preset.api_opt : opt));
-                    REQUIRE(dp.randomize == (api || !constrained));
+                    REQUIRE(dp.exhaustiveness == preset.chains);
+                    REQUIRE(dp.mc_steps == preset.mc);
+                    REQUIRE(dp.opt_steps == (opt < 0 ? -1 : opt));
+                    REQUIRE(dp.randomize == !constrained);
+                    REQUIRE(dp.policy.randomize == dp.randomize);
+                    REQUIRE(dp.policy.static_root == constrained);
                     REQUIRE(dp.constraint_docking == constrained);
                     const auto text = log.stream.str();
                     REQUIRE(text.find(api ? "stage=preset route=pybind" : "stage=preset route=cli") != std::string::npos);
@@ -385,6 +382,38 @@ TEST_CASE("Search budgets retain route-specific presets and report the original 
             }
         }
     }
+}
+
+TEST_CASE("Free search keeps an explicit budget and a supplied start", "[config][budget]") {
+    RunConfig run;
+    auto config = YAML::Load(BASE_YAML);
+    PipelineArgs args;
+    args.search_mode = "free";
+    args.randomize = false;
+    args.exhaustiveness = 512;
+    args.mc_steps = 40;
+    args.opt_steps = 12;
+    config["Advanced"]["randomize"] = false;
+    config["Advanced"]["opt_steps"] = 12;
+    for (const auto& dp : {parse_config(config, run), param_from_args(args)}) {
+        REQUIRE(dp.exhaustiveness == 512);
+        REQUIRE(dp.mc_steps == 40);
+        REQUIRE(dp.opt_steps == 12);
+        REQUIRE_FALSE(dp.randomize);
+        REQUIRE_FALSE(dp.policy.randomize);
+    }
+}
+
+TEST_CASE("Unknown search modes throw on both routes without terminating the caller", "[config][budget]") {
+    RunConfig run;
+    auto config = YAML::Load(BASE_YAML);
+    PipelineArgs args;
+    args.search_mode = "unknown";
+    config["Settings"]["search_mode"] = args.search_mode;
+    REQUIRE_THROWS_AS(parse_config(config, run), std::invalid_argument);
+    REQUIRE_THROWS_AS(param_from_args(args), std::invalid_argument);
+    REQUIRE_NOTHROW(parse(BASE_YAML));
+    REQUIRE_NOTHROW(param_from_args(PipelineArgs{}));
 }
 
 TEST_CASE("Missing YAML budgets stay distinguishable from explicit defaults", "[config][budget]") {

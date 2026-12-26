@@ -22,11 +22,11 @@ def test_fixed_pose_score_without_gpu(tmp_path, selected):
     with sqlite3.connect(f"{ligand.as_uri()}?mode=ro", uri=True) as db:
         xyz = np.array(db.execute("SELECT x, y, z FROM particle ORDER BY id").fetchall())
 
-    # Reference Vina scores from the original single-pose and selected-pose paths.
-    expected = [(xyz, -2.758, -2.764)]
+    # Reference Vina scores for the receptor typed by particle ID.
+    expected = [(xyz, -9.510, -7.872)]
     if selected:
         # The less favorable pose comes first to catch unintended sorting.
-        expected.insert(0, (xyz + [1.0, 0, 0], 3.072, 2.085))
+        expected.insert(0, (xyz + [1.0, 0, 0], -1.035, -1.401))
         with sqlite3.connect(tmp_path / "selected.sqlite") as db:
             db.execute("CREATE TABLE selected_poses (name TEXT, rank INTEGER, xyz TEXT)")
             for rank, (coords, _, _) in enumerate(expected):

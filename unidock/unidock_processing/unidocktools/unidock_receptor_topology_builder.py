@@ -1,5 +1,8 @@
 import os
 import logging
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 from shutil import copyfile, which
 import msys
 
@@ -20,6 +23,13 @@ from unidock_processing.unidocktools.receptor_tleap_parameters import (
 from unidock_processing.unidocktools.unidock_vina_atom_types import VINA_ATOM_TYPE_DICT
 
 logger = logging.getLogger(__name__)
+
+
+def _particle_ids(path):
+    """Map dense MSYS atom indices back to particle IDs, including DMS files with gaps."""
+    with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        return [row[0] for row in db.execute("SELECT id FROM particle ORDER BY id")]
+
 
 class UnidockReceptorTopologyBuilder(object):
     def __init__(
@@ -129,60 +139,24 @@ class UnidockReceptorTopologyBuilder(object):
             from unidock_processing.plugins.covalent.receptor import CovalentReceptorHook
             CovalentReceptorHook(self).prepare_covalent_bond_on_residue()
 
-        num_protein_residues = len(self.protein_residue_property_mol_list)
-        num_cofactor_residues = len(self.cofactor_residue_property_mol_list)
-
-        num_protein_atoms = 0
-        for protein_residue_idx in range(num_protein_residues):
-            protein_residue_property_mol = self.protein_residue_property_mol_list[
-                protein_residue_idx
-            ]
-            num_protein_atoms += protein_residue_property_mol.GetNumAtoms()
-
-        num_cofactor_atoms = 0
-        for cofactor_residue_idx in range(num_cofactor_residues):
-            cofactor_residue_property_mol = self.cofactor_residue_property_mol_list[
-                cofactor_residue_idx
-            ]
-            num_cofactor_atoms += cofactor_residue_property_mol.GetNumAtoms()
-
-        num_receptor_atoms = num_protein_atoms + num_cofactor_atoms
-        self.atom_info_nested_list = [None] * num_receptor_atoms
-        atom_idx = 0
-
-        for protein_residue_idx in range(num_protein_residues):
-            protein_residue_property_mol = self.protein_residue_property_mol_list[
-                protein_residue_idx
-            ]
-            for atom in protein_residue_property_mol.GetAtoms():
-                vina_atom_type = atom.GetProp("vina_atom_type")
-
-                atom_info_list = [None] * 5
-                atom_info_list[0] = atom.GetDoubleProp("x")
-                atom_info_list[1] = atom.GetDoubleProp("y")
-                atom_info_list[2] = atom.GetDoubleProp("z")
-                atom_info_list[3] = VINA_ATOM_TYPE_DICT[vina_atom_type]
-                atom_info_list[4] = atom.GetDoubleProp("atom_charge")
-
-                self.atom_info_nested_list[atom_idx] = atom_info_list
-                atom_idx += 1
-
-        for cofactor_residue_idx in range(num_cofactor_residues):
-            cofactor_residue_property_mol = self.cofactor_residue_property_mol_list[
-                cofactor_residue_idx
-            ]
-            for atom in cofactor_residue_property_mol.GetAtoms():
-                vina_atom_type = atom.GetProp("vina_atom_type")
-
-                atom_info_list = [None] * 5
-                atom_info_list[0] = atom.GetDoubleProp("x")
-                atom_info_list[1] = atom.GetDoubleProp("y")
-                atom_info_list[2] = atom.GetDoubleProp("z")
-                atom_info_list[3] = VINA_ATOM_TYPE_DICT[vina_atom_type]
-                atom_info_list[4] = atom.GetDoubleProp("atom_charge")
-
-                self.atom_info_nested_list[atom_idx] = atom_info_list
-                atom_idx += 1
+        # Protein and cofactor residues are grouped separately. Their traversal
+        # order is unrelated to the DMS order, even for a protein containing HIS.
+        ids = _particle_ids(self.receptor_parameterized_dms_file_name)
+        rows = {}
+        for residues in (self.protein_residue_property_mol_list, self.cofactor_residue_property_mol_list):
+            for residue in residues:
+                for atom in residue.GetAtoms():
+                    idx = atom.GetIntProp("internal_atom_idx")
+                    if not 0 <= idx < len(ids) or idx in rows:
+                        raise ValueError(f"Invalid or duplicate receptor atom index {idx}")
+                    rows[idx] = [
+                        atom.GetDoubleProp("x"), atom.GetDoubleProp("y"), atom.GetDoubleProp("z"),
+                        VINA_ATOM_TYPE_DICT[atom.GetProp("vina_atom_type")],
+                        atom.GetDoubleProp("atom_charge"), ids[idx],
+                    ]
+        if self.covalent_residue_atom_info_list is None and len(rows) != len(ids):
+            raise ValueError(f"Receptor topology covers {len(rows)} of {len(ids)} particles")
+        self.atom_info_nested_list = [rows[idx] for idx in sorted(rows)]
 
     def analyze_receptor_topology_vina_only(self):
         """Fallback receptor analysis that reads the DMS via msys directly,
@@ -241,6 +215,7 @@ class UnidockReceptorTopologyBuilder(object):
                 return "O_DA" if any(n.atomic_number == 1 for n in neighbours) else "O_A"
             return ELEMENT_TO_VINA.get(z, "Met_D")
 
+        ids = _particle_ids(self.receptor_parameterized_dms_file_name)
         self.atom_info_nested_list = [None] * num_receptor_atoms
         for atom_idx in range(num_receptor_atoms):
             atom = receptor_msys_system.atom(atom_idx)
@@ -259,7 +234,7 @@ class UnidockReceptorTopologyBuilder(object):
             atom_info_list[2] = float(pos[2])
             atom_info_list[3] = vina_type_int
             atom_info_list[4] = 0.0  # charge placeholder
-            self.atom_info_nested_list[atom_idx] = atom_info_list
+            self.atom_info_nested_list[atom_idx] = atom_info_list + [ids[atom_idx]]
 
         logger.info(
             f"Receptor analyzed (Vina-only, connectivity typing): {num_receptor_atoms} atoms"

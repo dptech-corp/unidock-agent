@@ -26,10 +26,7 @@ int setup_screening_backend(const DockParam& params, int gpu_device_id) {
 #if USE_CUDA
     int count = 0;
     checkCUDA(cudaGetDeviceCount(&count));
-    if (count == 0) {
-        spdlog::critical("No CUDA device is found!");
-        exit(1);
-    }
+    if (count == 0) throw std::runtime_error("No CUDA device is available");
     checkCUDA(cudaSetDevice(gpu_device_id));
     spdlog::info("Set GPU device id to {:d}", gpu_device_id);
     size_t avail, total;

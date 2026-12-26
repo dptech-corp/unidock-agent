@@ -2,7 +2,7 @@
 // The one config parser of the engine (plan step 5e): the YAML of the ud2 binary and the arguments of the Python
 // pipeline both become a DockParam here, so a new block or key is added once. parse_config carries every key,
 // default, range check, warning and log line that bin/unidock/main.cpp read until step 5; param_from_args carries
-// the argument handling of api/python/pipeline.cpp (its own search_mode presets, the caller's randomize honoured).
+// the argument handling of api/python/pipeline.cpp. Both use the same search presets and constraint policy.
 // The bias has its own top-level block `bias: {type: no|pos|align, k: <Real>}`, with the optional sub-block
 // `ring: {k, s, d0}` of the aromatic-ring term (defaults 30, 3, 1; plan step 6); Advanced.bias / Advanced.bias_k
 // are read as aliases for one release, with a deprecation warning (the block wins when both are given). The pipeline
@@ -62,7 +62,7 @@ struct PipelineArgs {
     int refine_top_k = DockParam::default_refine_top_k;
 };
 
-/// The DockParam of the pipeline arguments (the box, the search settings, the pipeline's search_mode presets,
+/// The DockParam of the pipeline arguments (the box, the search settings, the shared search_mode presets,
 /// FF, bias, policy, the index lists as given). Invalid modes and bias names throw std::invalid_argument.
 DockParam param_from_args(const PipelineArgs& args);
 

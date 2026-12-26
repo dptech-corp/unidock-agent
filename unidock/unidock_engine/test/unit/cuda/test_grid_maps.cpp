@@ -131,8 +131,8 @@ static bool same_bits(const Result& a, const Result& b, int ntorsion){
         && std::memcmp(a.dihe_g.data(), b.dihe_g.data(), ntorsion * sizeof(Real)) == 0;
 }
 
-// Trilinear interpolation error of the per-pair-curled sums at 0.375 A, measured on tyk2: up to 0.09 kcal/mol for a
-// single probe atom 2.5 A or more from every receptor atom (the convex repulsive wall interpolates high)
+// Absolute energy accuracy target for the refined map. At the default 0.375 A spacing, even a probe
+// 2.5 A from every receptor atom can have a larger interpolation error near the repulsive wall.
 static constexpr double GRID_E_TOL = 0.15;
 
 // Random points inside the docking box, kept 0.1 h away from the map cell faces so a central difference of the
@@ -168,16 +168,73 @@ static double host_map_value(const Tyk2Maps& F, Vina& score, int t, const Real* 
 }
 
 
-TEST_CASE("grid maps: map values vs the analytic path and the host sum (one-atom probes)", "[grid_maps]"){
+// Recompute each corner from receptor coordinates, independently of the CUDA map data and lookup.
+static double host_interpolant(const Tyk2Maps& F, Vina& score, int t, const Real* p, Real cap){
+    int cell[3]; double frac[3];
+    for (int k = 0; k < 3; k++){
+        const double g = (p[k] - F.maps.origin[k]) * F.maps.inv_h;
+        cell[k] = int(std::floor(g));
+        frac[k] = g - cell[k];
+    }
+    double result = 0;
+    for (int corner = 0; corner < 8; corner++){
+        Real q[3];
+        double weight = 1;
+        for (int k = 0; k < 3; k++){
+            const int high = (corner >> k) & 1;
+            q[k] = F.maps.origin[k] + (cell[k] + high) * F.maps.h;
+            weight *= high ? frac[k] : 1 - frac[k];
+        }
+        result += weight * host_map_value(F, score, t, q, cap);
+    }
+    return result;
+}
+
+TEST_CASE("grid maps: default spacing reproduces the host trilinear interpolant", "[grid_maps]"){
     Tyk2Maps F;
     INFO(F.summary);
     REQUIRE(F.built);
     REQUIRE(F.maps.built);
     REQUIRE(F.maps.nslot == (int)F.types_present.size());
     for (int t : F.types_present) REQUIRE(F.maps.slot_of_type[t] >= 0);
-    printf("[grid_maps] %s | receptor atoms %d, ligand heavy atoms %d, map types %zu\n", F.summary.c_str(), F.rec.natom, F.nheavy, F.types_present.size());
     Vina score; score.set_weights(F.dp.weights);
     const auto pts = box_points(F, 200, 20261008u);
+    for (int t : F.types_present){
+        const bool polar = F.atp.is_donor[t] || F.atp.is_acceptor[t];
+        for (size_t i = 0; i < pts.size(); i++){
+            const Real* p = pts[i].data();
+            for (bool authentic : {false, true}){
+                const Real grid = eval_probe(F, t, p, true, authentic).e;
+                REQUIRE(std::isfinite(grid));
+                if (F.min_rec_dist(p) < Real(2.5)) continue;
+                const Real cap = curl_v_cap(authentic);
+                const double map = host_interpolant(F, score, t, p, cap);
+                const double direct = host_map_value(F, score, t, p, cap);
+                const Real analytic = eval_probe(F, t, p, false, authentic).e;
+                // The exact polar pass cancels. Only the non-H-bond energy is interpolated.
+                CAPTURE(t, i, authentic, grid, analytic, map, direct);
+                CHECK_THAT(double(grid) - analytic, Catch::Matchers::WithinAbs(map - direct, 1e-4));
+                if (!polar) CHECK_THAT(double(grid), Catch::Matchers::WithinAbs(map, 1e-4));
+            }
+        }
+    }
+}
+
+TEST_CASE("grid maps: map values vs the analytic path and the host sum (one-atom probes)", "[grid_maps]"){
+    Tyk2Maps F;
+    REQUIRE(F.built);
+    REQUIRE(F.maps.built);
+    // Generate points before changing spacing so both tests probe the same physical coordinates.
+    const auto pts = box_points(F, 200, 20261008u);
+    F.dp.grid_spacing = Real(0.25);
+    REQUIRE(build_receptor_maps(F.rec, F.atp, {}, F.dp, F.types_present, F.nheavy, F.summary));
+    get_receptor_maps(F.maps);
+    INFO(F.summary);
+    REQUIRE(F.maps.built);
+    REQUIRE(F.maps.nslot == (int)F.types_present.size());
+    for (int t : F.types_present) REQUIRE(F.maps.slot_of_type[t] >= 0);
+    printf("[grid_maps] %s | receptor atoms %d, ligand heavy atoms %d, map types %zu\n", F.summary.c_str(), F.rec.natom, F.nheavy, F.types_present.size());
+    Vina score; score.set_weights(F.dp.weights);
     for (int t : F.types_present){
         const bool polar = F.atp.is_donor[t] || F.atp.is_acceptor[t];
         int n_far = 0; double dev_an = 0, dev_host = 0, dev_auth = 0, e_max = 0;

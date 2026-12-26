@@ -637,6 +637,7 @@ void require_torsion(const UDTorsion& t, int i, int j, int k, int l) {
 /// ejm42 Cl20 on the root ring becomes a phenol-like O (O_DA, out of the root). A row rotating it with
 /// H23 then has an axis on the root, so its fragment holds two intra pairs out ((5,20), (6,20)).
 const char* SQL_ROOT_OH =
+    "UPDATE particle SET anum = 8 WHERE id = 20;"
     "UPDATE ud2_atom_props SET vina_type = 11 WHERE atom_id = 20;"
     "DELETE FROM ud2_root_atoms WHERE atom_id = 20;";
 
@@ -651,6 +652,7 @@ const char* SQL_HROT_ROWS =
     "INSERT INTO ud2_torsions SELECT torsion_id + (torsion_id >= 2), 0, atom_i, atom_j, atom_k, atom_l,"
     " dihedral_value, mobile_atoms FROM tor_src;"
     "INSERT INTO ud2_torsions VALUES (2, 0, 17, 19, 30, 32, 60.0, '30,32,33,34'), (5, 0, 1, 2, 20, 23, 0.0, '20,23');"
+    "UPDATE particle SET anum = 7 WHERE id = 30;"
     "UPDATE ud2_atom_props SET vina_type = 5 WHERE atom_id = 30;"
     "INSERT INTO ud2_torsions VALUES (0, 1, 64, 51, 52, 53, -150.0, '51,64'), (1, 1, 52, 54, 65, 67, 45.0, '67,68,69');"
     "DROP TABLE tor_src;";
@@ -781,7 +783,8 @@ TEST_CASE("read_multi_ligand_dms_full: hydrogen-only torsions leave the search p
     }
 
     SECTION("a one-H O-H rotor is moved") {
-        exec_sql(tmp.path, "UPDATE ud2_atom_props SET vina_type = 11 WHERE atom_id = 51");
+        exec_sql(tmp.path, "UPDATE particle SET anum = 8 WHERE id = 51;"
+                           "UPDATE ud2_atom_props SET vina_type = 11 WHERE atom_id = 51;");
         REQUIRE_NOTHROW(read_multi_ligand_dms_full(tmp.path, flex, ff, sdf, type_props, false));
         REQUIRE(flex.size() == 2);
         REQUIRE(flex[1].torsions.size() == 1);
@@ -796,6 +799,7 @@ TEST_CASE("read_multi_ligand_dms_full: hydrogen-only torsions leave the search p
     SECTION("a thiol S-H rotor is moved, rows rotating both axis atoms or no hydrogen are kept") {
         // N16 retyped S_P; the methyl row lists both axis atoms; a new row rotates only its axis atom C19
         exec_sql(tmp.path,
+                 "UPDATE particle SET anum = 16 WHERE id = 51;"
                  "UPDATE ud2_atom_props SET vina_type = 15 WHERE atom_id = 51;"
                  "UPDATE ud2_torsions SET mobile_atoms = '54,65,67,68,69' WHERE molecule_id = 1 AND torsion_id = 1;"
                  "INSERT INTO ud2_torsions VALUES (2, 1, 53, 52, 54, 56, 10.0, '54');");
@@ -848,6 +852,90 @@ void read_single(const std::string& path, UDFlexMol& flex){
 
 }  // namespace
 
+
+TEST_CASE("Enriched DMS requires one compatible Vina type per particle", "[dms_reader][atom_props]") {
+    // Use a valid, small particle table for both readers. Remove the primary
+    // key to exercise external DMS files that permit duplicate and NULL IDs.
+    const TmpDmsCopy tmp("ligand_ejm42_enriched.dms", "assignments");
+    exec_sql(tmp.path, "CREATE TABLE props AS SELECT atom_id, vina_type FROM ud2_atom_props;"
+                       "DROP TABLE ud2_atom_props; ALTER TABLE props RENAME TO ud2_atom_props;");
+    AtomTypeProps types;
+    init_default_atom_type_props(types);
+    auto receptor = [&]() {
+        UDFixMol fix;
+        FFMinData ff;
+        // Atom 0 is outside this crop. The entire input must still be validated.
+        read_receptor_dms_full(tmp.path, Box{}, fix, ff, types);
+    };
+    UDFlexMol flex;
+    SECTION("duplicate plus missing, unchanged total") {
+        exec_sql(tmp.path, "UPDATE ud2_atom_props SET atom_id=0 WHERE atom_id=1");
+    }
+    SECTION("orphan after the final particle") {
+        exec_sql(tmp.path, "INSERT INTO ud2_atom_props VALUES (35, 2)");
+    }
+    SECTION("null key") { exec_sql(tmp.path, "UPDATE ud2_atom_props SET atom_id=NULL WHERE atom_id=0"); }
+    SECTION("null type") { exec_sql(tmp.path, "UPDATE ud2_atom_props SET vina_type=NULL WHERE atom_id=0"); }
+    SECTION("noninteger type") { exec_sql(tmp.path, "UPDATE ud2_atom_props SET vina_type=2.5 WHERE atom_id=0"); }
+    SECTION("truncated type would look valid") {
+        exec_sql(tmp.path, "UPDATE ud2_atom_props SET vina_type=4294967298 WHERE atom_id=0");
+    }
+    SECTION("negative type") { exec_sql(tmp.path, "UPDATE ud2_atom_props SET vina_type=-1 WHERE atom_id=0"); }
+    SECTION("inactive type") { exec_sql(tmp.path, "UPDATE ud2_atom_props SET vina_type=21 WHERE atom_id=0"); }
+    SECTION("swapped carbon and hydrogen") {
+        exec_sql(tmp.path, "UPDATE ud2_atom_props SET vina_type=0 WHERE atom_id=0;"
+                           "UPDATE ud2_atom_props SET vina_type=2 WHERE atom_id=23;");
+    }
+    SECTION("nitrogen type on carbon") { exec_sql(tmp.path, "UPDATE ud2_atom_props SET vina_type=5 WHERE atom_id=0"); }
+    SECTION("generic type on carbon") { exec_sql(tmp.path, "UPDATE ud2_atom_props SET vina_type=20 WHERE atom_id=0"); }
+    SECTION("empty tables") { exec_sql(tmp.path, "DELETE FROM particle; DELETE FROM ud2_atom_props;"); }
+    SECTION("not enriched") { exec_sql(tmp.path, "DROP TABLE ud2_atom_props"); }
+    REQUIRE_THROWS_WITH(read_single(tmp.path, flex), Catch::Matchers::ContainsSubstring("ud2_atom_props"));
+    REQUIRE_THROWS_WITH(receptor(), Catch::Matchers::ContainsSubstring("ud2_atom_props"));
+}
+
+TEST_CASE("Generic Vina metals and unordered assignments remain readable", "[dms_reader][atom_props]") {
+    const TmpDmsCopy tmp("ligand_ejm42_enriched.dms", "metal");
+    exec_sql(tmp.path, "UPDATE particle SET anum=30 WHERE id=20;"
+                       "UPDATE ud2_atom_props SET vina_type=20 WHERE atom_id=20;"
+                       "CREATE TABLE props AS SELECT * FROM ud2_atom_props ORDER BY atom_id DESC;"
+                       "DROP TABLE ud2_atom_props; ALTER TABLE props RENAME TO ud2_atom_props;");
+    UDFlexMol flex;
+    read_single(tmp.path, flex);
+    REQUIRE(flex.vina_types.at(20) == VN_TYPE_Met_D);
+    AtomTypeProps types;
+    init_default_atom_type_props(types);
+    Box box;
+    box.x_lo = box.y_lo = box.z_lo = -100;
+    box.x_hi = box.y_hi = box.z_hi = 100;
+    FFMinData ff;
+    UDFixMol fix;
+    read_receptor_dms_full(tmp.path, box, fix, ff, types);
+    REQUIRE(fix.natom == 22);
+    REQUIRE(fix.vina_types.at(20) == VN_TYPE_Met_D);
+}
+
+TEST_CASE("Merged DMS validates global atoms before appending ligands", "[dms_reader][atom_props]") {
+    const TmpDmsCopy tmp("ligand_ejm42_enriched.dms", "merged_assignments");
+    exec_sql(tmp.path, SQL_MERGE_TWO);
+    SECTION("unknown molecule") { exec_sql(tmp.path, "UPDATE ud2_atom_props SET molecule_id=7 WHERE atom_id=35"); }
+    SECTION("wrong element") { exec_sql(tmp.path, "UPDATE ud2_atom_props SET vina_type=0 WHERE atom_id=35"); }
+    SECTION("wrong owner") {
+        exec_sql(tmp.path, "UPDATE ud2_atom_props SET molecule_id=1-molecule_id WHERE atom_id IN (0,35)");
+    }
+    SECTION("orphan") { exec_sql(tmp.path, "INSERT INTO ud2_atom_props VALUES (70, 1, 2, 0)"); }
+    SECTION("null type") { exec_sql(tmp.path, "UPDATE ud2_atom_props SET vina_type=NULL WHERE atom_id=69"); }
+    AtomTypeProps types;
+    init_default_atom_type_props(types);
+    UDFlexMolList flex;
+    std::vector<FFMinData> ff;
+    std::vector<SDFMolData> sdf;
+    REQUIRE_THROWS_WITH(read_multi_ligand_dms_full(tmp.path, flex, ff, sdf, types, false),
+                        Catch::Matchers::ContainsSubstring("ud2_atom_props"));
+    REQUIRE(flex.empty());
+    REQUIRE(ff.empty());
+    REQUIRE(sdf.empty());
+}
 
 TEST_CASE("A missing Vina atom cannot shift the FF coordinate mapping", "[dms_reader][ff_populated]") {
     const TmpDmsCopy tmp("ligand_ejm42_enriched.dms", "missing_vina_atom");

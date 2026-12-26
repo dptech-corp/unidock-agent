@@ -60,7 +60,7 @@ void dump_config_template(const std::string& p){
 
 
 
-int main(int argc, char* argv[])
+static int run_cli(int argc, char* argv[])
 {
 #ifdef DEBUG
     int log_level = 0;
@@ -153,14 +153,7 @@ int main(int argc, char* argv[])
     std::vector<Real> vdw_radii;
     AtomTypeProps type_props;
 
-    Real cutoff = 8.0;
-    Box box_protein;
-    box_protein.x_lo = dock_param.box.x_lo - cutoff;
-    box_protein.x_hi = dock_param.box.x_hi + cutoff;
-    box_protein.y_lo = dock_param.box.y_lo - cutoff;
-    box_protein.y_hi = dock_param.box.y_hi + cutoff;
-    box_protein.z_lo = dock_param.box.z_lo - cutoff;
-    box_protein.z_hi = dock_param.box.z_hi + cutoff;
+    const Box box_protein = receptor_read_box(dock_param, fp_lig_dms_full, task == "score");
 
     // Input source name for output file naming
     std::string name_base;
@@ -325,4 +318,14 @@ int main(int argc, char* argv[])
     spdlog::info("UD2 Total Cost: {:.1f} ms", duration.count());
 
     return 0;
+}
+
+int main(int argc, char* argv[]) {
+    try {
+        return run_cli(argc, argv);
+    } catch (const std::exception& e) {
+        // Configuration, DMS reads and device selection precede batch dispatch.
+        std::cerr << "ud2: " << e.what() << '\n';
+        return 1;
+    }
 }

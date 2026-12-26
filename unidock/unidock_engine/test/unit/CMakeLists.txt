@@ -36,6 +36,7 @@ if(USE_CUDA)
             cuda/screening_probe.cu
             cuda/initial_pose_probe.cu
             cuda/test_dof_metric.cpp
+            cuda/test_cluster.cpp
             cuda/test_cu_common.cpp
             cuda/test_score_gpu_vs_cpu.cpp
             cuda/test_grid_maps.cpp

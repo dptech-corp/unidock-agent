@@ -45,8 +45,8 @@ links `ud2` into `$PREFIX/bin`.
   `inner_box`, `angular_hbond`, weight blocks, grid settings, `rng_period`, `ncpu`, `tor_prec` / `box_prec`,
   `ligand_dms` / `protein_dms` or ring bias; torsion-library sampling is `use_tor_lib`, and it adds
   `constrained_atom_indices`. It runs the tasks `screen`, `score` and `mc`. Unsupported tasks, search modes,
-  bias names and invalid FF modes raise `ValueError`. Its `search_mode` presets differ from the binary's, and it honours the caller's
-  `randomize` under constraint docking. Since 0.4.6 the module reports `__version__`.
+  bias names and invalid FF modes raise `ValueError`. The binary and pipeline share the search presets and
+  constraint policy below. Since 0.4.6 the module reports `__version__`.
 
 ### Tasks (`Settings.task`, `ud2` binary)
 
@@ -67,14 +67,15 @@ links `ud2` into `$PREFIX/bin`.
 | `fast` | 128 / 20 | 64 / 20 |
 | `balance` (default) | 256 / 30 | 128 / 30 |
 | `detail` | 512 / 40 | 256 / 40 |
-| `free` | the YAML values | the YAML values |
+| `free` | supplied values | supplied values |
 
-Every mode except `free` overwrites `exhaustiveness` and `mc_steps` from the YAML.
+Every mode except `free` overwrites `exhaustiveness` and `mc_steps`. Both routes
+honor an explicit nonnegative `opt_steps` in all modes.
 
 | key (`Advanced`) | meaning |
 |---|---|
 | `seed`, `exhaustiveness`, `randomize`, `mc_steps` | Monte Carlo search |
-| `opt_steps` | local-optimisation steps per Monte Carlo step; -1 = the per-ligand heuristic (default) |
+| `opt_steps` | local optimization steps per Monte Carlo step. The default of −1 uses the largest atom count in each batch. |
 | `refine_steps` | local refinement after the search (default 5) |
 | `refine_top_k` | Set `0` to skip final BFGS or `-1` to refine every cluster representative. A positive limit (default 32) applies to CUDA grid search and selects the lowest analytic search energies per ligand, expanding to at least `max(num_pose, rescore_pool)`. Setting `refine_steps: 0` always disables final BFGS. |
 | `rmsd_limit`, `energy_range`, `num_pose` | clustering and the output window |
@@ -94,7 +95,7 @@ Every mode except `free` overwrites `exhaustiveness` and `mc_steps` from the YAM
 - `inner_box`: edge length of an inner box around the centre that the ligand's heavy-atom centroid must stay in (0 =
   off, the default; the benchmark protocol uses 10 A).
 - `constraint_docking`: no translation or rotation of the ligand root (set by the template and covalent plugins);
-  the binary then also turns `randomize` off.
+  both routes then turn `randomize` off for `task: screen`.
 
 ### Scoring
 
@@ -175,7 +176,7 @@ A Vina-form function with these terms: `gauss1`, `gauss2`, `repulsion`, `hydroph
    Plugin YAML blocks merge by field. Conflicting values for the same field are rejected.
    Use the search policy hook for intentional changes to core settings.
    Both routes receive the per-ligand clustering indices and the logical CUDA device ID
-   within the visible device set. See [docking flow](docking_flow.md) for preset differences.
+   within the visible device set. See [docking flow](docking_flow.md) for search budgets and backend differences.
 4. **The CNN rescoring stage** (optional).
    - It ranks the pool by the raw gnina pose-CNN ensemble score. Set `Settings.cnn_ranking: blend` to combine CNN and engine scores.
    - It keeps up to `num_pose` poses per ligand. With CNN enabled, the engine supplies up to `max(num_pose, rescore_pool)` candidates.

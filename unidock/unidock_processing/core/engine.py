@@ -387,7 +387,7 @@ def run_engine_pybind11(cfg: EngineConfig, extra_blocks: Optional[Dict[str, Dict
             "Cannot load the ud2 Python pipeline. Install the engine or put a working ud2 binary on PATH."
         ) from error
     logging.getLogger(__name__).warning(
-        "Using pybind11 pipeline %s (version %s). Search presets may differ from the ud2 binary.",
+        "Using pybind11 pipeline %s (version %s). Check ud2_budget logs for effective search settings.",
         getattr(pipeline, '__file__', 'unknown'), getattr(pipeline, '__version__', 'unknown'),
     )
     if cfg.ff_minimize_steps > 0:

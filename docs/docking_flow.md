@@ -230,11 +230,12 @@ bias:                             # optional top-level block
 | Bias | `bias:` block of the external `ud2align` plugin | top-level `bias:` block (`Advanced.bias` / `Advanced.bias_k` are deprecated aliases) |
 | Extra C++ keys | — | `tor_prec`, `box_prec`, `cluster_atom_indices`, `use_grid`, `grid_spacing`, `grid_margin`, `ff_minimize_mode`, `rng_period`, `inner_box`, `angular_hbond`, `*_weights` |
 
-**Search mode presets:**
+**Search mode presets**
 
-Binary (`ud2`, preferred path) — `opt_steps` defaults to -1 (heuristic),
-resolved per batch by `screening.cpp` to (25 + largest atom count in the
-batch) / 3. Modes other than `free` override `exhaustiveness` and `mc_steps`:
+The `ud2` binary and pybind11 pipeline share these presets for each build
+backend. A named preset sets the number of trajectories and MC steps.
+Every mode preserves an explicit nonnegative `opt_steps`. With the default
+`opt_steps: -1`, each batch uses `floor((25 + largest atom count in the batch) / 3)`.
 
 | Mode | exhaustiveness (CPU / CUDA build) | mc_steps |
 |------|---------------------|----------|
@@ -243,19 +244,20 @@ batch) / 3. Modes other than `free` override `exhaustiveness` and `mc_steps`:
 | detail | 256 / 512 | 40 |
 | free | (user values) | (user values) |
 
-Pybind11 (`pipeline.so`):
+To reproduce a fixed budget, set `search_mode: free` and supply all three
+values, for example `exhaustiveness: 512`, `mc_steps: 40`, `opt_steps: 12`.
+The Python runner passes these fields through both routes. When calling
+the native entry points directly in `free` mode, omitted trajectory and MC
+counts default to 128 and 0 in engine YAML and 512 and 40 in pybind11.
 
-| Mode | exhaustiveness | mc_steps | opt_steps |
-|------|---------------|----------|-----------|
-| fast | 64 | 30 | 3 |
-| balance | 64 | 200 | 5 |
-| detail | 512 | 300 | 5 |
-| free | (user values) | (user values) | (user values) |
+Older pybind11 builds used 64 × 30 × 3 for `fast`, 64 × 200 × 5 for
+`balance` and 512 × 300 × 5 for `detail`. Use `free` to repeat those
+budgets. For constrained searches, the change to initialization is
+described in [Constraint docking](#101-constraint-docking).
 
-**Note:** The two entry points use different preset values. The Python runner
-prefers `ud2` on PATH, then checks the engine package for a binary and finally
-tries the pybind11 pipeline. Record the entry point and effective search budget
-when comparing runs. The same mode name can select different budgets.
+The Python runner prefers `ud2` on PATH, then checks the engine package for
+a binary and finally tries the pybind11 pipeline. Check the `ud2_budget`
+log records when comparing builds or backends.
 The fallback logs the loaded module path and version. It accepts only
 `screen`, `score` and `mc`. Older extensions can terminate the calling
 interpreter on native errors. Use the binary for process isolation.
@@ -299,8 +301,16 @@ receptor_parameterized.dms  (or the user's DMS)
 ```
 
 The protocol runner copies the receptor DMS to `receptor_enriched.dms` and
-writes `ud2_atom_props` there. A user DMS that already has `ud2_atom_props`
-is used directly.
+writes `ud2_atom_props` there. Full receptor analysis retains particle IDs
+when separating protein and cofactor residues. A pre-enriched receptor can
+be reused after checking for one compatible Vina type per particle and no
+orphan assignments. Use `python scripts/audit_receptor_dms.py FILE.dms`
+to inspect an older file. The audit cannot detect same-element swaps or
+resolve generic metals.
+
+For fixed-pose scoring with FF minimization disabled, the receptor crop
+includes the requested box and every input or selected pose, with an 8 Å
+margin. The original box still determines the out-of-box penalty.
 
 ### 3.3 Ligand Preparation
 
@@ -834,8 +844,10 @@ measure how often near ties occur in a docking run.
 
 **CUDA backend (`cluster.cu`):** for every pair of poses with RMSD <
 `rmsd_limit` the higher-energy one is dropped (also when the other pose of
-the pair is itself dropped by a third one). RMSD is taken over all ligand
-atoms, including hydrogens, and `cluster_atom_indices` is not used.
+the pair is itself dropped by a third one). A nonempty
+`cluster_atom_indices` row selects the zero-based atom indices for that
+ligand. With no selection or an empty row, CUDA uses all ligand atoms,
+including hydrogens. The CPU default remains heavy atoms only.
 
 ### 8.2 Optional refinement
 
@@ -975,10 +987,11 @@ uses unique internal IDs but always writes the original name to output.
 ### 10.1 Constraint Docking
 
 - **Activation:** `constraint_docking: true`
-- **Effect:** MC mutations only change torsion angles (center and
-  orientation are fixed). The `ud2` YAML route also forces `randomize` to
-  `false`; the pybind11 route does not (CPU randomization then changes only
-  torsions)
+- **Initialization** for `task: screen` uses the supplied conformation on both
+  routes. Constraint docking forces `randomize` to `false`. Older pybind11
+  builds could randomize the starting torsions.
+- **MC mutations** change only torsion angles. The root center and
+  orientation stay fixed.
 - **Use case:** Template docking with core atom constraints
 
 ### 10.2 ud2align — Position / Alignment Bias

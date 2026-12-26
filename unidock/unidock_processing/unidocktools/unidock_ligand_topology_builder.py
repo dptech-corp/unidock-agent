@@ -78,8 +78,13 @@ def build_molecular_graph(
         if not any(isinstance(hook, CovalentMolHook) for hook in hooks):
             hooks.insert(0, CovalentMolHook())
 
+    # Match Amber's DMS against the original conformer, before template alignment.
+    # A covalent hook can remove dummy atoms, just as the DMS builder does.
+    ff_mol = Chem.Mol(mol) if has_ff and dms_path is not None else None
     for hook in hooks:
         mol = hook.place_core(mol, working_dir_name)
+        if ff_mol is not None and mol.GetNumAtoms() != ff_mol.GetNumAtoms():
+            ff_mol = Chem.Mol(mol)
 
     atom_typer = AtomType()
     atom_typer.assign_atom_types(mol)
@@ -112,7 +117,7 @@ def build_molecular_graph(
     if has_ff and dms_path is not None:
         # FF params already in DMS; read GAFF2 types and charges directly
         from unidock_processing.core.dms import read_gaff2_types_from_dms
-        atom_type_list, partial_charge_list = read_gaff2_types_from_dms(dms_path)
+        atom_type_list, partial_charge_list = read_gaff2_types_from_dms(dms_path, ff_mol)
         atom_parameter_dict = {}
         torsion_parameter_nested_dict = {}
         logging.info("Skipping antechamber: FF params read from DMS %s", dms_path)

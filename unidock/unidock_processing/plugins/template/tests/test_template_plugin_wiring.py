@@ -205,7 +205,7 @@ def test_template_enrichment_rebases_placed_atoms_and_core(tmp_path, merged):
         conf.SetAtomPosition(i, (i + 20., 0., 0.))
     mol.AddConformer(conf)
     # The root includes one extra atom. The DMS also swaps two carbons.
-    data = dict(atoms=[[float(i), 0., 0., 10 + i, 0.] for i in range(4)],
+    data = dict(atoms=[[float(i), 0., 0., 2 + i % 2, 0.] for i in range(4)],
                 torsions=[[[0, 1, 2, 3], 0., [], [2, 3], []]],
                 root_atoms=[0, 1, 2], template_core_atoms=[0, 1])
     path = str(tmp_path / 'ligand.dms')
@@ -227,7 +227,7 @@ def test_template_enrichment_rebases_placed_atoms_and_core(tmp_path, merged):
         ]
         assert db.execute('SELECT x FROM particle ORDER BY id').fetchall() == [(0.,), (2.,), (1.,), (3.,)]
         assert db.execute('SELECT vina_type FROM ud2_atom_props ORDER BY atom_id').fetchall() == [
-            (10,), (12,), (11,), (13,),
+            (2,), (2,), (3,), (3,),
         ]
         assert db.execute('SELECT atom_j, atom_k, mobile_atoms FROM ud2_torsions').fetchone() == (
             off + 2, off + 1, f'{off + 1},{off + 3}',

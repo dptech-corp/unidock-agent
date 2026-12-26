@@ -12,6 +12,7 @@ TEST_CASE("CUDA force-field energy, gradients and constrained minimization", "[c
     FFMinData ff;
     UDFlexMol mol;
     AtomTypeProps atom_types{};
+    init_default_atom_type_props(atom_types);
     read_ligand_dms_full(dir + "ligand_ejm42_enriched.dms", mol, ff, atom_types, false);
     read_receptor_dms(dir + "protein.dms", ff);
     REQUIRE(ff.loaded);

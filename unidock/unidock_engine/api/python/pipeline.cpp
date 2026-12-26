@@ -85,8 +85,7 @@ void RunDockingPipeline(
     std::string name_base = std::filesystem::path(ligand_dms_path).stem().string();
 
     // The docking parameters of the arguments: config/parse.cpp param_from_args (plan step 5e), the one parser
-    // the binary's YAML goes through as well. The box, the search settings, this route's search_mode presets,
-    // FF, bias and the policy; the caller's randomize is honoured (see param_from_args).
+    // the binary's YAML goes through as well, including search presets and constrained initialization.
     PipelineArgs args;
     args.ligand_dms_path = ligand_dms_path;
     args.receptor_dms_path = receptor_dms_path;
@@ -119,15 +118,7 @@ void RunDockingPipeline(
     DockParam dock_param = param_from_args(args);
     dock_param.selected_poses = selected_poses;
 
-    // Real cutoff for protein box
-    Real cutoff = 8.0;
-    Box box_protein;
-    box_protein.x_lo = dock_param.box.x_lo - cutoff;
-    box_protein.x_hi = dock_param.box.x_hi + cutoff;
-    box_protein.y_lo = dock_param.box.y_lo - cutoff;
-    box_protein.y_hi = dock_param.box.y_hi + cutoff;
-    box_protein.z_lo = dock_param.box.z_lo - cutoff;
-    box_protein.z_hi = dock_param.box.z_hi + cutoff;
+    const Box box_protein = receptor_read_box(dock_param, ligand_dms_path, task == "score");
 
     // Create data structures for molecules
     UDFixMol fix_mol;

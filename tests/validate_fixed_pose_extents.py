@@ -3,15 +3,9 @@
 Run `python tests/validate_fixed_pose_extents.py --binary build/bin/ud2` or
 use `--pipeline` with the matching pybind module on PYTHONPATH. Exit 3
 means the inter term changed. Compare the terms separately because enlarging
-the box also removes its penalty. The pair IDs below are computed from the
-stored Vina types and coordinates, not extracted from the engine. The TYK2
-fixture has known typing discrepancies (#4) and is not a chemistry standard.
-
-The CLI and pybind both crop before DockTask loads selected ranks. To support
-outlying fixed sites, extend receptor selection to cover every supplied rank
-plus 8 Å, preserving the original penalty box and directional topology.
-Alternatively reject the molecule, rank and site explicitly before scoring.
-Neither policy is assumed for minimization or search.
+the box also removes its penalty. The reported pairs are those the legacy
+box-only crop would have omitted. Fixed scoring now covers all supplied
+ranks plus 8 Å, preserving the original penalty box.
 """
 import argparse
 from contextlib import closing
@@ -126,8 +120,8 @@ def compare(args, root):
             differs = not np.isclose(observed["inter"], ref["inter"], atol=0.001, rtol=0)
             changed |= differs
             print(json.dumps(dict(case=name, rank=rank, size=size, full=ref, narrow=observed,
-                                  contacts=int(contacts.sum()), omitted_count=len(pairs),
-                                  omitted_pairs=pairs, changed=differs)))
+                                  contacts=int(contacts.sum()), legacy_omitted_count=len(pairs),
+                                  legacy_omitted_pairs=pairs, changed=differs)))
     return 3 if changed else 0
 
 

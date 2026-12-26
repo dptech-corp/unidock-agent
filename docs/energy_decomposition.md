@@ -13,7 +13,7 @@ Three levels of decomposition are available:
 |-------|-------|-------|
 | Per-atom Vina | Each ligand atom in SDF order (hydrogens 0) | gauss1, gauss2, repulsion, hydrophobic, hbond; plus elec, arom_contact, polar_env when their pose weight is nonzero |
 | Per-atom FF | Each ligand atom in SDF order | inter_lj, inter_coulomb, intra_lj, intra_coulomb, torsion; plus bond, angle when any atom of the pose has a nonzero bond or angle term |
-| Per-residue Vina | Each receptor residue with a heavy atom within box + 8 A | same terms as per-atom Vina |
+| Per-residue Vina | Each receptor residue with a heavy atom inside the receptor crop | same terms as per-atom Vina |
 
 ## Enabling Decomposition
 
@@ -177,7 +177,9 @@ Without a loaded FF, a pose gets no `ff_*` or `atom_ff_*` properties.
 
 ### Per-residue Vina decomposition
 
-One value per receptor residue with a heavy atom within the docking box plus 8 A:
+One value is reported for each receptor residue with a heavy atom in the
+docking box plus an 8 Å margin. For fixed-pose scoring without minimization,
+the crop also covers the same margin around every supplied pose.
 
 | Property | Description |
 |----------|-------------|
