@@ -20,33 +20,6 @@
 
 // ==================== FF Minimization ====================
 
-/// Line search for FF scoring (mirrors line_search_cpu but uses cal_e_grad_ff_cpu)
-static void line_search_ff_cpu(const FixMol& fix_mol, const FFMinData& ff,
-                               const FlexPose* x, const FlexPoseGradient* g,
-                               const FlexTopo& flex_topo, const FlexPoseGradient* p,
-                               Real* aux_f,
-                               FlexPose* out_x_new, FlexPoseGradient* out_g_new,
-                               Real e0, int dim_g, int dim_x, Real* out_e, Real* out_alpha) {
-    Real alpha = 1.0;
-    Real e_new = 0;
-    const Real pg = g_dot_product_cpu(p, g, dim_g);
-
-    for (int trial = 0; trial < LINE_SEARCH_STEPS_CPU; trial++) {
-        duplicate_pose_cpu(out_x_new, x, dim_x, flex_topo.natom);
-        // FF minimization: skip torsion library range clamping (uses its own torsion potential)
-        apply_grad_update_pose_cpu(out_x_new, p, flex_topo, alpha, /*skip_range_clamp=*/true);
-        e_new = cal_e_grad_ff_cpu(out_x_new, out_g_new, flex_topo, fix_mol, ff, aux_f);
-
-        if (e_new - e0 < LINE_SEARCH_C0_CPU * alpha * pg) {
-            break;
-        }
-        alpha *= LINE_SEARCH_MULTIPLIER_CPU;
-    }
-    *out_e = e_new;
-    *out_alpha = alpha;
-}
-
-
 /// Dot product over a flat real vector of length dim.
 static inline Real dot_flat_cpu(const Real* a, const Real* b, int dim) {
     Real s = 0;
@@ -293,9 +266,13 @@ void bfgs_ff_cpu(FlexPose* out_x, const FlexTopo& flex_topo,
     for (int step = 0; step < max_steps; step++) {
         minus_mat_vec_product_cpu(&aux_p, aux_h.matrix, &aux_g, dim_g);
 
-        line_search_ff_cpu(fix_mol, ff, out_x, &aux_g, flex_topo,
-                           &aux_p, aux_f, &aux_x_new, &aux_g_new,
-                           E, dim_g, dim_x, &E1, &alpha);
+        // FF owns its torsion potential and runs outside the MC deadline.
+        const auto status = backtrack_cpu(out_x, &aux_g, flex_topo, &aux_p, &aux_x_new,
+                                          &aux_g_new, E, dim_g, dim_x, &E1, &alpha,
+                                          /*skip_range_clamp=*/true, [&] {
+            return cal_e_grad_ff_cpu(&aux_x_new, &aux_g_new, flex_topo, fix_mol, ff, aux_f);
+        }, [] { return false; });
+        if (status != LineSearchStatus::accepted) break;
 
         // y = g_new - g
         duplicate_grad_cpu(&aux_y, &aux_g_new, dim_g);
@@ -316,9 +293,9 @@ void bfgs_ff_cpu(FlexPose* out_x, const FlexTopo& flex_topo,
 
         if (step == 0) {
             Real yy = g_dot_product_cpu(&aux_y, &aux_y, dim_g);
-            if (std::abs(yy) > std::numeric_limits<Real>::epsilon()) {
-                Real yp = g_dot_product_cpu(&aux_y, &aux_p, dim_g);
-                Real scale = alpha * yp / yy;
+            const Real sy = alpha * g_dot_product_cpu(&aux_y, &aux_p, dim_g);
+            if (yy > std::numeric_limits<Real>::epsilon() && sy >= std::numeric_limits<Real>::epsilon()) {
+                const Real scale = sy / yy;
                 for (int i = 0; i < dim_g; i++) {
                     aux_h.matrix[tri_mat_index(i, i)] = scale;
                 }

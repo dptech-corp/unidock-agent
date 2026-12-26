@@ -18,6 +18,106 @@
 
 using Catch::Approx;
 
+TEST_CASE("CPU backtracking commits only a tested Armijo step", "[cpu][bfgs][backtrack]") {
+    DockParam dp{};
+    dp.box.x_lo = dp.box.y_lo = dp.box.z_lo = -1;
+    dp.box.x_hi = dp.box.y_hi = dp.box.z_hi = 1;
+    AtomTypeProps props{};
+    init_default_atom_type_props(props);
+    init_constants_cpu(dp, props);
+    free_spatial_grid(g_cpu_constants.receptor_grid);
+
+    // Two rigid sites straddle the box. The sole energy term is 10 * |center.x|.
+    int types[] = {VN_TYPE_C_H, VN_TYPE_C_H};
+    FlexTopo topo{};
+    topo.natom = 2;
+    topo.vn_types = types;
+    FlexParamVina ligand{};
+    ligand.atom_types = types;
+    FixMol receptor{};
+    FixParamVina fixed{};
+    Real xyz[6]{}, trial[6]{}, forces[6]{};
+    FlexPose x{}, y{};
+    x.coords = xyz;
+    y.coords = trial;
+    FlexPoseGradient g{}, p{}, gy{};
+    Real ey = -1, alpha = -1;
+    auto start = [&](Real d) {
+        xyz[0] = -1 + d;
+        xyz[3] =  1 + d;
+        x.center[0] = d;
+        x.energy = cal_e_grad_cpu(&x, &g, topo, receptor, ligand, fixed, forces);
+        REQUIRE(x.energy == 10 * d);
+        REQUIRE(g.center_g[0] == 10);
+        p.center_g[0] = -g.center_g[0];
+    };
+    auto search = [&] {
+        return line_search_cpu(receptor, fixed, ligand, &x, &g, topo, &p, forces,
+                               &y, &gy, x.energy, dof_g, dof_x, &ey, &alpha);
+    };
+    auto check_rollback = [&] {
+        REQUIRE(alpha == 0);
+        REQUIRE(ey == x.energy);
+        REQUIRE(y.energy == ey);
+        REQUIRE(y.center[0] == x.center[0]);
+        for (int i = 0; i < 6; ++i) REQUIRE(trial[i] == xyz[i]);
+        REQUIRE(gy.center_g[0] == g.center_g[0]);
+    };
+
+    start(Real(1) / 128);
+    SECTION("all ten trials rejected, Hessian unchanged") {
+        REQUIRE(search() == LineSearchStatus::exhausted);
+        check_rollback();
+        BFGSThreadMemory mem;
+        bfgs_with_memory_cpu(&x, topo, receptor, ligand, fixed, 1, mem);
+        REQUIRE(x.center[0] == Real(1) / 128);
+        REQUIRE(x.energy == Real(10) / 128);
+        REQUIRE(mem.h_matrix[0] == 1);
+    }
+    SECTION("first trial accepted") {
+        p.center_g[0] = -x.center[0];
+        REQUIRE(search() == LineSearchStatus::accepted);
+        REQUIRE(alpha == 1);
+        REQUIRE(y.center[0] == 0);
+        REQUIRE(ey == 0);
+        REQUIRE(gy.center_g[0] == 0);
+    }
+    SECTION("tenth trial accepted") {
+        start(Real(1) / 64);
+        REQUIRE(search() == LineSearchStatus::accepted);
+        REQUIRE(alpha == Real(1) / 512);
+        REQUIRE(y.center[0] == x.center[0] + alpha * p.center_g[0]);
+        REQUIRE(ey == Real(10) / 256);
+        REQUIRE(y.energy == ey);
+        REQUIRE(gy.center_g[0] == -10);
+    }
+    SECTION("timeout before first evaluation") {
+        const ScopedPoseDeadline expired(-1);
+        REQUIRE(search() == LineSearchStatus::timed_out);
+        check_rollback();
+    }
+    SECTION("timeout after one rejected trial") {
+        int calls = 0;
+        auto status = backtrack_cpu(&x, &g, topo, &p, &y, &gy, x.energy, dof_g, dof_x,
+                                     &ey, &alpha, false, [&] {
+            ++calls;
+            return cal_e_grad_cpu(&y, &gy, topo, receptor, ligand, fixed, forces);
+        }, [&] { return calls == 1; });
+        REQUIRE(status == LineSearchStatus::timed_out);
+        REQUIRE(calls == 1);
+        check_rollback();
+    }
+    SECTION("nonfinite gradients cannot commit an apparently lower energy") {
+        auto status = backtrack_cpu(&x, &g, topo, &p, &y, &gy, x.energy, dof_g, dof_x,
+                                     &ey, &alpha, true, [&] {
+            gy.center_g[0] = std::numeric_limits<Real>::quiet_NaN();
+            return Real(-1);
+        }, [] { return false; });
+        REQUIRE(status == LineSearchStatus::nonfinite);
+        check_rollback();
+    }
+}
+
 TEST_CASE("CPU Matrix-Vector Product", "[cpu][bfgs]") {
     
     SECTION("minus_mat_vec_product_cpu identity matrix") {

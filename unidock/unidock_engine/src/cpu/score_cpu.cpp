@@ -24,12 +24,15 @@ static const Real EPSILON_CPU = std::numeric_limits<Real>::epsilon();
 // extremely slow on CPU, causing apparent hangs.
 static const Real CURL_V = 10.0;
 
-inline void curl_cpu(Real& e, Real& f, Real v) {
+// Return the derivative for any non-radial terms in the same pair.
+inline Real curl_cpu(Real& e, Real& f, Real v) {
     if (e > 0) {
         Real tmp = v / (v + e);
         e *= tmp;
         f *= tmp * tmp;
+        return tmp * tmp;
     }
+    return Real(1);
 }
 
 // Thread-local scorer to avoid repeated construction (optimization #1)
@@ -133,8 +136,6 @@ Real cal_e_f_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
                             }
 
                             // Angular HBond: adjust HBond term by w(angle) BEFORE curl.
-                            // HBond energy is always <= 0, so curl (which only clips e>0)
-                            // does not affect it — the adjustment commutes with curl.
                             // Handles BOTH directions:
                             //   1. Ligand donor -> receptor acceptor (ligand bonded H, or the best
                             //      hydrogen on the bond cone for rotatable donors: -OH, -NH2, -NH3+)
@@ -250,7 +251,7 @@ Real cal_e_f_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
                             }
 
                             // Curl the (possibly adjusted) pair energy
-                            curl_cpu(e_pair, f_div_r, CURL_V);
+                            const Real curl_derivative = curl_cpu(e_pair, f_div_r, CURL_V);
                             energy += e_pair;
 
                             if (r < EPSILON_CPU) r = EPSILON_CPU;
@@ -262,9 +263,9 @@ Real cal_e_f_cpu(const FlexPose* pose, const FlexTopo& flex_topo,
 
                             // Angular gradient on movable ligand atoms
                             // E_ang = w(theta)*E_hb(d), dE/d(atom) = E_hb * dw/dcos * dcos/d(atom)
-                            // HBond energy is negative, curl doesn't affect it -> use raw e_hb.
+                            // The total pair can be repulsive even when the HBond is attractive.
                             if (ang_mode != 0 && std::abs(angular_dw_dcos) > Real(1e-12)) {
-                                const Real scale = angular_e_hb * angular_dw_dcos;
+                                const Real scale = curl_derivative * angular_e_hb * angular_dw_dcos;
                                 if (ang_mode == 1) {
                                     // Direction 1, explicit H: ligand donor D and ligand H
                                     const Real hx = ang_hx, hy = ang_hy, hz = ang_hz;
