@@ -154,10 +154,13 @@ def _resolve_blocks(cfg, extra_blocks):
     }
     core_keys = {name: set(block) for name, block in blocks.items()}
     merge_engine_blocks(blocks, extra_blocks or {})
-    # The FF paths also enable energy reporting without minimization.
-    if cfg.ligand_dms and cfg.protein_dms:
-        ff = {'ff_minimize_steps': cfg.ff_minimize_steps, 'ligand_dms': cfg.ligand_dms,
-              'protein_dms': cfg.protein_dms}
+    # FF can use Inputs.*_dms_full directly. Keep the step count a core field
+    # whenever supplied, including an explicit zero from a plugin.
+    has_ff_paths = bool(cfg.ligand_dms and cfg.protein_dms)
+    if has_ff_paths or cfg.ff_minimize_steps or 'ff_minimize_steps' in blocks['Advanced']:
+        ff = {'ff_minimize_steps': cfg.ff_minimize_steps}
+        if has_ff_paths:
+            ff.update(ligand_dms=cfg.ligand_dms, protein_dms=cfg.protein_dms)
         merge_engine_blocks(blocks, {'Advanced': ff})
         core_keys['Advanced'].update(ff)
     merge_engine_blocks(blocks, {'Advanced': {'cluster_atom_indices': cfg.cluster_atom_indices_list}})
@@ -314,10 +317,10 @@ def run_engine_subprocess(
     """Run engine via ud2 binary as subprocess (avoids msys library conflict). A top-level plugin block the binary
     predates, or ring-bias input it predates (the bias block's ring sub-block, the ring tables of the ligand DMS), is
     refused before anything is written (require_engine_blocks)."""
+    text = render_yaml(cfg, extra_blocks)
     if cfg.ff_minimize_steps > 0:
         _require_ff_version(cfg, extra_blocks, ud2_version(ud2_bin))
     require_engine_blocks(ud2_bin, extra_blocks, cfg.inputs.get('ligand_dms_full'))
-    text = render_yaml(cfg, extra_blocks)
     config_yaml_path = os.path.join(cfg.working_dir, '_ud2_engine_config.yaml')
     with open(config_yaml_path, 'w', encoding='utf-8') as f:
         f.write(text)

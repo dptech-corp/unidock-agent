@@ -368,8 +368,8 @@ struct DockParam{
     int rescore_pool = 10;
     Real energy_range = 10.0;
     Real rmsd_limit = 1.0; // a limit to judge whether two poses are the same during clustering
-    Real tor_prec = 0.3; // todo sampling precision for position (Angstrom)
-    Real box_prec = 1.0; // todo sampling precision for dihedral (radian)
+    Real tor_prec = 0.3; // CUDA initial torsion sampling (radians)
+    Real box_prec = 1.0; // CUDA initial center sampling (angstroms)
     bool decomp = false; // per-atom energy decomposition in final scoring
 
     // Per-ligand atom indices for clustering RMSD. Empty outer vector = use default (heavy atoms).

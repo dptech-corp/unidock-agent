@@ -6,8 +6,10 @@
 //
 
 #include "config/parse.h"
+#include "search/center_sampling.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 #include <thread>
@@ -140,6 +142,42 @@ static void set_refine_top_k(DockParam& dp, int limit){
     dp.refine_top_k = limit;
 }
 
+static void set_sampling_box(DockParam& dp, Real x, Real y, Real z,
+                             Real sx, Real sy, Real sz, Real inner = 0){
+    if (!std::isfinite(inner) || inner < 0)
+        throw std::invalid_argument("Settings.inner_box must be finite and nonnegative (0 disables it)");
+    if (!std::isfinite(dp.box_prec) || dp.box_prec <= 0)
+        throw std::invalid_argument("Advanced.box_prec must be finite and positive");
+    // A free torsion spans a full turn. Narrower library ranges use the same precision.
+    if (!std::isfinite(dp.tor_prec) || !center_sampling::bin_count(2 * PI, dp.tor_prec))
+        throw std::invalid_argument("Advanced.tor_prec must be finite, positive and give a valid bin count");
+
+    dp.use_inner_box = inner > 0;
+    const auto axis = [&](const char* name, Real center, Real size,
+                          Real& lo, Real& hi, Real& inner_lo, Real& inner_hi){
+        if (!std::isfinite(center))
+            throw std::invalid_argument(std::string("Settings.center_") + name + " must be finite");
+        lo = center - size / 2;
+        hi = center + size / 2;
+        if (!(lo < hi) || !std::isfinite(hi - lo))
+            throw std::invalid_argument(std::string("Settings.size_") + name + " must give a finite positive width");
+        if (dp.use_inner_box){
+            inner_lo = std::max(center - inner / 2, lo);
+            inner_hi = std::min(center + inner / 2, hi);
+            if (!(inner_lo < inner_hi))
+                throw std::invalid_argument("Settings.inner_box is too small at the specified center");
+        }
+        const Real span = dp.use_inner_box ? inner_hi - inner_lo : hi - lo;
+        if (!center_sampling::bin_count(span, dp.box_prec))
+            throw std::invalid_argument("Advanced.box_prec gives too many bins for the sampling box");
+    };
+    Box& b = dp.box;
+    Box& in = dp.inner_box;
+    axis("x", x, sx, b.x_lo, b.x_hi, in.x_lo, in.x_hi);
+    axis("y", y, sy, b.y_lo, b.y_hi, in.y_lo, in.y_hi);
+    axis("z", z, sz, b.z_lo, b.z_hi, in.z_lo, in.z_hi);
+}
+
 // Use the same screen policy for YAML and the binding. Task overrides and
 // the per-batch opt_steps heuristic are applied later.
 static void apply_search_preset(DockParam& dp, const std::string& mode, bool constrained){
@@ -217,23 +255,13 @@ DockParam parse_config(const YAML::Node& config, RunConfig& run){
     Real size_x = get_config_with_err<Real>(config, "Settings", "size_x");
     Real size_y = get_config_with_err<Real>(config, "Settings", "size_y");
     Real size_z = get_config_with_err<Real>(config, "Settings", "size_z");
-    dock_param.box.x_lo = center_x - size_x / 2;
-    dock_param.box.x_hi = center_x + size_x / 2;
-    dock_param.box.y_lo = center_y - size_y / 2;
-    dock_param.box.y_hi = center_y + size_y / 2;
-    dock_param.box.z_lo = center_z - size_z / 2;
-    dock_param.box.z_hi = center_z + size_z / 2;
+    dock_param.tor_prec = get_config_with_err<Real>(config, "Advanced", "tor_prec", dock_param.tor_prec);
+    dock_param.box_prec = get_config_with_err<Real>(config, "Advanced", "box_prec", dock_param.box_prec);
     // Settings.inner_box: edge length (A) of an inner box around the box center that the ligand
     // heavy-atom centroid must stay in; 0 = off (10 A is the benchmark protocol).
     Real inner_box_size = get_config_with_err<Real>(config, "Settings", "inner_box", Real(0));
-    if (inner_box_size > 0){
-        dock_param.use_inner_box = true;
-        dock_param.inner_box.x_lo = std::max(center_x - inner_box_size / 2, dock_param.box.x_lo);
-        dock_param.inner_box.x_hi = std::min(center_x + inner_box_size / 2, dock_param.box.x_hi);
-        dock_param.inner_box.y_lo = std::max(center_y - inner_box_size / 2, dock_param.box.y_lo);
-        dock_param.inner_box.y_hi = std::min(center_y + inner_box_size / 2, dock_param.box.y_hi);
-        dock_param.inner_box.z_lo = std::max(center_z - inner_box_size / 2, dock_param.box.z_lo);
-        dock_param.inner_box.z_hi = std::min(center_z + inner_box_size / 2, dock_param.box.z_hi);
+    set_sampling_box(dock_param, center_x, center_y, center_z, size_x, size_y, size_z, inner_box_size);
+    if (dock_param.use_inner_box){
         spdlog::info("Inner box: ligand heavy-atom centroid kept within {:.1f} A of the box center", inner_box_size / 2);
     }
 
@@ -251,9 +279,6 @@ DockParam parse_config(const YAML::Node& config, RunConfig& run){
         spdlog::warn("Torsion Library is NOT used.");
     }
     set_tor_lib(dock_param, use_tor_lib);
-    dock_param.tor_prec = get_config_with_err<Real>(config, "Advanced", "tor_prec", dock_param.tor_prec);
-    dock_param.box_prec = get_config_with_err<Real>(config, "Advanced", "box_prec", dock_param.box_prec);
-
     if (run.ligand_dms_full.empty() || run.receptor_dms_full.empty()) {
         spdlog::critical("No input specified: need Inputs.ligand_dms_full + Inputs.receptor_dms_full");
         exit(1);
@@ -407,13 +432,8 @@ DockParam parse_config(const YAML::Node& config, RunConfig& run){
 DockParam param_from_args(const PipelineArgs& args){
     DockParam dock_param;
 
-    // Set box parameters from center and size
-    dock_param.box.x_lo = args.center_x - args.size_x / 2;
-    dock_param.box.x_hi = args.center_x + args.size_x / 2;
-    dock_param.box.y_lo = args.center_y - args.size_y / 2;
-    dock_param.box.y_hi = args.center_y + args.size_y / 2;
-    dock_param.box.z_lo = args.center_z - args.size_z / 2;
-    dock_param.box.z_hi = args.center_z + args.size_z / 2;
+    set_sampling_box(dock_param, args.center_x, args.center_y, args.center_z,
+                     args.size_x, args.size_y, args.size_z);
 
     // Set DMS paths for DockTask
     dock_param.ligand_dms_path = args.ligand_dms_path;

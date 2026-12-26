@@ -394,8 +394,7 @@ void mc_cpu(FlexPose* out_poses, const FlexTopo* flex_topos,
             int global_idx = i_flex * exhaustiveness + i_pose;
             int tid = omp_get_thread_num();
             
-            // Each pose gets its own random generator with unique seed
-            CPURandom rng(seed + global_idx * 1000);
+            CPURandom rng(cpu_stream_seed(seed, global_idx));
             
             FlexPose* pose = &out_poses[global_idx];
             const FlexTopo& topo = flex_topos[i_flex];
@@ -425,7 +424,7 @@ void mc_cpu(FlexPose* out_poses, const FlexTopo* flex_topos,
         for (int i_pose = 0; i_pose < exhaustiveness; i_pose++) {
             int global_idx = i_flex * exhaustiveness + i_pose;
 
-            CPURandom rng(seed + global_idx * 1000);
+            CPURandom rng(cpu_stream_seed(seed, global_idx));
 
             FlexPose* pose = &out_poses[global_idx];
             const FlexTopo& topo = flex_topos[i_flex];

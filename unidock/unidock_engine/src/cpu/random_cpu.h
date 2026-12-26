@@ -8,10 +8,21 @@
 
 #include <random>
 #include <cmath>
+#include <cstdint>
+#include <vector>
+
+#if USE_OPENMP
+#include <omp.h>
+#endif
 
 #ifndef Real
 #define Real float
 #endif
+
+// Keep the historical stream spacing, with both operations modulo 2^32.
+constexpr std::uint32_t cpu_stream_seed(int seed, std::uint32_t index, std::uint32_t stride = 1000u) {
+    return static_cast<std::uint32_t>(seed) + index * stride;
+}
 
 /**
  * @brief CPU random number generator compatible with CUDA's curand interface
@@ -116,7 +127,7 @@ public:
         : base_seed_(seed) {
         generators_.reserve(num_threads);
         for (int i = 0; i < num_threads; i++) {
-            generators_.emplace_back(seed + i * 1000000);
+            generators_.emplace_back(cpu_stream_seed(seed, i, 1000000u));
         }
     }
 

@@ -10,6 +10,15 @@ struct Interval {
     Real lo, hi;
 };
 
+// Both position and torsion draws ultimately take a remainder by a signed int.
+// Check before conversion, including the float value just above INT_MAX.
+SCOPE_INLINE int bin_count(Real span, Real precision) {
+    if (!(span > 0 && precision > 0)) return 0;
+    const auto bins = ceil(span / precision) + 1;
+    if (!(bins >= 1 && static_cast<double>(bins) <= INT_MAX)) return 0;
+    return static_cast<int>(bins);
+}
+
 // The radius is a starting-position heuristic. Keep the existing wall penalty
 // and center just the affected axis if shrinking it leaves no interior.
 SCOPE_INLINE Interval interval(Real lo, Real hi, Real radius) {
@@ -23,10 +32,9 @@ SCOPE_INLINE Real draw(unsigned int word, Real lo, Real hi, Real radius, Real pr
     const Interval bounds = interval(lo, hi, radius);
     if (bounds.lo == bounds.hi) return bounds.lo;
     // Preserve the original order of operations on ordinary boxes.
-    const auto bins = ceil((hi - lo - 2 * radius) / precision) + 1;
-    if (!(bins >= 1 && static_cast<double>(bins) <= INT_MAX))
-        return lo * Real(0.5) + hi * Real(0.5);
-    return get_real_within_by_int(word, bounds.lo, bounds.hi, static_cast<int>(bins));
+    const int bins = bin_count(hi - lo - 2 * radius, precision);
+    if (!bins) return lo * Real(0.5) + hi * Real(0.5);
+    return get_real_within_by_int(word, bounds.lo, bounds.hi, bins);
 }
 
 } // namespace center_sampling

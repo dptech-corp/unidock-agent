@@ -85,15 +85,24 @@ honor an explicit nonnegative `opt_steps` in all modes.
 | `ff_minimize_steps`, `ff_minimize_mode`, `ligand_dms`, `protein_dms` | force-field minimisation after the search (0 = off; mode 0 internal coordinates, 1 Cartesian) |
 | `cluster_atom_indices` | per-ligand atom subsets for the clustering RMSD |
 | `rng_period` | ensemble runs: conformers of one ligand share random subsequences |
-| `tor_prec`, `box_prec` | read and logged; no search code uses them |
+| `tor_prec`, `box_prec` | CUDA initialization uses these to discretize torsions (default 0.3 rad) and center coordinates (default 1 Å). Each precision must be finite and positive, and the bin count must fit in a signed 32-bit integer. |
+
+On CPU, the orientation spiral restarts for each ligand. The random seed for
+each chain is `(seed + 1000 × slot) mod 2³²`, where `slot` is the zero-based
+chain index across the batch. Changing the batch order can therefore change
+the random translations, torsions and subsequent Monte Carlo moves.
 
 `Hardware`: `ncpu`, `gpu_device_id`. `Inputs`: `ligand_dms_full`, `receptor_dms_full`. `Outputs`: `dir`.
 
 ### Box (`Settings`)
 
-- `center_x/y/z`, `size_x/y/z`: the docking box.
-- `inner_box`: edge length of an inner box around the centre that the ligand's heavy-atom centroid must stay in (0 =
-  off, the default; the benchmark protocol uses 10 A).
+- `center_x/y/z` must be finite. Each `size_x/y/z` must give a finite, positive width at that center.
+- `inner_box` is a finite, nonnegative edge length in Å. Zero disables it by default.
+  A positive value limits the ligand's heavy-atom centroid to the inner box, clipped to the docking box.
+  The benchmark protocol uses 10 Å.
+- Without an inner box, randomized starts leave a margin of one ligand radius of gyration
+  on each side. If that leaves no space along an axis, the start uses the midpoint
+  on that axis. The usual wall penalty still applies.
 - `constraint_docking`: no translation or rotation of the ligand root (set by the template and covalent plugins);
   both routes then turn `randomize` off for `task: screen`.
 

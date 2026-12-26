@@ -26,6 +26,9 @@ def exercise_pipeline(out):
     data = Path(__file__).resolve().parents[1] / "unidock/unidock_engine/test/data/ff_minimize/tyk2"
     args = (str(data / "ligand_ejm42_enriched.dms"), str(data / "receptor_enriched.dms"),
             str(out), -4.5569, 25.1376, -30.5847, 30., 30., 30.)
+    for width in (0., -1., float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="size_z"):
+            run_docking_pipeline(*args[:-1], width)
     for invalid in (
         dict(task="optimize"), dict(task="randomize"), dict(task="benchmark_one"),
         dict(bias="missing"), dict(search_mode="missing"),

@@ -114,10 +114,8 @@ __device__ __forceinline__ void randomize_pose_warp(const Tile& tile,
             ri4.z = flex_topo.range_inds[i * 2] + ri4.w * 2; // save a tmp index
             ri4.x = curand(state);
 
-            tmp4[1] = flex_topo.range_list[ri4.z + 1] - flex_topo.range_list[ri4.z];
-            ri4.y = ceil(tmp4[1] / TOR_PREC) + 1; // 10 degree as precision
-
-            tmp4[0] = get_real_within_by_int(ri4.x, flex_topo.range_list[ri4.z], flex_topo.range_list[ri4.z + 1], ri4.y);
+            tmp4[0] = center_sampling::draw(ri4.x, flex_topo.range_list[ri4.z],
+                                           flex_topo.range_list[ri4.z + 1], 0, TOR_PREC);
             aux_g[(dof_g + i) * STRIDE_G] = tmp4[0] - tmp4[3];
         }
     }

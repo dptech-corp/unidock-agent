@@ -11,6 +11,7 @@
 #include "cpu/spatial_grid.h"
 #include "constants/constants.h"
 #include "score/vina.h"
+#include <climits>
 #include <cmath>
 #include <vector>
 #include <chrono>
@@ -144,10 +145,25 @@ struct MCTestFixture {
 };
 
 
+TEST_CASE("CPU random stream offsets wrap at 32 bits", "[mc][cpu][seed]") {
+    // Compute the reference in 64 bits to exercise both addition and multiplication.
+    for (int seed : {9996, INT_MAX, INT_MIN, -1}) {
+        for (int slot : {0, 1, 2147483, 2147484, 4294967, 4294968, INT_MAX}) {
+            CAPTURE(seed, slot);
+            const auto expected = static_cast<std::uint32_t>(seed + std::int64_t(slot) * 1000);
+            REQUIRE(cpu_stream_seed(seed, slot) == expected);
+        }
+    }
+    ThreadLocalRandom threads(INT_MAX, 2);
+    CPURandom expected(static_cast<std::uint32_t>(INT_MAX) + 1000000u);
+    REQUIRE(threads.get(1).uniform() == expected.uniform());
+}
+
 TEST_CASE("mc_cpu samples a full orientation spiral for each ligand", "[mc][cpu]") {
     MCTestFixture f{};
     f.build(0, 0, 0, 0, 0, 0);
-    constexpr int chains = 4, seed = 123;
+    constexpr int chains = 4;
+    const int seed = GENERATE(123, INT_MAX);
     // Rigid, centered unit bonds in four different starting directions.
     Real inputs[][6] = {
         {0.5, 0, 0, -0.5, 0, 0}, {0, 0.5, 0, 0, -0.5, 0},
@@ -176,7 +192,7 @@ TEST_CASE("mc_cpu samples a full orientation spiral for each ligand", "[mc][cpu]
             const int ligand = batch[slot / chains], chain = slot % chains;
             CAPTURE(nflex, ligand, chain, slot);
             // Replay the single-ligand initializer using the slot's original seed.
-            CPURandom rng(seed + slot * 1000);
+            CPURandom rng(static_cast<std::uint32_t>(seed) + slot * 1000u);
             FlexPose input = f.pose, expected{};
             input.coords = inputs[ligand];
             Real reference[6];

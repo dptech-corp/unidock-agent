@@ -6,6 +6,7 @@
 
 #include <catch2/catch_amalgamated.hpp>
 #include <spdlog/sinks/ostream_sink.h>
+#include <limits>
 #include <sstream>
 #include "screening/screening.h"
 #include <string>
@@ -14,14 +15,21 @@
 #include "config/parse.h"
 #include "model/model.h"
 
-TEST_CASE("Pipeline parameter errors return to the caller", "[config][pipeline]") {
+// The binding requires all three dimensions even when testing unrelated options.
+static PipelineArgs pipeline_args() {
     PipelineArgs args;
+    args.size_x = args.size_y = args.size_z = Real(22.5);
+    return args;
+}
+
+TEST_CASE("Pipeline parameter errors return to the caller", "[config][pipeline]") {
+    auto args = pipeline_args();
     SECTION("unsupported search mode") { args.search_mode = "unknown"; }
     SECTION("unsupported bias") { args.bias = "unknown"; }
     SECTION("unsupported FF mode") { args.ff_minimize_mode = 2; }
     SECTION("Cartesian mode without steps") { args.ff_minimize_mode = 1; }
     REQUIRE_THROWS_AS(param_from_args(args), std::invalid_argument);
-    REQUIRE_NOTHROW(param_from_args(PipelineArgs{}));
+    REQUIRE_NOTHROW(param_from_args(pipeline_args()));
 }
 
 namespace {
@@ -146,6 +154,55 @@ TEST_CASE("parse_config: the plain YAML, its defaults and the run items", "[conf
 }
 
 
+TEST_CASE("Search boxes must have finite, representable positive widths on both routes", "[config][sampling]") {
+    RunConfig run;
+    const Real inf = std::numeric_limits<Real>::infinity();
+    const Real nan = std::numeric_limits<Real>::quiet_NaN();
+    for (Real bad : {Real(0), Real(-1), inf, nan}) {
+        CAPTURE(bad);
+        auto config = YAML::Load(BASE_YAML);
+        auto args = pipeline_args();
+        config["Settings"]["size_y"] = bad;
+        args.size_y = bad;
+        REQUIRE_THROWS_AS(parse_config(config, run), std::invalid_argument);
+        REQUIRE_THROWS_AS(param_from_args(args), std::invalid_argument);
+    }
+    for (Real bad : {inf, nan, std::numeric_limits<Real>::max()}) {
+        CAPTURE(bad);
+        auto config = YAML::Load(BASE_YAML);
+        auto args = pipeline_args();
+        config["Settings"]["center_z"] = bad;
+        args.center_z = bad;
+        REQUIRE_THROWS_AS(parse_config(config, run), std::invalid_argument);
+        REQUIRE_THROWS_AS(param_from_args(args), std::invalid_argument);
+    }
+}
+
+TEST_CASE("Discretization rejects unsafe precision before sampling", "[config][sampling]") {
+    RunConfig run;
+    for (const char* key : {"tor_prec", "box_prec"}) {
+        for (const char* bad : {"0", "-4", ".nan", ".inf", "1e-12"}) {
+            CAPTURE(key, bad);
+            auto config = YAML::Load(BASE_YAML);
+            config["Advanced"][key] = bad;
+            REQUIRE_THROWS_AS(parse_config(config, run), std::invalid_argument);
+        }
+    }
+    auto config = YAML::Load(BASE_YAML);
+    config["Advanced"]["tor_prec"] = 0.25;
+    config["Advanced"]["box_prec"] = 0.5;
+    for (const char* bad : {"-1", ".inf", ".nan"}) {
+        config["Settings"]["inner_box"] = bad;
+        REQUIRE_THROWS_AS(parse_config(config, run), std::invalid_argument);
+    }
+    config["Settings"]["inner_box"] = 0;
+    REQUIRE_FALSE(parse_config(config, run).use_inner_box);
+    config["Settings"]["inner_box"] = 30;
+    const auto dp = parse_config(config, run);
+    REQUIRE(dp.use_inner_box);
+    require_same_box(dp.box, dp.inner_box);
+}
+
 TEST_CASE("parse_config: the bias block, the Advanced aliases and both give the same DockParam", "[config][parse][bias]"){
     const DockParam plain = parse(BASE_YAML);
     const DockParam block = parse(std::string(BASE_YAML) + "bias:\n  type: align\n  k: 0.05\n");
@@ -200,7 +257,7 @@ TEST_CASE("parse_config: the ring sub-block of the bias block sets the ring para
     REQUIRE(s_only.ring_bias.k == Real(30)); REQUIRE(s_only.ring_bias.s == Real(4)); REQUIRE(s_only.ring_bias.d0 == Real(1));
     REQUIRE(s_only.bias_k == Real(0.3));
     // the pipeline arguments carry no ring parameters: the defaults
-    PipelineArgs args;
+    auto args = pipeline_args();
     args.bias = "align"; args.bias_k = 0.05;
     const DockParam from_args = param_from_args(args);
     REQUIRE(from_args.ring_bias.k == Real(30)); REQUIRE(from_args.ring_bias.s == Real(3)); REQUIRE(from_args.ring_bias.d0 == Real(1));
@@ -260,10 +317,9 @@ TEST_CASE("parse_config: search_mode presets, inner box, weights, cluster indice
 
 
 TEST_CASE("param_from_args equals parse_config for the same values (search_mode free)", "[config][parse][pipeline]"){
-    PipelineArgs args;
+    auto args = pipeline_args();
     args.ligand_dms_path = "/w/lig.dms"; args.receptor_dms_path = "/w/rec.dms"; args.output_dir = "/w/res2";
     args.center_x = 1.0; args.center_y = 2.0; args.center_z = 3.0;
-    args.size_x = 22.5; args.size_y = 22.5; args.size_z = 22.5;
     args.task = "screen"; args.search_mode = "free";
     args.exhaustiveness = 512; args.randomize = true; args.mc_steps = 40; args.opt_steps = 15; args.refine_steps = 5;
     args.num_pose = 1; args.rescore_pool = 10; args.rmsd_limit = 1.0; args.energy_range = 10.0; args.seed = 181129;
@@ -297,7 +353,7 @@ TEST_CASE("param_from_args equals parse_config for the same values (search_mode 
 TEST_CASE("YAML and pipeline refinement limits default to 32, zero skips and -1 refines all", "[config][refine_top_k]") {
     RunConfig run;
     auto config = YAML::Load(BASE_YAML);
-    PipelineArgs args;
+    auto args = pipeline_args();
     REQUIRE(parse_config(config, run).refine_top_k == 32);
     REQUIRE(param_from_args(args).refine_top_k == 32);
     for (int limit : {-1, 0, 8, 64}) {
@@ -346,7 +402,7 @@ TEST_CASE("Search presets match across routes and report the original request", 
             for (bool constrained : {false, true}) {
                 CAPTURE(preset.mode, opt, constrained);
                 auto config = YAML::Load(BASE_YAML);
-                PipelineArgs args;
+                auto args = pipeline_args();
                 args.search_mode = preset.mode;
                 args.constraint_docking = constrained;
                 args.exhaustiveness = 11;
@@ -387,7 +443,7 @@ TEST_CASE("Search presets match across routes and report the original request", 
 TEST_CASE("Free search keeps an explicit budget and a supplied start", "[config][budget]") {
     RunConfig run;
     auto config = YAML::Load(BASE_YAML);
-    PipelineArgs args;
+    auto args = pipeline_args();
     args.search_mode = "free";
     args.randomize = false;
     args.exhaustiveness = 512;
@@ -407,13 +463,13 @@ TEST_CASE("Free search keeps an explicit budget and a supplied start", "[config]
 TEST_CASE("Unknown search modes throw on both routes without terminating the caller", "[config][budget]") {
     RunConfig run;
     auto config = YAML::Load(BASE_YAML);
-    PipelineArgs args;
+    auto args = pipeline_args();
     args.search_mode = "unknown";
     config["Settings"]["search_mode"] = args.search_mode;
     REQUIRE_THROWS_AS(parse_config(config, run), std::invalid_argument);
     REQUIRE_THROWS_AS(param_from_args(args), std::invalid_argument);
     REQUIRE_NOTHROW(parse(BASE_YAML));
-    REQUIRE_NOTHROW(param_from_args(PipelineArgs{}));
+    REQUIRE_NOTHROW(param_from_args(pipeline_args()));
 }
 
 TEST_CASE("Missing YAML budgets stay distinguishable from explicit defaults", "[config][budget]") {

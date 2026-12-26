@@ -40,6 +40,12 @@ __global__ void check_initial_pose(curandStatePhilox4_32_10_t* states, int* fail
         || draw(words.z, -2.5, 2.5, 2, 1) != get_real_within_by_int(words.z, -0.5, 0.5, 2)
         || draw(words.x, -1, 2, 0, 1) != get_real_within_by_int(words.x, -1, 2, 4))
         atomicAdd(failures, 1);
+
+    // Ordinary torsions keep the old bins. Invalid counts must never reach the modulo.
+    if (draw(words.x, -PI, PI, 0, Real(0.3)) != get_real_within_by_int(words.x, -PI, PI, 22)
+        || draw(words.x, -PI, PI, 0, -4) != 0
+        || draw(words.x, -PI, PI, 0, Real(1e-12)) != 0)
+        atomicAdd(failures, 1);
 }
 
 } // namespace

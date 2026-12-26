@@ -196,6 +196,49 @@ def test_adapter_payload(monkeypatch, device, mask, plugin_mask, expected):
     assert payload['Advanced'].get('cluster_atom_indices') == calls[0].get('cluster_atom_indices') == expected
 
 
+@pytest.mark.parametrize('aliases, steps, repeat', [
+    (False, 0, True), (False, 12, True), (False, 12, False), (True, 0, True), (True, 12, True),
+])
+def test_ff_steps_reach_both_adapters_once(monkeypatch, aliases, steps, repeat):
+    calls = []
+    pipeline = types.SimpleNamespace(__version__='0.4.8', run_docking_pipeline=lambda **kw: calls.append(kw))
+    monkeypatch.setitem(sys.modules, 'unidock_engine.api.python.pipeline', pipeline)
+    cfg = EngineConfig(**{**DEFAULTS, **CASES['free_dms'], 'ff_minimize_steps': steps})
+    if not aliases:
+        cfg.ligand_dms = cfg.protein_dms = None
+    plugin = {'Advanced': {'ff_minimize_steps': steps}} if repeat else {}
+    text = render_yaml(cfg, plugin)
+    advanced = yaml.safe_load(text)['Advanced']
+    engine_mod.run_engine_pybind11(cfg, plugin)
+    assert text.count('ff_minimize_steps:') == 1
+    assert advanced['ff_minimize_steps'] == calls[0]['ff_minimize_steps'] == steps
+    assert ('ligand_dms' in advanced) == ('protein_dms' in advanced) == aliases
+
+
+@pytest.mark.parametrize('steps, plugin_steps', [(0, 10), (10, 0), (0, False)])
+def test_conflicting_ff_steps_without_aliases(steps, plugin_steps):
+    cfg = EngineConfig(**{**DEFAULTS, 'inputs': CASES['free_dms']['inputs'], 'ff_minimize_steps': steps})
+    plugin = {'Advanced': {'ff_minimize_steps': plugin_steps}}
+    for adapter in (render_yaml, engine_mod.run_engine_pybind11):
+        with pytest.raises(ValueError, match=r'Advanced\.ff_minimize_steps'):
+            adapter(cfg, plugin)
+
+
+def test_full_dms_ff_steps_require_supported_engine(tmp_path, monkeypatch):
+    calls = []
+    pipeline = types.SimpleNamespace(__version__='0.4.6', run_docking_pipeline=lambda **kw: calls.append(kw))
+    monkeypatch.setitem(sys.modules, 'unidock_engine.api.python.pipeline', pipeline)
+    monkeypatch.setattr(engine_mod.subprocess, 'run', _fake_ud2_run(calls, [], version='0.4.6'))
+    cfg = EngineConfig(**{**DEFAULTS, 'inputs': CASES['free_dms']['inputs'], 'ff_minimize_steps': 12},
+                       working_dir=str(tmp_path))
+    plugin = {'Advanced': {'ff_minimize_steps': 12}}
+    with pytest.raises(RuntimeError, match=r'ud2 >= 0\.4\.7'):
+        engine_mod.run_engine_subprocess(cfg, '/fake/ud2', plugin)
+    with pytest.raises(RuntimeError, match=r'ud2 >= 0\.4\.7'):
+        engine_mod.run_engine_pybind11(cfg, plugin)
+    assert not calls
+
+
 @pytest.mark.parametrize('section, key, value', [
     ('Hardware', 'gpu_device_id', 1), ('Hardware', 'gpu_device_id', False),
     ('Advanced', 'cluster_atom_indices', [[2]]), ('Advanced', 'cluster_atom_indices', [[False]]),
