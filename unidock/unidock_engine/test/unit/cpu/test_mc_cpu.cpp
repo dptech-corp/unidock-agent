@@ -5,6 +5,7 @@
 
 #include <catch2/catch_amalgamated.hpp>
 #include "cpu/mc_cpu.h"
+#include "search/center_sampling.h"
 #include "cpu/common_cpu.h"
 #include "cpu/score_cpu.h"
 #include "cpu/spatial_grid.h"
@@ -176,6 +177,55 @@ TEST_CASE("mc_single_pose energy decreases after search", "[mc][cpu]") {
     REQUIRE(out_pose.energy < initial_energy);
 }
 
+
+TEST_CASE("Center sampling collapses only axes without interior", "[mc][cpu][initial_pose]") {
+    const Real below = std::nextafter(Real(4), Real(3)), above = std::nextafter(Real(4), Real(5));
+    for (Real width : {Real(3), below, Real(4), above, Real(5)}) {
+        const Real half = width / 2;
+        const auto axis = center_sampling::interval(-half, half, 2);
+        const Real limit = std::max(Real(0), half - 2);
+        REQUIRE(axis.lo == -limit);
+        REQUIRE(axis.hi == limit);
+        for (unsigned word : {0u, 1u, 999u, UINT_MAX}) {
+            const Real x = center_sampling::draw(word, -half, half, 2, 1);
+            REQUIRE(x >= -limit);
+            REQUIRE(x <= limit);
+            if (width > 4) REQUIRE(x == get_real_within_by_int(word, -limit, limit, 2));
+        }
+    }
+}
+
+TEST_CASE("CPU randomization preserves other axes and the generator offset", "[mc][cpu][initial_pose]") {
+    auto& c = g_cpu_constants;
+    const auto saved = c;
+    c.atp.is_hydrogen[VN_TYPE_C_H] = false;
+    c.FLAG_CONSTRAINT_DOCK = false;
+    c.USE_INNER_BOX = false;
+    c.BOX_X_LO = -1.5; c.BOX_X_HI = 1.5;
+    c.BOX_Y_LO = -4; c.BOX_Y_HI = 4;
+    c.BOX_Z_LO = -5; c.BOX_Z_HI = 5;
+    Real coords[] = {-2, 0, 0, 2, 0, 0}, dst[6]{};
+    int types[] = {VN_TYPE_C_H, VN_TYPE_C_H};
+    FlexTopo topo{};
+    topo.natom = 2;
+    topo.vn_types = types;
+    FlexPose input{}, output{};
+    input.coords = coords;
+    output.coords = dst;
+    CPURandom rng(17), ref(17);
+    randomize_pose_cpu(&output, &input, topo, rng, 0, 1);
+    c.atp.is_hydrogen[VN_TYPE_C_H] = saved.atp.is_hydrogen[VN_TYPE_C_H];
+    c.FLAG_CONSTRAINT_DOCK = saved.FLAG_CONSTRAINT_DOCK;
+    c.USE_INNER_BOX = saved.USE_INNER_BOX;
+    c.BOX_X_LO = saved.BOX_X_LO; c.BOX_X_HI = saved.BOX_X_HI;
+    c.BOX_Y_LO = saved.BOX_Y_LO; c.BOX_Y_HI = saved.BOX_Y_HI;
+    c.BOX_Z_LO = saved.BOX_Z_LO; c.BOX_Z_HI = saved.BOX_Z_HI;
+    (void)ref.uniform();
+    REQUIRE(output.center[0] == 0);
+    REQUIRE(output.center[1] == ref.rand_real_within(-2, 2));
+    REQUIRE(output.center[2] == ref.rand_real_within(-3, 3));
+    REQUIRE(rng.uniform() == ref.uniform());
+}
 
 // ===================== TEST 2: deterministic with same seed =====================
 

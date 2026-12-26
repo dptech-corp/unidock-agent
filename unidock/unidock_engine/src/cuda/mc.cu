@@ -7,6 +7,8 @@
 #include "myutils/myio.h"
 #include "model/model.h"
 #include "search/mc.h"
+#include "search/center_sampling.h"
+#include "pose_rng.cuh"
 
 #include "common.cuh"
 #include <chrono>
@@ -25,10 +27,7 @@ __device__ __forceinline__ void randomize_pose_warp(const Tile& tile,
                                                     const FlexPose* pose_old, const FlexTopo& flex_topo,
                                                     int n,
                                                     curandStatePhilox4_32_10_t* state){
-    float4 rf4 = curand_uniform4(state);
-    Real tmp4[4] = {0};
-    Real rotvec[3] = {map_01_to_dot5(rf4.x), map_01_to_dot5(rf4.y), map_01_to_dot5(rf4.z)};
-    uint4 ri4 = curand4(state);
+    uint4 ri4 = initial_pose_words(tile.thread_rank(), state);
 
     // copy cartesian coordinates
     for (int i = tile.thread_rank(); i < flex_topo.natom * 3; i += tile.num_threads()){
@@ -38,6 +37,7 @@ __device__ __forceinline__ void randomize_pose_warp(const Tile& tile,
 
     // generate a random pose inside the box
     if (tile.thread_rank() == 0){
+        Real tmp4[4] = {0};
         // set energy
         out_pose_new->energy = pose_old->energy;
 
@@ -62,15 +62,15 @@ __device__ __forceinline__ void randomize_pose_warp(const Tile& tile,
             // random center, set gradient
             if (USE_INNER_BOX){
                 // Inner box: every chain starts with its reference point inside it
-                tmp4[0] = get_real_within_by_int(ri4.x, INNER_X_LO, INNER_X_HI, ceil((INNER_X_HI - INNER_X_LO) / BOX_PREC) + 1);
-                tmp4[1] = get_real_within_by_int(ri4.y, INNER_Y_LO, INNER_Y_HI, ceil((INNER_Y_HI - INNER_Y_LO) / BOX_PREC) + 1);
-                tmp4[2] = get_real_within_by_int(ri4.z, INNER_Z_LO, INNER_Z_HI, ceil((INNER_Z_HI - INNER_Z_LO) / BOX_PREC) + 1);
+                tmp4[0] = center_sampling::draw(ri4.x, INNER_X_LO, INNER_X_HI, 0, BOX_PREC);
+                tmp4[1] = center_sampling::draw(ri4.y, INNER_Y_LO, INNER_Y_HI, 0, BOX_PREC);
+                tmp4[2] = center_sampling::draw(ri4.z, INNER_Z_LO, INNER_Z_HI, 0, BOX_PREC);
             }
             else{
                 Real a = gyration_radius(pose_old, &flex_topo);
-                tmp4[0] = get_real_within_by_int(ri4.x, BOX_X_LO + a, BOX_X_HI - a, ceil((BOX_X_HI - BOX_X_LO - 2 * a) / BOX_PREC) + 1);
-                tmp4[1] = get_real_within_by_int(ri4.y, BOX_Y_LO + a, BOX_Y_HI - a, ceil((BOX_Y_HI - BOX_Y_LO - 2 * a) / BOX_PREC) + 1);
-                tmp4[2] = get_real_within_by_int(ri4.z, BOX_Z_LO + a, BOX_Z_HI - a, ceil((BOX_Z_HI - BOX_Z_LO - 2 * a) / BOX_PREC) + 1);
+                tmp4[0] = center_sampling::draw(ri4.x, BOX_X_LO, BOX_X_HI, a, BOX_PREC);
+                tmp4[1] = center_sampling::draw(ri4.y, BOX_Y_LO, BOX_Y_HI, a, BOX_PREC);
+                tmp4[2] = center_sampling::draw(ri4.z, BOX_Z_LO, BOX_Z_HI, a, BOX_PREC);
             }
 
             aux_g[0] = tmp4[0] - out_pose_new->center[0];

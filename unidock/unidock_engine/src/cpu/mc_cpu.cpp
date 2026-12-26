@@ -5,6 +5,7 @@
 
 #include "mc_cpu.h"
 #include "geometry/quaternion.h"
+#include "search/center_sampling.h"
 #include <cmath>
 #include <vector>
 #include <cstring>
@@ -80,9 +81,14 @@ void randomize_pose_cpu(FlexPose* out_pose, const FlexPose* pose_old,
             new_center[2] = rng.rand_real_within(c.INNER_Z_LO, c.INNER_Z_HI);
         } else {
             Real a = gyration_radius_cpu(pose_old, &flex_topo);
-            new_center[0] = rng.rand_real_within(c.BOX_X_LO + a, c.BOX_X_HI - a);
-            new_center[1] = rng.rand_real_within(c.BOX_Y_LO + a, c.BOX_Y_HI - a);
-            new_center[2] = rng.rand_real_within(c.BOX_Z_LO + a, c.BOX_Z_HI - a);
+            // Consume one draw even on collapsed axes to keep later draws aligned.
+            const auto sample = [&](Real lo, Real hi) {
+                const auto bounds = center_sampling::interval(lo, hi, a);
+                return rng.rand_real_within(bounds.lo, bounds.hi);
+            };
+            new_center[0] = sample(c.BOX_X_LO, c.BOX_X_HI);
+            new_center[1] = sample(c.BOX_Y_LO, c.BOX_Y_HI);
+            new_center[2] = sample(c.BOX_Z_LO, c.BOX_Z_HI);
         }
         
         aux_g.center_g[0] = new_center[0] - out_pose->center[0];
