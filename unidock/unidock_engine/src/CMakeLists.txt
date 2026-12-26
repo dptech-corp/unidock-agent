@@ -85,6 +85,7 @@ set(sources ${common_sources} ${backend_sources})
 
 # compile lib for the bin to link to
 add_library(${LIB_NAME} OBJECT ${sources})
+set_source_files_properties(config/parse.cpp PROPERTIES COMPILE_DEFINITIONS "UD2_ENGINE_VERSION=\"${VERSION_NUMBER}\"")
 
 # include src directory
 if(USE_CUDA)
