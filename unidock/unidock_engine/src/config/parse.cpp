@@ -292,9 +292,14 @@ DockParam parse_config(const YAML::Node& config, RunConfig& run){
     // Per-ligand atom indices for clustering RMSD (optional)
     if (config["Advanced"] && config["Advanced"]["cluster_atom_indices"]) {
         const auto& node = config["Advanced"]["cluster_atom_indices"];
+        if (!node.IsNull() && !node.IsSequence())
+            throw std::invalid_argument("Advanced.cluster_atom_indices must be a sequence of rows");
         if (node.IsSequence()) {
             for (size_t i = 0; i < node.size(); i++) {
                 std::vector<int> inds;
+                if (!node[i].IsNull() && !node[i].IsSequence())
+                    throw std::invalid_argument("cluster_atom_indices for ligand " + std::to_string(i) +
+                                                " must be a sequence or null");
                 if (node[i].IsSequence()) {
                     for (size_t j = 0; j < node[i].size(); j++) {
                         inds.push_back(node[i][j].as<int>());
