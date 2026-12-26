@@ -5,7 +5,7 @@
 #define UD2_MC_DOF_METRIC 0
 #endif
 #ifndef UD2_MC_DOF_COUPLING
-#define UD2_MC_DOF_COUPLING 0.5
+#define UD2_MC_DOF_COUPLING 0.95
 #endif
 
 namespace dof_metric {

@@ -18,7 +18,7 @@ Assure the library path
 
 ### Geometric preconditioning for CUDA grid search
 
-Fresh CUDA builds use D3TR with coupling 0.5 for unconstrained grid search
+Fresh CUDA builds use D3TR with coupling 0.95 for unconstrained grid search
 without the torsion library. A retained centroid reset keeps the midpoint
 move and follows the usual BFGS update path (`UD2_MC_SKIP_RESET_UPDATE=OFF`).
 Use a fresh build directory to avoid cached experiment settings. Set the
@@ -44,7 +44,7 @@ other values below. To disable scaling in an existing D3TR build, pass
 | `D3R` | D1 with rotation–torsion compensation |
 | `D3TR` (default) | D1 with both kinds of compensation |
 
-The dimensionless strength is a decimal in [0, 1). Zero dispatches to A.
+Set `UD2_MC_DOF_COUPLING` to a decimal in [0, 1). Zero dispatches to A.
 The grid path uses all atoms, including H. With the centroid pivot the translation–
 rotation block vanishes, so the full rigid D2 is covered by D1. The Python oracle
 also implements selected torsion pairs (D4) and the dense metric (D5).

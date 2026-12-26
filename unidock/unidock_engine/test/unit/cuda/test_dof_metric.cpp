@@ -246,6 +246,7 @@ TEST_CASE("Coupled BFGS matches a dense FP64 solve and secant update", "[dof_met
                       BFGS_STATE_V_SHARED | BFGS_STATE_H_SHARED}){
         CAPTURE(mode,k,flags);
         check_step(f,mode,flags,0.5f);
+        if (mode == 4) check_step(f,mode,flags,0.95f);
     }
 }
 
