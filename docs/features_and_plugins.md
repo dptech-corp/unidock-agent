@@ -171,8 +171,11 @@ A Vina-form function with these terms: `gauss1`, `gauss2`, `repulsion`, `hydroph
    - Each SDF becomes a DMS, with atom typing, the torsion tree and the torsion-library ranges.
    - Scoring annotations are added: torsion penalties and aromatic atoms.
    - GAFF2 parameters are added only when FF minimisation is on.
-3. **The engine run** (the `ud2` binary on PATH). The code has a pybind11 fallback, but a run without `ud2` on PATH
-   currently stops with a `TypeError` before reaching it.
+3. **The engine run** uses `ud2` on PATH, then a binary in the engine package, then the pybind11 pipeline.
+   Plugin YAML blocks merge by field. Conflicting values for the same field are rejected.
+   Use the search policy hook for intentional changes to core settings.
+   Both routes receive the per-ligand clustering indices and the logical CUDA device ID
+   within the visible device set. See [docking flow](docking_flow.md) for preset differences.
 4. **The CNN rescoring stage** (optional).
    - It ranks the pool by the raw gnina pose-CNN ensemble score. Set `Settings.cnn_ranking: blend` to combine CNN and engine scores.
    - It keeps up to `num_pose` poses per ligand. With CNN enabled, the engine supplies up to `max(num_pose, rescore_pool)` candidates.

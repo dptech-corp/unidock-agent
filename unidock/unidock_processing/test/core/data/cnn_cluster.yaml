@@ -18,6 +18,7 @@ Advanced:
 
 Hardware:
   ncpu: 8
+  gpu_device_id: 0
 
 Settings:
   task: dock

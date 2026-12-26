@@ -34,7 +34,7 @@ from unidock_processing.core.dms import (
     build_ligand_dms_from_sdf,
     ligand_atom_offsets,
 )
-from unidock_processing.core.engine import EngineConfig, find_ud2_binary, run_engine
+from unidock_processing.core.engine import EngineConfig, find_ud2_binary, merge_engine_blocks, run_engine
 from unidock_processing.core.final_ff import minimize_selected_sdf
 from unidock_processing.core.rescore import engine_num_pose, run_cnn_rescore
 from unidock_processing.plugins.base import Plugin, write_skipped_ligands
@@ -785,11 +785,11 @@ with open("{atom_info_json_path}", "w") as f:
 
         extra_blocks: Dict[str, Dict[str, Any]] = {}
         for plugin in self.plugins:
-            extra_blocks.update(plugin.yaml_block())
+            merge_engine_blocks(extra_blocks, plugin.yaml_block())
         cfg.update(self._search_policy())
 
         if self.ff_minimize_mode and cfg.ff_minimize_steps and not defer_ff:
-            extra_blocks.setdefault("Advanced", {})["ff_minimize_mode"] = self.ff_minimize_mode
+            merge_engine_blocks(extra_blocks, {"Advanced": {"ff_minimize_mode": self.ff_minimize_mode}})
         if defer_ff:
             cfg.ff_minimize_steps = 0
             advanced = extra_blocks.get("Advanced", {})

@@ -11,7 +11,7 @@ TemplatePlugin must reproduce them byte for byte, and they are skipped when plug
 (test/core passes without it). The two covalent goldens were written the same way at 705460d (step 2, before the
 covalent plugin): the covalent run of test_covalent_docking.py and a covalent run with the CNN stage on (the pool is
 not raised, num_pose stays 3); the compatibility constructor's CovalentPlugin must reproduce them byte for byte, and
-they are skipped when plugins/covalent is not installed. All include the new refine_top_k default.
+they are skipped when plugins/covalent is not installed. All include the refine_top_k and gpu_device_id defaults.
 """
 import importlib.util
 import logging
@@ -152,10 +152,98 @@ def test_render_yaml_matches_golden(name):
     assert render_yaml(cfg) == golden(name)
 
 
+def test_find_ud2_namespace_package(tmp_path, monkeypatch):
+    # Two actual namespace portions, only the second one contains the binary.
+    monkeypatch.setitem(sys.modules, 'unidock_engine', None)
+    del sys.modules['unidock_engine']
+    roots = [tmp_path / 'first', tmp_path / 'second']
+    for prefix in roots:
+        (prefix / 'unidock_engine').mkdir(parents=True)
+    monkeypatch.setattr(sys, 'path', [str(root) for root in roots])
+    monkeypatch.setenv('PATH', str(tmp_path))
+    executable = tmp_path / 'second/unidock_engine/build_cpu/bin/ud2'
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    assert engine_mod.find_ud2_binary() is None
+    executable.chmod(0o755)
+    assert engine_mod.find_ud2_binary() == str(executable)
+    on_path = tmp_path / 'ud2'
+    on_path.touch(mode=0o755)
+    assert engine_mod.find_ud2_binary() == str(on_path)
+
+
+@pytest.mark.parametrize('device', [0, 1])
+@pytest.mark.parametrize('mask, plugin_mask, expected', [
+    (None, None, None), ([], None, []), ([[0]], None, [[0]]),
+    ([None, [], [0, 2]], None, [[], [], [0, 2]]), (None, [[0]], [[0]]),
+    ([[0], None], [[0], []], [[0], []]),
+])
+def test_adapter_payload(monkeypatch, device, mask, plugin_mask, expected):
+    import numpy as np
+    calls = []
+    pipeline = types.SimpleNamespace(run_docking_pipeline=lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setitem(sys.modules, 'unidock_engine.api.python.pipeline', pipeline)
+    cfg = EngineConfig(**{**DEFAULTS, **CASES['free_dms']}, gpu_device_id=device)
+    if mask is not None:
+        cfg.cluster_atom_indices_list = [None if row is None else np.array(row, dtype=int) for row in mask]
+    plugins = {} if plugin_mask is None else {'Advanced': {'cluster_atom_indices': plugin_mask}}
+    text = render_yaml(cfg, plugins)
+    payload = yaml.safe_load(text)
+    engine_mod.run_engine_pybind11(cfg, plugins)
+    assert payload['Hardware']['gpu_device_id'] == calls[0]['gpu_device_id'] == device
+    assert text.count('cluster_atom_indices:') == int(expected is not None)
+    assert ('cluster_atom_indices' in calls[0]) == (expected is not None)
+    assert payload['Advanced'].get('cluster_atom_indices') == calls[0].get('cluster_atom_indices') == expected
+
+
+@pytest.mark.parametrize('section, key, value', [
+    ('Hardware', 'gpu_device_id', 1), ('Hardware', 'gpu_device_id', False),
+    ('Advanced', 'cluster_atom_indices', [[2]]), ('Advanced', 'cluster_atom_indices', [[False]]),
+    ('Advanced', 'cluster_atom_indices', [[-1]]), ('Advanced', 'seed', 1),
+])
+def test_invalid_or_conflicting_plugin_fields(section, key, value):
+    cfg = EngineConfig(**{**DEFAULTS, **CASES['free_dms']})
+    cfg.cluster_atom_indices_list = [[0]]
+    for adapter in (render_yaml, engine_mod.run_engine_pybind11):
+        with pytest.raises(ValueError, match=key):
+            adapter(cfg, {section: {key: value}})
+
+
+@pytest.mark.parametrize('path', ['run #1/a.dms', 'a: b', 'on', 'null', '007', '含 空格', 'a\nb', '"a"\\b'])
+def test_yaml_round_trip_paths_and_plugin_values(path):
+    cfg = EngineConfig(**DEFAULTS)
+    cfg.output_dir = cfg.ligand_dms = cfg.protein_dms = path
+    cfg.inputs = {'ligand_dms_full': path, 'receptor_dms_full': path}
+    parsed = yaml.safe_load(render_yaml(cfg, {'plugin': {'on': path}}))
+    assert parsed['Advanced']['ligand_dms'] == parsed['Advanced']['protein_dms'] == path
+    assert parsed['Inputs'] == cfg.inputs
+    assert parsed['Outputs']['dir'] == parsed['plugin']['on'] == path
+
+
+@pytest.mark.parametrize('task', ['optimize', 'benchmark_one'])
+def test_pybind11_rejects_unsupported_tasks_before_loading_native_code(task):
+    cfg = EngineConfig(**{**DEFAULTS, **CASES['free_dms'], 'task': task})
+    with pytest.raises(ValueError, match=task):
+        engine_mod.run_engine_pybind11(cfg)
+
+
+def test_merge_disjoint_and_repeated_fields():
+    first = {'Advanced': {'cluster_atom_indices': [[0]]}}
+    second = {'Advanced': {'box_prec': 0.5}}
+    for order in ((first, second), (second, first)):
+        blocks = {}
+        for plugin in (*order, first):
+            engine_mod.merge_engine_blocks(blocks, plugin)
+        assert blocks == {'Advanced': {'cluster_atom_indices': [[0]], 'box_prec': 0.5}}
+        with pytest.raises(ValueError, match=r'Advanced\.box_prec'):
+            engine_mod.merge_engine_blocks(blocks, {'Advanced': {'box_prec': 1.0}})
+    assert first == {'Advanced': {'cluster_atom_indices': [[0]]}}
+
+
 def test_extra_blocks_follow_the_core_blocks():
     cfg = EngineConfig(**{**DEFAULTS, **CASES['free_dms']})
     text = render_yaml(cfg, {'bias': {'type': 'align', 'k': 0.05, 'on': True, 'atoms': [1, 2]}})
-    assert text == golden('free_dms') + "\nbias:\n  type: align\n  k: 0.05\n  on: true\n  atoms: [1, 2]\n"
+    assert text == golden('free_dms') + "\nbias:\n  type: align\n  k: 0.05\n  'on': true\n  atoms: [1, 2]\n"
 
 
 def test_core_block_extras_merge_into_the_block():
@@ -176,13 +264,13 @@ def test_core_block_extras_merge_into_the_block():
     blocks = {'Hardware': {'gpu': 1}, 'Settings': {'inner_box': 10.0}, 'Outputs': {'keep': True},
               'Inputs': {'bias_table': '/work/run1/bias.dms'}, 'bias': {'type': 'align'}}
     text = render_yaml(cfg, blocks)
-    expected = (base.replace('  ncpu: 8\n', '  ncpu: 8\n  gpu: 1\n')
+    expected = (base.replace('  gpu_device_id: 0\n', '  gpu_device_id: 0\n  gpu: 1\n')
                     .replace('  size_z: 30.0\n', '  size_z: 30.0\n  inner_box: 10.0\n')
                     .replace(f'  dir: {OUTPUT_DIR}\n', f'  dir: {OUTPUT_DIR}\n  keep: true\n')
                 + '  bias_table: /work/run1/bias.dms\n' + '\nbias:\n  type: align\n')
     assert text == expected
     parsed = yaml.safe_load(text)
-    assert parsed['Hardware'] == {'ncpu': 8, 'gpu': 1} and parsed['Settings']['inner_box'] == 10.0
+    assert parsed['Hardware'] == {'ncpu': 8, 'gpu_device_id': 0, 'gpu': 1} and parsed['Settings']['inner_box'] == 10.0
     assert parsed['Outputs'] == {'dir': OUTPUT_DIR, 'keep': True} and parsed['bias'] == {'type': 'align'}
     assert parsed['Inputs']['bias_table'] == '/work/run1/bias.dms'
     assert render_yaml(cfg, {name: {} for name in engine_mod.CORE_BLOCKS}) == base
