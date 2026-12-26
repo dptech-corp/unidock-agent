@@ -24,7 +24,7 @@ class CLICommand:
         refine_top_k: 32        # CUDA grid analytic refinement, 0 to skip, -1 for all representatives
         num_pose: 10
         rescore_pool: 10
-        rmsd_limit: 1.0
+        # rmsd_limit: 1.0       # optional override in Å, defaults to 0.5 for raw CNN top 1 and 1.0 otherwise
         energy_range: 3.0
         seed: 12345
         use_tor_lib: false

@@ -246,7 +246,7 @@ Advanced:
   refine_top_k: 32           # 0 skips final BFGS, -1 refines every cluster representative
   num_pose: 10               # maximum final poses per ligand (use 1 for the top pose)
   rescore_pool: 10           # clustered poses the pose pass re-ranks before writing num_pose
-  rmsd_limit: 1.0            # clustering RMSD between output poses
+  # rmsd_limit: 1.0          # optional override in Å, defaults to 0.5 for raw CNN top 1 and 1.0 otherwise
   energy_range: 5.0          # kcal/mol window above the best pose
   seed: 1234567
   use_tor_lib: false         # restrict torsion sampling to the torsion-library ranges

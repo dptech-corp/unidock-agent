@@ -104,10 +104,11 @@ class _ScreenRunner(UnidockProtocolRunner):
         subset = retry / "ligands.sdf"
         subset.write_text("".join(record for name, record in self.records.items() if name in outside))
         expanded = retry / "candidate_pool.sdf"
+        cutoff = self._engine_rmsd_limit() if self.rmsd_limit is None else self.rmsd_limit
         options = dict(self.options, ligand_sdf_file_name_list=[str(subset)], working_dir_name=str(retry),
                        receptor_file_name=self.enriched_receptor_dms, docking_pose_sdf_file_name=str(expanded),
                        cnn_rescore=False, cnn_ranking=None, num_pose=self.retry_pool,
-                       rescore_pool=self.retry_pool, rmsd_limit=self.rmsd_limit)
+                       rescore_pool=self.retry_pool, rmsd_limit=cutoff)
         extra = UnidockProtocolRunner(**options)
         extra.run_unidock_protocol()
         chosen, report = _replacement_pools(expanded, outside, ligand_types(self.enriched_ligand_dms),

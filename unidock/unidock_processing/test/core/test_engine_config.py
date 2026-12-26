@@ -752,6 +752,26 @@ class _EngineOrderPlugin(Plugin):
         return True
 
 
+@pytest.mark.parametrize('options, expected', [
+    ({}, 0.5),
+    ({'cnn_ranking': 'raw'}, 0.5),
+    ({'cnn_ranking': 'blend'}, 1.0),
+    ({'cnn_rescore': False}, 1.0),
+    ({'num_pose': 2}, 1.0),
+    ({'plugins': [_ConstraintPlugin()]}, 1.0),
+    ({'plugins': [_EngineOrderPlugin()]}, 1.0),
+    ({'rmsd_limit': 0.0}, 0.0),
+    ({'rmsd_limit': 1.0}, 1.0),
+])
+def test_top_one_clustering(tmp_path, monkeypatch, options, expected):
+    kwargs = dict(target_center=CENTER_A, num_pose=1, cnn_rescore=True)
+    runner = _runner(tmp_path, monkeypatch, {**kwargs, **options}, {})
+    advanced = yaml.safe_load(_run_engine_capturing_yaml(monkeypatch, runner))['Advanced']
+    assert advanced['rmsd_limit'] == expected
+    if expected == 0.5:
+        assert advanced['num_pose'] == advanced['rescore_pool'] == 10
+
+
 @pytest.mark.parametrize('value', [-2, 1.5, True, 2**31])
 def test_reject_invalid_refine_top_k(tmp_path, monkeypatch, value):
     from unidock_processing.io.yaml import UnidockConfig
@@ -763,12 +783,12 @@ def test_reject_invalid_refine_top_k(tmp_path, monkeypatch, value):
 
 
 @pytest.mark.parametrize('advanced, settings, flags, expected, top_k', [
-    ({}, {'cnn_rescore': True}, [], 1.0, 32),
-    ({'refine_top_k': 64}, {}, ['--cnn_rescore'], 1.0, 64),
+    ({}, {'cnn_rescore': True}, [], 0.5, 32),
+    ({'refine_top_k': 64}, {}, ['--cnn_rescore'], 0.5, 64),
     ({'rmsd_limit': 1.0, 'refine_top_k': 16}, {}, ['--cnn_rescore', '--refine_top_k', '0'], 1.0, 0),
     ({'rmsd_limit': 0.8, 'refine_top_k': 0}, {'cnn_rescore': True}, [], 0.8, 0),
-    ({'refine_top_k': -1}, {'cnn_rescore': True}, [], 1.0, -1),
-    ({'refine_top_k': 0}, {}, ['--cnn_rescore', '--refine_top_k', '-1'], 1.0, -1),
+    ({'refine_top_k': -1}, {'cnn_rescore': True}, [], 0.5, -1),
+    ({'refine_top_k': 0}, {}, ['--cnn_rescore', '--refine_top_k', '-1'], 0.5, -1),
 ])
 def test_top_one_clustering_from_cli(tmp_path, monkeypatch, advanced, settings, flags, expected, top_k):
     import argparse

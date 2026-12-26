@@ -208,6 +208,9 @@ def build_unidock_model(mapping: ConfigMapping, missing: Dict[str, str], plugin_
             # docking modes that require engine order may still skip the CNN stage.
             if "cnn_ranking" not in self.settings.model_fields_set:
                 kwargs_dict.pop("cnn_ranking")
+            # The runner chooses the cutoff after CLI overrides and plugin setup.
+            if "rmsd_limit" not in self.advanced.model_fields_set:
+                kwargs_dict.pop("rmsd_limit")
             return kwargs_dict
 
     return UnidockConfig

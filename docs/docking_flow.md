@@ -142,7 +142,7 @@ Advanced:
   refine_top_k: 32
   num_pose: 10
   rescore_pool: 10                # cluster representatives re-ranked by the pose pass; num_pose of them are written
-  rmsd_limit: 1.0
+  # rmsd_limit: 1.0              # optional override in Å, defaults to 0.5 for raw CNN top 1 and 1.0 otherwise
   energy_range: 5.0
   seed: 1234567
   use_tor_lib: false

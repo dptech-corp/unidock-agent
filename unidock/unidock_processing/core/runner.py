@@ -84,7 +84,7 @@ class UnidockProtocolRunner(object):
         refine_steps: int = 5,
         num_pose: int = 10,
         rescore_pool: int = 10,
-        rmsd_limit: float = 1.0,
+        rmsd_limit: Optional[float] = None,
         energy_range: float = 5.0,
         seed: int = 1234567,
         use_tor_lib: bool = False,
@@ -422,11 +422,9 @@ with open("{atom_info_json_path}", "w") as f:
                 logger.warning("%s plugin: %s; nothing is docked", plugin.name, reason)
                 return
 
-        raw_cnn = self.cnn_rescore and self.cnn_ranking == "raw"
-        if raw_cnn and (self._constraint_docking() or self._engine_order_keepers()):
-            if self._require_raw_cnn:
-                raise ValueError("Raw CNN ranking requires a docking mode that permits CNN rescoring")
-            raw_cnn = False  # The plugin keeps engine order, so publish the engine output directly.
+        raw_cnn = self._uses_raw_cnn()
+        if self.cnn_rescore and self._require_raw_cnn and not raw_cnn:
+            raise ValueError("Raw CNN ranking requires a docking mode that permits CNN rescoring")
 
         ## leave out the ligands a plugin cannot process, before any of them is prepared
         if self.ligand_dms is None and not self._drop_skipped_ligands():
@@ -624,6 +622,16 @@ with open("{atom_info_json_path}", "w") as f:
         """The plugins that keep the engine's pose order (Plugin.keeps_engine_order: an enabled bias plugin)."""
         return [plugin.name for plugin in self.plugins if plugin.keeps_engine_order()]
 
+    def _uses_raw_cnn(self) -> bool:
+        return (self.cnn_rescore and self.cnn_ranking == "raw"
+                and not self._constraint_docking() and not self._engine_order_keepers())
+
+    def _engine_rmsd_limit(self) -> float:
+        """Choose the cutoff from the final pose count, before expanding the CNN candidate pool."""
+        if self.rmsd_limit is not None:
+            return self.rmsd_limit
+        return 0.5 if self.num_pose == 1 and self._uses_raw_cnn() else 1.0
+
     def _engine_num_pose(self) -> int:
         """Poses per ligand the engine writes (core.rescore.engine_num_pose)."""
         return engine_num_pose(
@@ -761,7 +769,7 @@ with open("{atom_info_json_path}", "w") as f:
             opt_steps=self.opt_steps,
             refine_steps=self.refine_steps,
             refine_top_k=self.refine_top_k,
-            rmsd_limit=self.rmsd_limit,
+            rmsd_limit=self._engine_rmsd_limit(),
             num_pose=self._engine_num_pose(),
             rescore_pool=self.rescore_pool,
             energy_range=self.energy_range,

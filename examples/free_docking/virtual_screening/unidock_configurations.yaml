@@ -11,7 +11,6 @@ Advanced:
   refine_steps: 5
   refine_top_k: 32  # 0 skips final BFGS, -1 refines every cluster representative
   num_pose: 10
-  rmsd_limit: 1.0
   energy_range: 3.0
   seed: 12345
   use_tor_lib: false

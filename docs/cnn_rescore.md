@@ -112,10 +112,12 @@ Settings:
   cnn_rescore: true
 ```
 
-With this configuration, CUDA grid docking refines up to 32 representatives
+With this configuration, CUDA grid docking clusters at **0.5 Å**, then refines up to 32 representatives
 per ligand selected by lowest analytic search energy. After filtering and pose scoring, the runner sends
 up to ten candidates to the CNN and writes the top one. A positive `refine_top_k` expands to cover larger
-requested pools.
+requested pools. The cutoff depends on the requested final count (`num_pose: 1`), even when the engine writes a
+larger pool. Requesting multiple poses, using blend ranking, or skipping CNN rescoring keeps the **1.0 Å**
+default. Set `Advanced.rmsd_limit` explicitly to override either default.
 
 The scorer reads the engine's temporary batch SDFs, ranks candidates by the ensemble output before rounding
 and writes up to `num_pose` records per ligand to the final SDF. Exact ties retain engine file order.
