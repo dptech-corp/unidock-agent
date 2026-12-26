@@ -62,3 +62,31 @@ def test_reusing_a_working_directory_isolates_previous_batches(tmp_path, monkeyp
     monkeypatch.setattr(protocol, "_run_engine", lambda: None)
     with pytest.raises(FileNotFoundError, match="no SDF"):
         protocol._dock_prepared(None, False)
+
+
+@pytest.mark.parametrize("existing", ["free", "input", "other", "symlink", "hardlink"])
+def test_enrichment_preserves_receptor_and_previous_output(tmp_path, existing):
+    from unidock_processing.core.dms import dms_has_ud2_atom_props, enrich_receptor_copy
+
+    default = tmp_path / "receptor_enriched.dms"
+    source = default if existing == "input" else tmp_path / "input.dms"
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("CREATE TABLE particle(id INTEGER PRIMARY KEY, anum INTEGER, x REAL, y REAL, z REAL)")
+        db.execute("INSERT INTO particle VALUES (5, 6, 0, 0, 0)")
+    source.chmod(0o444)
+    if existing == "other":
+        default.write_bytes(b"previous result")
+    elif existing == "symlink":
+        default.symlink_to(source)
+    elif existing == "hardlink":
+        import os
+        os.link(source, default)
+    before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    copy = Path(enrich_receptor_copy(str(source), str(tmp_path), [[0, 0, 0, 2, 0, 5]]))
+    assert dms_has_ud2_atom_props(copy)
+    assert (copy == default) == (existing == "free")
+    assert not copy.samefile(source)
+    assert all(p.read_bytes() == data for p, data in before.items())
+    with pytest.raises(ValueError, match="count mismatch"):
+        enrich_receptor_copy(str(source), str(tmp_path), [])
+    assert set(tmp_path.iterdir()) == set(before) | {copy}

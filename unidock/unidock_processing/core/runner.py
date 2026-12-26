@@ -26,7 +26,7 @@ from unidock_processing.core.dms import (
     dms_has_ud2_atom_props,
     dms_has_nonbonded_params,
     enrich_ligand_dms,
-    enrich_receptor_dms,
+    enrich_receptor_copy,
     merge_ligand_dms_files,
     enrich_merged_ligand_dms,
     write_scoring_annotations_safe,
@@ -731,15 +731,12 @@ with open(sys.argv[2], "w") as output:
                 receptor_builder, 'receptor_parameterized_dms_file_name', None
             )
             if rec_dms_src and os.path.isfile(rec_dms_src):
-                enriched_path = os.path.join(
-                    self.working_dir_name, 'receptor_enriched.dms'
-                )
-                shutil.copy2(rec_dms_src, enriched_path)
                 rec_atom_info = receptor_builder.atom_info_nested_list
                 if rec_atom_info:
-                    enrich_receptor_dms(enriched_path, rec_atom_info)
-                    self.enriched_receptor_dms = enriched_path
-                    logger.info("Enriched receptor DMS: %s", enriched_path)
+                    self.enriched_receptor_dms = enrich_receptor_copy(
+                        rec_dms_src, self.working_dir_name, rec_atom_info
+                    )
+                    logger.info("Enriched receptor DMS: %s", self.enriched_receptor_dms)
                 else:
                     self.enriched_receptor_dms = None
             else:

@@ -6,11 +6,12 @@ Moved verbatim from unidocktools/unidock_protocol_runner.py; that module re-expo
 from contextlib import closing, contextmanager
 from math import dist
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import List, Optional, Tuple, Dict, TYPE_CHECKING
 import os
 import logging
 import sqlite3
+import shutil
 
 import numpy as np
 
@@ -429,6 +430,23 @@ def enrich_receptor_dms(dms_path: str, receptor_atom_info: list) -> None:
         cur.executemany("INSERT INTO ud2_atom_props VALUES (?,?,?)", assignments)
 
 
+def enrich_receptor_copy(source: str, working_dir: str, atom_info: list) -> str:
+    """Enrich a new, writable DMS without replacing inputs or previous results."""
+    try:
+        output = (Path(working_dir) / "receptor_enriched.dms").open("xb")
+    except FileExistsError:
+        output = NamedTemporaryFile(dir=working_dir, prefix="receptor_enriched_", suffix=".dms",
+                                    delete=False)
+    try:
+        with output, open(source, "rb") as original:
+            shutil.copyfileobj(original, output)
+        enrich_receptor_dms(output.name, atom_info)
+    except BaseException:
+        Path(output.name).unlink(missing_ok=True)
+        raise
+    return output.name
+
+
 def prepare_dms_lightweight(
     sdf_path: str,
     receptor_path: str,
@@ -486,7 +504,7 @@ def prepare_dms_lightweight(
 
     builder.analyze_receptor_topology_vina_only()
     builder.get_summary_receptor_info_dict()
-    enrich_receptor_dms(rec_dms, builder.atom_info_nested_list)
+    rec_dms = enrich_receptor_copy(rec_dms, working_dir, builder.atom_info_nested_list)
     logger.info("Lightweight receptor DMS ready: %s", rec_dms)
 
     return dms_path, rec_dms

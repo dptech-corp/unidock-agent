@@ -300,8 +300,11 @@ receptor_parameterized.dms  (or the user's DMS)
        └── Write ud2_atom_props table (vina_type per atom)
 ```
 
-The protocol runner copies the receptor DMS to `receptor_enriched.dms` and
-writes `ud2_atom_props` there. Full receptor analysis retains particle IDs
+When typing is needed, the runner and `prepare_dms_lightweight` write
+`ud2_atom_props` to a new copy in the working directory. They use
+`receptor_enriched.dms` when available and a unique name if it already exists.
+Use the returned path or `runner.enriched_receptor_dms`.
+Full receptor analysis retains particle IDs
 when separating protein and cofactor residues. A pre-enriched receptor can
 be reused after checking for one compatible Vina type per particle and no
 orphan assignments. Use `python scripts/audit_receptor_dms.py FILE.dms`
