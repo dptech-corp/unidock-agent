@@ -10,6 +10,16 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <algorithm>
+#include <cerrno>
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <system_error>
+#include <unistd.h>
 #include <vector>
 #include <string>
 
@@ -137,6 +147,100 @@ struct PoseFixture {
 
 
 // ===================== SDF Writer Tests =====================
+
+TEST_CASE("SDF output is published only after successful writes", "[sdf_writer][sdf_io]") {
+    namespace fs = std::filesystem;
+    char pattern[] = "/tmp/ud2-writer-XXXXXX";
+    REQUIRE(mkdtemp(pattern) != nullptr);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{pattern};
+    auto output = cleanup.dir / "poses.sdf";
+    PoseFixture fix(3, 1);
+    std::vector<SDFMolData> mols{make_h2o_sdf_mol()};
+    auto write = [&] {
+        write_poses_to_sdf(output.string(), mols, fix.flex_names, fix.filtered_pose_inds,
+                           fix.poses.data(), fix.coords.data(), fix.list_i_real);
+    };
+
+    SECTION("open failure names the requested result") {
+        output = cleanup.dir / "missing" / "poses.sdf";
+        REQUIRE_THROWS_WITH(write(), Catch::Matchers::ContainsSubstring(output.string()));
+        REQUIRE_FALSE(fs::exists(output));
+    }
+    SECTION("directory at the output path is reported to the caller") {
+        REQUIRE(fs::create_directory(output));
+        REQUIRE_THROWS_WITH(write(), Catch::Matchers::ContainsSubstring(output.string()));
+        REQUIRE(fs::is_directory(output));
+    }
+    SECTION("dangling links are preserved without creating their targets") {
+        const auto target = cleanup.dir / "other.sdf";
+        fs::create_symlink(target, output);
+        REQUIRE_THROWS_AS(write(), std::system_error);
+        REQUIRE(fs::is_symlink(output));
+        REQUIRE_FALSE(fs::exists(target));
+    }
+    SECTION("a successful replacement retains permissions and record order") {
+        std::ofstream(output) << "previous result";
+        REQUIRE(chmod(output.c_str(), 0640) == 0);
+        fix.flex_names.resize(16, "water");
+        fix.filtered_pose_inds.resize(16, {0});
+        mols.resize(16, make_h2o_sdf_mol());
+        for (int i = 0; i < 16; ++i) mols[i].mol_name += std::to_string(i);
+        write();
+        struct stat result{};
+        REQUIRE(stat(output.c_str(), &result) == 0);
+        REQUIRE((result.st_mode & 0777) == 0640);
+        const auto text = read_file(output.string());
+        const auto lines = split_lines(text);
+        REQUIRE_FALSE(lines.empty());
+        REQUIRE(lines.front() == "water0");
+        REQUIRE(lines.back() == "$$$$");
+        REQUIRE(std::count(lines.begin(), lines.end(), "$$$$") == 16);
+        int seen = 0;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (i == 0 || lines[i-1] == "$$$$") {
+                REQUIRE(lines[i] == "water" + std::to_string(seen));
+                ++seen;
+            }
+        }
+        REQUIRE(seen == 16);
+        REQUIRE(prop_value(text, "vina_affinity_score") == "-7.000");
+    }
+    SECTION("buffered output failure leaves the previous result intact") {
+        std::ofstream(output) << "previous result";
+        // Limit file size only in the child. The one-record payload fits in a
+        // stdio buffer but exceeds this limit when the stream is flushed.
+        const pid_t child = fork();
+        if (child == 0) {
+            struct rlimit limit{};
+            if (getrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(2);
+            limit.rlim_cur = 32;
+            if (std::signal(SIGXFSZ, SIG_IGN) == SIG_ERR ||
+                setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(3);
+            try {
+                write();
+            } catch (const std::system_error& e) {
+                _exit(e.code().value() == EFBIG ? 0 : 4);
+            } catch (...) {
+                _exit(5);
+            }
+            _exit(6);
+        }
+        REQUIRE(child > 0);
+        int status = 0;
+        REQUIRE(waitpid(child, &status, 0) == child);
+        REQUIRE(WIFEXITED(status));
+        REQUIRE(WEXITSTATUS(status) == 0);
+        REQUIRE(read_file(output.string()) == "previous result");
+    }
+    for (const auto& entry : fs::directory_iterator(cleanup.dir))
+        REQUIRE(entry.path() == output);
+}
 
 TEST_CASE("write_poses_to_sdf: header, counts, and structure", "[sdf_writer]") {
     SDFMolData mol = make_h2o_sdf_mol();

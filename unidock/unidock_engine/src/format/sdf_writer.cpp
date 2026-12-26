@@ -10,6 +10,14 @@
 #include <cmath>
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <exception>
+#include <fcntl.h>
+#include <filesystem>
+#include <sys/stat.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -18,6 +26,79 @@
 #include <unordered_set>
 
 namespace {
+
+[[noreturn]] void output_error(const std::string& path, const char* operation, int error) {
+    throw std::system_error(error ? error : EIO, std::generic_category(),
+                            std::string(operation) + " SDF output " + path);
+}
+
+// A buffered write can report success until the stream is flushed or closed.
+// Even on error fclose consumes the stream, so cleanup must not close it again.
+void finish_stream(FILE*& stream, const std::string& path, const char* operation) {
+    int error = ferror(stream) ? EIO : 0;
+    if (fflush(stream) != 0) error = errno ? errno : EIO;
+    if (fclose(std::exchange(stream, nullptr)) != 0 && !error) error = errno ? errno : EIO;
+    if (error) output_error(path, operation, error);
+}
+
+void publish_sdf(const std::string& path, const std::vector<std::string>& blocks) {
+    // Rename must not replace a device, FIFO, directory or symlink, or bypass
+    // the write permission that opening an existing result would require.
+    struct stat previous{};
+    const bool replacing = lstat(path.c_str(), &previous) == 0;
+    if (replacing) {
+        if (!S_ISREG(previous.st_mode)) output_error(path, "Refusing non-regular", EINVAL);
+        if (access(path.c_str(), W_OK) != 0) output_error(path, "Cannot overwrite", errno);
+    } else if (errno != ENOENT) {
+        output_error(path, "Cannot inspect", errno);
+    }
+
+    // O_EXCL keeps concurrent writers separate. New files inherit the process
+    // umask just as fopen("w") does, without changing it across worker threads.
+    static std::atomic<unsigned long> sequence{0};
+    const auto directory = std::filesystem::path(path).parent_path();
+    const auto prefix = ".ud2-sdf-" + std::to_string(getpid()) + "-";
+    std::string tmp;
+    int fd = -1;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        tmp = (directory / (prefix + std::to_string(sequence++) + ".tmp")).string();
+        if (tmp == path) continue;
+        fd = open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, replacing ? 0600 : 0666);
+        if (fd >= 0) break;
+        if (errno != EEXIST) output_error(path, "Cannot create temporary file for", errno);
+    }
+    if (fd < 0) output_error(path, "Cannot create temporary file for", EEXIST);
+
+    FILE* f = fdopen(fd, "w");
+    if (!f) {
+        const int error = errno;
+        close(fd);
+        unlink(tmp.c_str());
+        output_error(path, "Cannot open", error);
+    }
+    try {
+        for (const auto& b : blocks) {
+            if (fwrite(b.data(), 1, b.size(), f) != b.size() || ferror(f))
+                output_error(path, "Cannot write", errno);
+        }
+        if (replacing && fchmod(fd, previous.st_mode & 0777) != 0)
+            output_error(path, "Cannot preserve permissions on", errno);
+        finish_stream(f, path, "Cannot finalize");
+        // Do not overwrite a different destination installed during the write.
+        struct stat current{};
+        if (lstat(path.c_str(), &current) == 0) {
+            if (!replacing || current.st_dev != previous.st_dev || current.st_ino != previous.st_ino)
+                output_error(path, "Destination changed while writing", EEXIST);
+        } else if (errno != ENOENT || replacing) {
+            output_error(path, "Cannot recheck", errno);
+        }
+        if (rename(tmp.c_str(), path.c_str()) != 0) output_error(path, "Cannot publish", errno);
+    } catch (...) {
+        if (f) fclose(f);
+        unlink(tmp.c_str());
+        throw;
+    }
+}
 
 // Element symbols indexed by atomic number (0 = dummy, 1 = H, ..., 118 = Og).
 // Only elements likely to appear in drug-like molecules are spelled out;
@@ -110,19 +191,12 @@ void write_poses_to_sdf(
     const std::vector<std::vector<std::array<Real, 3>>>& pose_score_parts,
     const VinaWeights& decomp_weights)
 {
-    FILE* f = fopen(fp_sdf.c_str(), "w");
-    if (!f) {
-        spdlog::error("Cannot open SDF output file: {}", fp_sdf);
-        return;
-    }
-
     bool has_decomp = !decomp_data.empty();
     bool has_ff_decomp = !ff_decomp_data.empty();
     bool has_ff_energies = !ff_pose_energies.empty();
     bool has_residue_decomp = !residue_decomp_data.empty() && !residues.empty();
 
-    // The records of ligand i, written to `f` with the same calls whatever `f` is (the output file
-    // or a memory stream of this ligand)
+    // Format the records of ligand i into its memory stream.
     auto write_ligand = [&](int i, FILE* f) {
         // Select per-ligand SDFMolData: use index i if available, else first
         const SDFMolData& sdf_mol = (i < static_cast<int>(sdf_mol_list.size()))
@@ -386,7 +460,7 @@ void write_poses_to_sdf(
     // and the streams are concatenated in order, so the file is identical to the serial write.
     const int nlig = static_cast<int>(flex_names.size());
     std::vector<std::string> blocks(nlig);
-    std::atomic<int> nfail{0};
+    std::exception_ptr format_error;
     int nthreads = 1;
 #ifdef _OPENMP
     nthreads = std::max(1, std::min(omp_get_max_threads(), nlig / 8));  // serial below 8 ligands per thread
@@ -398,22 +472,24 @@ void write_poses_to_sdf(
         char* buf = nullptr;
         size_t len = 0;
         FILE* mf = open_memstream(&buf, &len);
-        if (!mf) {
-            nfail++;
-            continue;
+        try {
+            if (!mf) output_error(fp_sdf, "Cannot allocate memory stream for", errno);
+            write_ligand(i, mf);
+            finish_stream(mf, fp_sdf, "Cannot format");
+            if (len) blocks[i].assign(buf, len);
+        } catch (...) {
+            if (mf) fclose(mf);
+            // Exceptions cannot unwind across an OpenMP region.
+#ifdef _OPENMP
+            #pragma omp critical(ud2_sdf_format_error)
+#endif
+            {
+                if (!format_error) format_error = std::current_exception();
+            }
         }
-        write_ligand(i, mf);
-        fclose(mf);
-        blocks[i].assign(buf, len);
         free(buf);
     }
-    if (nfail > 0) {
-        spdlog::warn("open_memstream failed for {} ligands; writing the records directly", nfail.load());
-        for (int i = 0; i < nlig; i++) write_ligand(i, f);
-    } else {
-        for (const auto& b : blocks) fwrite(b.data(), 1, b.size(), f);
-    }
-
-    fclose(f);
+    if (format_error) std::rethrow_exception(format_error);
+    publish_sdf(fp_sdf, blocks);
     spdlog::info("Wrote SDF output: {} ({} ligands)", fp_sdf, flex_names.size());
 }
