@@ -23,8 +23,7 @@ BiasType bias_type_from_name(const std::string& bias){
     } else if (bias == "align"){
         return BT_ALIGN;
     }
-    spdlog::critical("Not supported bias: {} doesn't belong to (no, pos, align)", bias);
-    exit(1);
+    throw std::invalid_argument("Unsupported bias '" + bias + "' (expected no, pos or align)");
 }
 
 void set_bias(DockParam& dp, BiasType type, Real k){
@@ -410,13 +409,11 @@ DockParam param_from_args(const PipelineArgs& args){
     dock_param.seed = args.seed;
     dock_param.ff_minimize_steps = args.ff_minimize_steps;
     if (args.ff_minimize_mode < 0 || args.ff_minimize_mode > 1) {
-        spdlog::critical("ff_minimize_mode must be 0 (internal) or 1 (cartesian)");
-        exit(1);
+        throw std::invalid_argument("ff_minimize_mode must be 0 (internal) or 1 (cartesian)");
     }
     dock_param.ff_minimize_mode = static_cast<FFMinimizeMode>(args.ff_minimize_mode);
     if (dock_param.ff_minimize_mode == FFMIN_CARTESIAN && dock_param.ff_minimize_steps <= 0) {
-        spdlog::critical("ff_minimize_mode=cartesian requires ff_minimize_steps > 0");
-        exit(1);
+        throw std::invalid_argument("ff_minimize_mode=cartesian requires ff_minimize_steps > 0");
     }
     dock_param.decomp = args.decomp;
     set_tor_lib(dock_param, args.use_tor_lib);
@@ -439,8 +436,8 @@ DockParam param_from_args(const PipelineArgs& args){
     } else if (args.search_mode == "free"){
         //
     } else{
-        spdlog::critical("Not supported search_mode: {} doesn't belong to (fast, balance, detail, free)" , args.search_mode);
-        exit(1);
+        throw std::invalid_argument("Unsupported search_mode '" + args.search_mode +
+                                    "' (expected fast, balance, detail or free)");
     }
 
     if (dock_param.exhaustiveness < std::thread::hardware_concurrency()) {

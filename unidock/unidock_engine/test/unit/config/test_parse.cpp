@@ -11,6 +11,16 @@
 #include "config/parse.h"
 #include "model/model.h"
 
+TEST_CASE("Pipeline parameter errors return to the caller", "[config][pipeline]") {
+    PipelineArgs args;
+    SECTION("unsupported search mode") { args.search_mode = "unknown"; }
+    SECTION("unsupported bias") { args.bias = "unknown"; }
+    SECTION("unsupported FF mode") { args.ff_minimize_mode = 2; }
+    SECTION("Cartesian mode without steps") { args.ff_minimize_mode = 1; }
+    REQUIRE_THROWS_AS(param_from_args(args), std::invalid_argument);
+    REQUIRE_NOTHROW(param_from_args(PipelineArgs{}));
+}
+
 namespace {
 
 const char* BASE_YAML = R"(
