@@ -564,6 +564,18 @@ then calls `run_screening()`.
 
 ### 6.1 Screening Loop (`screening.cpp`)
 
+For reproducibility, read the space-separated `key=value` fields following
+`ud2_budget` in the native info log. The `stage=preset` line gives the route,
+engine version, build backend, mode, seed, requested settings and resolved
+search preset. Missing YAML keys read `unspecified`. The pybind request
+includes binding defaults because the native function cannot tell which
+arguments were omitted. Preset resolution precedes task overrides.
+
+Use `stage=batch` for the effective backend and budget after task overrides.
+When optimization steps are inferred, `stage=heuristic` records the batch
+number, maximum ligand atom count and resulting step limit. These are
+configured limits. They do not measure completed steps, refinement or runtime.
+
 ```
 run_screening()
  ├── Group ligands by atom and torsion count (small / medium / large / extra / overflow)

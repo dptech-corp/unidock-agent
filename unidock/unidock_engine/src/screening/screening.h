@@ -24,6 +24,7 @@ static constexpr Config LargeConfig{120, 24};
 static constexpr Config ExtraLargeConfig{160, 32};
 
 static constexpr int NGroup = 4;
+inline constexpr int heuristic_opt_steps(int natom_max) { return (25 + natom_max) / 3; }
 static constexpr std::array<const char*, NGroup + 1> GroupNames = {"small", "medium", "large", "extra", "overflow"};
 static constexpr std::array<Config, NGroup> Configs = {SmallConfig, MediumConfig, LargeConfig, ExtraLargeConfig};
 static constexpr int NatomThresholds[NGroup] = {SmallConfig.MAX_NUM_OF_ATOMS, MediumConfig.MAX_NUM_OF_ATOMS,
