@@ -3,6 +3,8 @@ builders, the multi-ligand merge and the lightweight (no GAFF2, no docking) prep
 
 Moved verbatim from unidocktools/unidock_protocol_runner.py; that module re-exports the old underscore names.
 """
+from contextlib import closing
+from pathlib import Path
 from typing import List, Optional, Tuple, Dict, TYPE_CHECKING
 import os
 import logging
@@ -14,10 +16,11 @@ logger = logging.getLogger(__name__)
 
 from rdkit import Chem
 
-from unidock_processing.unidocktools.unidock_receptor_topology_builder import (
-    UnidockReceptorTopologyBuilder,
-)
+from unidock_processing.unidocktools.unidock_vina_atom_types import VINA_ATOM_TYPE_DICT
 from unidock_processing.ligand_topology import utils
+
+# V2000 up/down codes do not share RDKit's enum values. Omit unspecified directions.
+_BONDDIR_TO_SDF = {Chem.BondDir.BEGINWEDGE: 1, Chem.BondDir.BEGINDASH: 6}
 
 if TYPE_CHECKING:
     from unidock_processing.unidocktools.unidock_ligand_topology_builder import (
@@ -60,27 +63,35 @@ def dms_has_ff_params(dms_path: str) -> bool:
 
 
 def dms_has_ud2_atom_props(dms_path: str) -> bool:
-    """Check if every particle of a DMS file already has a Vina atom type (pre-enriched).
-
-    The engine joins particle with ud2_atom_props on atom id, so a partial table would
-    silently drop the untyped atoms; it counts as not enriched.
-    """
+    """Require exactly one supported Vina type per particle and no orphan rows."""
+    uri = Path(dms_path).resolve().as_uri() + "?mode=ro"
     try:
-        conn = sqlite3.connect(dms_path)
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='ud2_atom_props'"
-        )
-        if cur.fetchone() is None:
-            conn.close()
-            return False
-        num_particles = cur.execute("SELECT COUNT(*) FROM particle").fetchone()[0]
-        num_typed = cur.execute(
-            "SELECT COUNT(*) FROM particle p JOIN ud2_atom_props ua ON p.id = ua.atom_id"
-        ).fetchone()[0]
-        conn.close()
-        return num_particles > 0 and num_typed == num_particles
-    except Exception:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            if not conn.execute("SELECT 1 FROM particle LIMIT 1").fetchone():
+                return False
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ud2_atom_props'"
+            ).fetchone():
+                return False
+            types = tuple(VINA_ATOM_TYPE_DICT.values())
+            bad = conn.execute(
+                "SELECT p.id FROM particle p LEFT JOIN ud2_atom_props a ON p.id=a.atom_id "
+                "GROUP BY p.id HAVING COUNT(*) != 1 OR typeof(a.atom_id) != 'integer' "
+                "OR typeof(a.vina_type) != 'integer' "
+                f"OR a.vina_type NOT IN ({','.join('?' for _ in types)}) LIMIT 1",
+                types,
+            ).fetchone()
+            if bad is None:
+                bad = conn.execute(
+                    "SELECT a.atom_id FROM ud2_atom_props a LEFT JOIN particle p ON p.id=a.atom_id "
+                    "WHERE p.id IS NULL LIMIT 1"
+                ).fetchone()
+            if bad is not None:
+                logger.warning("%s: invalid Vina type assignment for atom ID %s", dms_path, bad[0])
+                return False
+            return True
+    except sqlite3.Error as exc:
+        logger.debug("Cannot validate atom properties in %s: %s", dms_path, exc)
         return False
 
 
@@ -118,7 +129,7 @@ def read_gaff2_types_from_dms(dms_path: str) -> Tuple[List[str], List[float]]:
     return atom_type_list, partial_charge_list
 
 
-def _match_dms_positions(rdkit_mol, dms_rows):
+def _match_dms_positions(rdkit_mol, dms_rows, *, require_unique=False):
     """Match each DMS particle to the nearest input atom of its element."""
     xyz = rdkit_mol.GetConformer().GetPositions()
     elements = np.array([a.GetAtomicNum() for a in rdkit_mol.GetAtoms()])
@@ -126,6 +137,8 @@ def _match_dms_positions(rdkit_mol, dms_rows):
     for atom_id, element, x, y, z in dms_rows:
         distances = np.linalg.norm(xyz - (x, y, z), axis=1)
         distances[elements != element] = np.inf
+        if require_unique and np.count_nonzero(distances < 0.05) != 1:
+            continue
         idx = int(np.argmin(distances))
         if distances[idx] < 0.05:
             indices[atom_id] = idx
@@ -228,17 +241,13 @@ def write_sdf_tables_from_mol(cur, dms_path: str, rdkit_mol, *, match_by_positio
                     )
 
     # -- ud2_bond_stereo: SDF V2000 stereo flags from RDKit bond directions --
-    # RDKit BondDir → SDF V2000 stereo: BEGINWEDGE=1 (Up), BEGINDASH=6 (Down)
-    BONDDIR_TO_SDF = {1: 1, 6: 6}  # Chem.BondDir.BEGINWEDGE=1, BEGINDASH=6
     cur.execute(
         "CREATE TABLE ud2_bond_stereo "
         "(bond_p0 INTEGER, bond_p1 INTEGER, stereo INTEGER)"
     )
     if mapping_ok:
-        # Kekulize a copy for bond order; use original for stereo directions
         for bond in rdkit_mol.GetBonds():
-            bdir = int(bond.GetBondDir())
-            sdf_stereo = BONDDIR_TO_SDF.get(bdir, 0)
+            sdf_stereo = _BONDDIR_TO_SDF.get(bond.GetBondDir(), 0)
             if sdf_stereo != 0:
                 ri = bond.GetBeginAtomIdx()
                 rj = bond.GetEndAtomIdx()
@@ -298,7 +307,7 @@ def enrich_ligand_dms(
     # ud2_atom_props
     cur.execute(
         "CREATE TABLE ud2_atom_props ("
-        "atom_id INTEGER PRIMARY KEY, vina_type INTEGER, ff_type INTEGER)"
+        "atom_id INTEGER PRIMARY KEY, vina_type INTEGER NOT NULL, ff_type INTEGER)"
     )
     for atom_id, atom_info in enumerate(atom_info_nested_list):
         vina_type = atom_info[3]
@@ -374,7 +383,7 @@ def enrich_receptor_dms(dms_path: str, receptor_atom_info: list) -> None:
     cur.execute("DROP TABLE IF EXISTS ud2_atom_props")
     cur.execute(
         "CREATE TABLE ud2_atom_props ("
-        "atom_id INTEGER PRIMARY KEY, vina_type INTEGER, ff_type INTEGER)"
+        "atom_id INTEGER PRIMARY KEY, vina_type INTEGER NOT NULL, ff_type INTEGER)"
     )
     for atom_id, atom_info in enumerate(receptor_atom_info):
         vina_type = atom_info[3]
@@ -430,6 +439,9 @@ def prepare_dms_lightweight(
     logger.info("Lightweight ligand DMS ready: %s", dms_path)
 
     # --- Receptor side ---
+    from unidock_processing.unidocktools.unidock_receptor_topology_builder import (
+        UnidockReceptorTopologyBuilder,
+    )
     builder = UnidockReceptorTopologyBuilder(
         receptor_path, working_dir_name=working_dir,
     )
@@ -544,8 +556,8 @@ def create_merged_enrichment_tables(cur) -> None:
 
     cur.execute(
         "CREATE TABLE ud2_atom_props ("
-        "atom_id INTEGER, molecule_id INTEGER, "
-        "vina_type INTEGER, ff_type INTEGER)"
+        "atom_id INTEGER PRIMARY KEY, molecule_id INTEGER, "
+        "vina_type INTEGER NOT NULL, ff_type INTEGER)"
     )
     cur.execute(
         "CREATE TABLE ud2_torsions ("
@@ -587,6 +599,21 @@ def create_merged_enrichment_tables(cur) -> None:
     )
 
 
+def _merged_atom_ids(cur, rdkit_mol, atom_offset, molecule_id=None):
+    """Map RDKit indices to global particle IDs within one ligand's range."""
+    n = rdkit_mol.GetNumAtoms()
+    rows = cur.execute(
+        "SELECT id, anum, x, y, z FROM particle WHERE id >= ? AND id < ? ORDER BY id",
+        (atom_offset, atom_offset + n),
+    ).fetchall()
+    order = _match_dms_positions(rdkit_mol, rows, require_unique=True)
+    if len(rows) != n or len(order) != n or len(set(order.values())) != n:
+        raise ValueError(
+            f"Missing or ambiguous atom mapping for molecule {molecule_id} at offset {atom_offset}"
+        )
+    return {idx: atom_id for atom_id, idx in order.items()}
+
+
 def insert_merged_ligand_data(
     cur, dms_path: str, mol_id: int, atom_offset: int,
     lig_name: str, lig_data: dict, rdkit_mol, global_torsion_id: int,
@@ -600,6 +627,8 @@ def insert_merged_ligand_data(
         atom_info_list, torsions, roots, rdkit_mol = _place_template(
             cur, rdkit_mol, atom_info_list, torsions, roots, lig_data['template_core_atoms'], atom_offset
         )
+    if rdkit_mol is not None:
+        atom_ids = _merged_atom_ids(cur, rdkit_mol, atom_offset, mol_id)
     for local_id, atom_info in enumerate(atom_info_list):
         vina_type = atom_info[3]
         ff_type = atom_info[4]
@@ -649,10 +678,8 @@ def insert_merged_ligand_data(
     )
 
     if rdkit_mol is not None:
-        write_sdf_tables_merged(
-            cur, dms_path, rdkit_mol, mol_id, atom_offset
-        )
-        write_scoring_annotations_merged(cur, rdkit_mol, atom_offset)
+        _write_merged_sdf(cur, rdkit_mol, mol_id, atom_ids)
+        _write_merged_scoring(cur, rdkit_mol, atom_ids)
 
     return global_torsion_id
 
@@ -663,37 +690,16 @@ def write_scoring_annotations_merged(cur, rdkit_mol, atom_offset: int) -> None:
     Atom ids are the merged (global) ones, mapped from RDKit order by coordinate
     just as ``write_sdf_tables_merged`` does.
     """
+    _write_merged_scoring(cur, rdkit_mol, _merged_atom_ids(cur, rdkit_mol, atom_offset))
+
+
+def _write_merged_scoring(cur, rdkit_mol, rdkit_to_dms):
     try:
         from unidock_processing.ligand_topology.scoring_annotations import (
             aromatic_atom_ids, torsion_penalty_rows,
         )
     except ImportError as e:
         logger.warning("Cannot write scoring annotations: %s", e)
-        return
-
-    num_atoms = rdkit_mol.GetNumAtoms()
-    conf = rdkit_mol.GetConformer()
-    rdkit_pos_to_idx = {
-        (round(conf.GetAtomPosition(i).x, 3),
-         round(conf.GetAtomPosition(i).y, 3),
-         round(conf.GetAtomPosition(i).z, 3)): i
-        for i in range(num_atoms)
-    }
-    rdkit_to_dms = {}
-    for row in cur.execute(
-        "SELECT id, x, y, z FROM particle WHERE id >= ? AND id < ?",
-        (atom_offset, atom_offset + num_atoms),
-    ):
-        key = (round(row[1], 3), round(row[2], 3), round(row[3], 3))
-        if key in rdkit_pos_to_idx:
-            rdkit_to_dms[rdkit_pos_to_idx[key]] = row[0]
-
-    if len(rdkit_to_dms) != num_atoms:
-        logger.warning(
-            "Coordinate mapping incomplete at atom offset %d (%d/%d); "
-            "skipping scoring annotations for this ligand",
-            atom_offset, len(rdkit_to_dms), num_atoms,
-        )
         return
 
     cur.executemany(
@@ -727,9 +733,14 @@ def enrich_merged_ligand_dms(
         Provides topology data via ``total_ligand_info_summary_dict``
         and ``ligand_mol_list``.
     """
-    conn = sqlite3.connect(dms_path)
-    cur = conn.cursor()
+    with closing(sqlite3.connect(dms_path)) as conn, conn:
+        # Include the initial DROP/CREATE in the same transaction as all annotations.
+        conn.execute("BEGIN")
+        _enrich_merged_tables(conn.cursor(), dms_path, ligand_builder)
+    logger.info("Enriched merged ligand DMS with %d ligands", len(ligand_builder.total_ligand_info_summary_dict))
 
+
+def _enrich_merged_tables(cur, dms_path, ligand_builder):
     mol_boundaries: list = []
     for row in cur.execute(
         "SELECT molecule_id, mol_name, atom_offset, natom "
@@ -753,8 +764,11 @@ def enrich_merged_ligand_dms(
             )
             continue
 
-        mol_id, _, atom_offset, _ = name_to_boundary[lig_name]
+        mol_id, _, atom_offset, natom = name_to_boundary[lig_name]
         rdkit_mol = mol_list[mol_idx] if mol_idx < len(mol_list) else None
+        if (len(summary[lig_name]['atoms']) != natom or
+                rdkit_mol is None or rdkit_mol.GetNumAtoms() != natom):
+            raise ValueError(f"Atom count mismatch for molecule {mol_id} at offset {atom_offset}")
 
         global_torsion_id = insert_merged_ligand_data(
             cur, dms_path, mol_id, atom_offset,
@@ -766,7 +780,6 @@ def enrich_merged_ligand_dms(
     # count: on a 7316-ligand file the loader took 324 s of a 1740 s run.
     for stmt in (
         "CREATE INDEX IF NOT EXISTS ix_bond_p0 ON bond(p0)",
-        "CREATE INDEX IF NOT EXISTS ix_props_atom ON ud2_atom_props(atom_id)",
         "CREATE INDEX IF NOT EXISTS ix_arom_atom ON ud2_atom_aromatic(atom_id)",
         "CREATE INDEX IF NOT EXISTS ix_pen_atom ON ud2_torsion_penalties(atom_j)",
         "CREATE INDEX IF NOT EXISTS ix_fcharge_atom ON ud2_formal_charges(atom_id)",
@@ -778,10 +791,6 @@ def enrich_merged_ligand_dms(
         except sqlite3.Error as e:      # a table may be absent in a minimal build
             logger.debug("index skipped: %s (%s)", stmt, e)
 
-    conn.commit()
-    conn.close()
-    logger.info("Enriched merged ligand DMS with %d ligands", len(summary))
-
 
 def write_sdf_tables_merged(
     cur, dms_path: str, rdkit_mol, molecule_id: int, atom_offset: int
@@ -791,31 +800,11 @@ def write_sdf_tables_merged(
     Like ``write_sdf_tables_from_mol`` but adds ``molecule_id`` and
     offsets atom indices by *atom_offset*.
     """
-    from rdkit import Chem
+    atom_ids = _merged_atom_ids(cur, rdkit_mol, atom_offset, molecule_id)
+    _write_merged_sdf(cur, rdkit_mol, molecule_id, atom_ids)
 
-    num_atoms = rdkit_mol.GetNumAtoms()
 
-    # Build DMS-to-RDKit atom index mapping via coordinate matching
-    conf = rdkit_mol.GetConformer()
-    rdkit_pos_to_idx = {}
-    for i in range(num_atoms):
-        pos = conf.GetAtomPosition(i)
-        rdkit_pos_to_idx[
-            (round(pos.x, 3), round(pos.y, 3), round(pos.z, 3))
-        ] = i
-
-    # Match against the merged particle table in the atom_offset range
-    dms_to_rdkit = {}
-    for row in cur.execute(
-        "SELECT id, x, y, z FROM particle WHERE id >= ? AND id < ?",
-        (atom_offset, atom_offset + num_atoms),
-    ):
-        key = (round(row[1], 3), round(row[2], 3), round(row[3], 3))
-        if key in rdkit_pos_to_idx:
-            dms_to_rdkit[row[0]] = rdkit_pos_to_idx[key]
-
-    mapping_ok = len(dms_to_rdkit) == num_atoms
-
+def _write_merged_sdf(cur, rdkit_mol, molecule_id, rdkit_to_dms):
     # ud2_sdf_properties
     SKIP_PREFIXES = ('_', 'ud2_', 'source_sdf_file_name', 'source_mol_idx')
     for key in rdkit_mol.GetPropsAsDict():
@@ -827,36 +816,23 @@ def write_sdf_tables_merged(
             (molecule_id, key, val),
         )
 
-    # ud2_formal_charges (offset, only non-zero)
-    if mapping_ok:
-        rdkit_to_dms = {v: k for k, v in dms_to_rdkit.items()}
-        for rdkit_idx in range(num_atoms):
-            fc = rdkit_mol.GetAtomWithIdx(rdkit_idx).GetFormalCharge()
-            if fc != 0:
-                dms_idx = rdkit_to_dms.get(rdkit_idx)
-                if dms_idx is not None:
-                    cur.execute(
-                        "INSERT INTO ud2_formal_charges VALUES (?,?,?)",
-                        (dms_idx, molecule_id, fc),
-                    )
+    for atom in rdkit_mol.GetAtoms():
+        fc = atom.GetFormalCharge()
+        if fc:
+            cur.execute(
+                "INSERT INTO ud2_formal_charges VALUES (?,?,?)",
+                (rdkit_to_dms[atom.GetIdx()], molecule_id, fc),
+            )
 
-    # ud2_bond_stereo (offset)
-    BONDDIR_TO_SDF = {1: 1, 6: 6}
-    if mapping_ok:
-        rdkit_to_dms = {v: k for k, v in dms_to_rdkit.items()}
-        for bond in rdkit_mol.GetBonds():
-            bdir = int(bond.GetBondDir())
-            sdf_stereo = BONDDIR_TO_SDF.get(bdir, 0)
-            if sdf_stereo != 0:
-                ri = bond.GetBeginAtomIdx()
-                rj = bond.GetEndAtomIdx()
-                di = rdkit_to_dms.get(ri)
-                dj = rdkit_to_dms.get(rj)
-                if di is not None and dj is not None:
-                    cur.execute(
-                        "INSERT INTO ud2_bond_stereo VALUES (?,?,?,?)",
-                        (molecule_id, di, dj, sdf_stereo),
-                    )
+    for bond in rdkit_mol.GetBonds():
+        stereo = _BONDDIR_TO_SDF.get(bond.GetBondDir())
+        if stereo is not None:
+            di = rdkit_to_dms[bond.GetBeginAtomIdx()]
+            dj = rdkit_to_dms[bond.GetEndAtomIdx()]
+            cur.execute(
+                "INSERT INTO ud2_bond_stereo VALUES (?,?,?,?)",
+                (molecule_id, di, dj, stereo),
+            )
 
     # Store original SDF _Name
     if rdkit_mol.HasProp('_Name'):
