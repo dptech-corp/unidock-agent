@@ -26,9 +26,8 @@ struct RunConfig {
     int gpu_device_id = 0;             // Hardware.gpu_device_id (read in the CUDA build only, as before)
 };
 
-/// Parse the engine YAML. Exits the process (spdlog critical / error, exit code 1) on what main.cpp exited on:
-/// an unreadable item, a missing input pair, an unknown bias type or search_mode, a bad rng_period or
-/// ff_minimize_mode.
+/// Parse the CLI YAML. Invalid bias names and refinement limits throw std::invalid_argument.
+/// Some CLI-only configuration errors still exit the process.
 DockParam parse_config(const YAML::Node& config, RunConfig& run);
 
 /// The arguments of RunDockingPipeline (api/python/pipeline.cpp), in its order and with its defaults.
@@ -64,13 +63,12 @@ struct PipelineArgs {
 };
 
 /// The DockParam of the pipeline arguments (the box, the search settings, the pipeline's search_mode presets,
-/// FF, bias, policy, the index lists as given). Exits (critical) on an unknown bias type / search_mode or a bad
-/// ff_minimize_mode, as the pipeline did. The nflex check of constrained_atom_indices stays with the caller.
+/// FF, bias, policy, the index lists as given). Invalid modes and bias names throw std::invalid_argument.
 DockParam param_from_args(const PipelineArgs& args);
 
 // ---- shared by both parsers: the fields and the SearchPolicy they mirror are set together ----
 
-/// BT_NO / BT_POS / BT_ALIGN for "no" / "pos" / "align"; anything else is the critical error it always was (exit 1).
+/// BT_NO / BT_POS / BT_ALIGN for "no" / "pos" / "align". Other names throw std::invalid_argument.
 BiasType bias_type_from_name(const std::string& name);
 /// bias_type / bias_k and policy.keep_template_hydrogens (a bias keeps the template hydrogens).
 void set_bias(DockParam& dp, BiasType type, Real k);

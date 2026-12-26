@@ -1,6 +1,7 @@
 #include <string>
 #include <vector>
 #include <filesystem>
+#include <stdexcept>
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -67,6 +68,10 @@ void RunDockingPipeline(
     int refine_top_k = DockParam::default_refine_top_k
 ) {
     auto start = std::chrono::high_resolution_clock::now();
+
+    if (task != "screen" && task != "score" && task != "mc") {
+        throw std::invalid_argument("Unsupported pipeline task '" + task + "' (expected screen, score or mc)");
+    }
 
     // Check DMS files exist
     if (!std::filesystem::exists(ligand_dms_path)) {
@@ -205,14 +210,7 @@ void RunDockingPipeline(
     }
 
     // Create output directory if it doesn't exist
-    if (!std::filesystem::exists(output_dir)) {
-        try {
-            std::filesystem::create_directories(output_dir);
-        } catch (const std::filesystem::filesystem_error& e) {
-            spdlog::critical("Failed to create output directory {}: {}", output_dir, e.what());
-            exit(1);
-        }
-    }
+    std::filesystem::create_directories(output_dir);
 
     // Run the docking
     if (task == "screen"){
@@ -223,9 +221,6 @@ void RunDockingPipeline(
         spdlog::info("----------------------- RUN Only Scoring -----------------------");
         run_screening(fix_mol, flex_mol_list, fns_flex, output_dir, dock_param, max_memory, vdw_radii, type_props, name_base, ff_data_list, sdf_data_list);
 
-    } else if (task == "benchmark_one"){
-        spdlog::warn("benchmark task is not implemented");
-
     } else if (task == "mc"){
         set_randomize(dock_param, true);
         dock_param.opt_steps = 0;
@@ -233,9 +228,6 @@ void RunDockingPipeline(
         spdlog::info("----------------------- RUN Only Monte Carlo Random Walking -----------------------");
         run_screening(fix_mol, flex_mol_list, fns_flex, output_dir, dock_param, max_memory, vdw_radii, type_props, name_base, ff_data_list, sdf_data_list);
 
-    } else{
-        spdlog::critical("Not supported task: {} doesn't belong to (screen, local_only, mc)", task);
-        exit(1);
     }
 
     std::chrono::duration<double, std::milli> duration = std::chrono::high_resolution_clock::now() - start;
