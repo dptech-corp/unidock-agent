@@ -92,8 +92,9 @@ pip install --no-deps --no-build-isolation ./unidock/unidock_engine -C cmake.def
   link. `scripts/install.sh` adds the flag by itself.
 - `CMAKE_BUILD_PARALLEL_LEVEL=<N>` sets the build parallelism. A CUDA build takes several minutes.
 
-The `ud2` binary lands inside site-packages, not on PATH. The CLI and the runner need it on PATH; without it a run
-currently stops with `TypeError: expected str, bytes or os.PathLike object, not NoneType`:
+The `ud2` binary lands inside site-packages. The Python runner checks PATH first,
+then the engine package and finally tries the pybind11 pipeline. Add the binary
+to PATH for direct CLI use and to select this build explicitly.
 
 ```sh
 export PATH="$(python -c 'import sysconfig, os; print(os.path.join(sysconfig.get_paths()["purelib"], "unidock_engine/api/python/bin"))'):$PATH"
@@ -275,7 +276,7 @@ export OPENMM_PLUGIN_DIR="$CPU_PLUGINS"
 | conda cannot solve | Check that `$UD2_CHANNEL` serves `msys_viparr_lpsolve55` and `ambertools_stable`; retry the `conda create` command with `--dry-run`. |
 | CMake cannot find a CUDA compiler | Install `cuda-nvcc`, `cuda-cudart-dev` and `libcurand-dev` in the active env; do not rely on pytorch's partial toolkit. |
 | engine link fails at `dlclose` | On glibc older than 2.34, rebuild with `-C cmake.define.CMAKE_CXX_STANDARD_LIBRARIES=-ldl`. |
-| `ud2` is not found, or a run stops with `TypeError: expected str, bytes or os.PathLike object, not NoneType` | Add the engine's `site-packages/unidock_engine/api/python/bin` directory to PATH as shown in section 3.2. |
+| `ud2` is not found or the Python pipeline cannot load | Add the engine's `site-packages/unidock_engine/api/python/bin` directory to PATH as shown in section 3.2. |
 | `unidock_processing` has version `0.0.0` | The source tree has no git metadata. This is the configured fallback version and does not change runtime behaviour. |
 | `mkdtemp` or temporary-directory error | `Preprocessing.temp_dir_name` or `$TMPDIR` does not exist; create it first. |
 | CNN rescoring raises `getpwuid(): uid not found` in a container | The CNN socket lookup uses the current username. Give the container user a passwd entry or set `USER` to its username. |

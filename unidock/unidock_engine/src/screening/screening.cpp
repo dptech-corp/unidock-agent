@@ -169,6 +169,44 @@ int predict_gpu_flex(UDFlexMolList& udflex_mols, int exhaustiveness){
 }
 
 
+void validate_atom_selections(const DockParam& params, const UDFlexMolList& ligands) {
+    const auto validate = [&](const std::vector<std::vector<int>>& rows, const char* name) {
+        if (rows.empty()) return;
+        if (rows.size() != ligands.size()) {
+            throw std::invalid_argument(std::string(name) + " has " + std::to_string(rows.size()) +
+                " rows for " + std::to_string(ligands.size()) + " ligands");
+        }
+        for (size_t i = 0; i < rows.size(); ++i) {
+            for (int atom : rows[i]) {
+                if (atom < 0 || atom >= ligands[i].natom) {
+                    throw std::invalid_argument(std::string(name) + " for ligand " + std::to_string(i) +
+                        " (" + ligands[i].name + ") contains atom " + std::to_string(atom) +
+                        " outside [0, " + std::to_string(ligands[i].natom) + ")");
+                }
+            }
+        }
+    };
+    validate(params.cluster_atom_indices_per_flex, "cluster_atom_indices");
+    validate(params.constrained_atom_indices_per_flex, "constrained_atom_indices");
+}
+
+DockParam batch_parameters(const DockParam& params, const std::vector<int>& group,
+                           int offset, int count) {
+    const auto gather = [&](const std::vector<std::vector<int>>& rows) {
+        std::vector<std::vector<int>> result;
+        if (!rows.empty()) {
+            result.reserve(count);
+            for (int i = 0; i < count; ++i)
+                result.push_back(rows.at(group.at(offset + i)));
+        }
+        return result;
+    };
+    DockParam batch = params;
+    batch.cluster_atom_indices_per_flex = gather(params.cluster_atom_indices_per_flex);
+    batch.constrained_atom_indices_per_flex = gather(params.constrained_atom_indices_per_flex);
+    return batch;
+}
+
 /**
  * @brief The main entrance of docking process. Apply cross-device or multi-threads strategies here.
  *          Avoiding further penetration.
@@ -184,7 +222,8 @@ void run_screening(UDFixMol & dpfix_mol, UDFlexMolList &dpflex_mols, const std::
                    const std::vector<Real>& vdw_radii, const AtomTypeProps& type_props, std::string name_base,
                    const std::vector<FFMinData>& ff_data_list, const std::vector<SDFMolData>& sdf_data_list){
 
-    // print docking prameters
+    // Check every row before moving any ligand or writing the first batch.
+    validate_atom_selections(dock_param, dpflex_mols);
     dock_param.show();
 
     //------------------ Init CUDA RANDOM
@@ -215,7 +254,6 @@ void run_screening(UDFixMol & dpfix_mol, UDFlexMolList &dpflex_mols, const std::
             std::vector<std::string> batch_fns_flex;
             std::vector<FFMinData> batch_ff_list;
             std::vector<SDFMolData> batch_sdf_list;
-            std::vector<std::vector<int>> batch_constraints;
             std::vector<int> batch_rng_slots;   // Advanced.rng_period: input index mod period, per ligand
 
             int natom_noH = 0;
@@ -236,8 +274,6 @@ void run_screening(UDFixMol & dpfix_mol, UDFlexMolList &dpflex_mols, const std::
                         batch_ff_list.push_back(ff_data_list[global_idx]);
                     if (!sdf_data_list.empty() && global_idx < static_cast<int>(sdf_data_list.size()))
                         batch_sdf_list.push_back(sdf_data_list[global_idx]);
-                    if (!dock_param.constrained_atom_indices_per_flex.empty())
-                        batch_constraints.push_back(dock_param.constrained_atom_indices_per_flex.at(global_idx));
                     if (dock_param.rng_period > 0)
                         batch_rng_slots.push_back(global_idx % dock_param.rng_period);
                     int natom_noH_tmp = 0;
@@ -261,6 +297,7 @@ void run_screening(UDFixMol & dpfix_mol, UDFlexMolList &dpflex_mols, const std::
             }
             spdlog::info("Batch {} size: {}", batch_id, batch_size);
             batch_sizes.push_back(batch_size);
+            DockParam batch_param = batch_parameters(dock_param, group, num_flex_processed, batch_size);
             num_flex_processed += batch_size;
 
             // run on this batch. An individual procedure for global_search_with_local_optimize
@@ -272,8 +309,6 @@ void run_screening(UDFixMol & dpfix_mol, UDFlexMolList &dpflex_mols, const std::
             // values are honored. Note: this used to be a hard override to 15.
             // Each batch gets its own budget from its own largest ligand; dock_param keeps the request (-1)
             // so later batches are not stuck with the first batch's value.
-            DockParam batch_param = dock_param;
-            batch_param.constrained_atom_indices_per_flex = std::move(batch_constraints);
             if (dock_param.opt_steps < 0){
                 int natom_max = 0;
                 for (const auto& m : batch_flex_mol_list) natom_max = std::max(natom_max, m.natom);
