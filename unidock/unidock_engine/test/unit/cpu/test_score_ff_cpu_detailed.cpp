@@ -227,7 +227,7 @@ TEST_CASE("cal_e_f_ff_cpu: gradient matches finite difference on ejm42", "[score
 
                 // Relative error check
                 Real abs_diff = std::abs(dE_dx_analytic - dE_dx_numeric);
-                Real scale = std::max(1.0f, std::max(std::abs(dE_dx_analytic), std::abs(dE_dx_numeric)));
+                Real scale = std::max<Real>(1.0f, std::max(std::abs(dE_dx_analytic), std::abs(dE_dx_numeric)));
                 if (abs_diff / scale < 0.1f || abs_diff < 0.5f) {
                     n_rel_ok++;
                 }
@@ -486,7 +486,7 @@ TEST_CASE("cal_e_f_ff_cpu: gradient matches FD on small1 ligand", "[score_ff_cpu
                     n_sign_ok++;
                 }
                 Real abs_diff = std::abs(dE_dx_analytic - dE_dx_numeric);
-                Real scale = std::max(1.0f, std::max(std::abs(dE_dx_analytic), std::abs(dE_dx_numeric)));
+                Real scale = std::max<Real>(1.0f, std::max(std::abs(dE_dx_analytic), std::abs(dE_dx_numeric)));
                 if (abs_diff / scale < 0.1f || abs_diff < 0.5f) {
                     n_rel_ok++;
                 }

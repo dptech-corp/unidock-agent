@@ -53,7 +53,7 @@ TEST_CASE("ff_lj: gradient matches finite difference", "[gaff2]") {
         Real dE_analytic = 0;
         ff_lj(r, sigma, eps, &dE_analytic);
         Real dE_numeric = fd_deriv(ff_lj, r, sigma, eps);
-        Real margin = std::max(1e-3f, std::abs(dE_analytic) * 0.01f);
+        Real margin = std::max<Real>(1e-3f, std::abs(dE_analytic) * 0.01f);
         REQUIRE(dE_analytic == Catch::Approx(dE_numeric).margin(margin));
     }
 }
@@ -89,7 +89,7 @@ TEST_CASE("ff_coulomb: gradient matches finite difference", "[gaff2]") {
         Real dE_analytic = 0;
         ff_coulomb(r, qi, qj, &dE_analytic);
         Real dE_numeric = fd_deriv(ff_coulomb, r, qi, qj);
-        Real margin = std::max(1e-4f, std::abs(dE_analytic) * 0.01f);
+        Real margin = std::max<Real>(1e-4f, std::abs(dE_analytic) * 0.01f);
         REQUIRE(dE_analytic == Catch::Approx(dE_numeric).margin(margin));
     }
 }
@@ -123,7 +123,7 @@ TEST_CASE("ff_pair14: gradient matches finite difference", "[gaff2]") {
         Real e_minus = ff_pair14(r - FD_DELTA, aij, bij, qij, &dummy);
         Real dE_numeric = (e_plus - e_minus) / (2 * FD_DELTA);
 
-        Real margin = std::max(1e-2f, std::abs(dE_analytic) * 0.02f);
+        Real margin = std::max<Real>(1e-2f, std::abs(dE_analytic) * 0.02f);
         REQUIRE(dE_analytic == Catch::Approx(dE_numeric).margin(margin));
     }
 }
@@ -165,7 +165,7 @@ TEST_CASE("ff_torsion: gradient matches finite difference", "[gaff2]") {
         Real e_minus = ff_torsion(phi - FD_DELTA, phi0, fc, &dummy);
         Real dE_numeric = (e_plus - e_minus) / (2 * FD_DELTA);
 
-        Real margin = std::max(1e-3f, std::abs(dE_analytic) * 0.01f);
+        Real margin = std::max<Real>(1e-3f, std::abs(dE_analytic) * 0.01f);
         REQUIRE(dE_analytic == Catch::Approx(dE_numeric).margin(margin));
     }
 }
