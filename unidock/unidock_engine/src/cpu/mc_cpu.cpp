@@ -369,9 +369,10 @@ void mc_cpu(FlexPose* out_poses, const FlexTopo* flex_topos,
     spdlog::info("CPU Monte Carlo: nflex={}, exhaustiveness={}, mc_steps={}, opt_steps={}",
                  nflex, exhaustiveness, mc_steps, opt_steps);
     
-    int total_poses = nflex * exhaustiveness;
-    
+    // Sample a full orientation spiral for each ligand. The flat index still
+    // selects the output slot and its random stream.
 #if USE_OPENMP
+    const int total_poses = nflex * exhaustiveness;
     int num_threads = omp_get_max_threads();
     spdlog::info("Using OpenMP with {} threads", num_threads);
     
@@ -397,7 +398,7 @@ void mc_cpu(FlexPose* out_poses, const FlexTopo* flex_topos,
             auto t0 = std::chrono::steady_clock::now();
             mc_single_pose_cpu(pose, topo, fix_mol, param, fix_param,
                               rng, mc_steps, opt_steps, randomize,
-                              global_idx, total_poses, thread_mem[tid]);
+                              i_pose, exhaustiveness, thread_mem[tid]);
             auto t1 = std::chrono::steady_clock::now();
             double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             int done = poses_done.fetch_add(1) + 1;
@@ -426,7 +427,7 @@ void mc_cpu(FlexPose* out_poses, const FlexTopo* flex_topos,
 
             mc_single_pose_cpu(pose, topo, fix_mol, param, fix_param,
                               rng, mc_steps, opt_steps, randomize,
-                              global_idx, total_poses, mem);
+                              i_pose, exhaustiveness, mem);
         }
     }
 #endif
