@@ -169,16 +169,65 @@ def test_same_seed_same_score(tyk2_result_seed42_a, tyk2_result_seed42_b):
 | ud2align facade | `< 0.1 Å` | Alignment accuracy |
 | Re-docking vs crystal | `< 2.0 Å` | Standard success criterion |
 
-These are targets for new tests: no Python docking test in this repository
-applies them. The `< 0.1 Å` alignment value is the default of `compare_sdf_rmsd`
-in the external ud2align tests.
+The `< 0.1 Å` alignment value is the default of `compare_sdf_rmsd` in the
+external ud2align tests. The offline comparison below uses strict `< 2.0 Å`.
+
+### Comparing paired redocking results offline
+
+`tests/redocking_quality.py` aggregates already annotated, ranked poses using
+the Python standard library. Compute symmetry-aware heavy-atom RMSD in Å in
+the receptor frame **without ligand fitting** and evaluate each physical check
+on that same pose before using it. Archive the input hashes, equivalent-atom
+mapping, receptor frame, evaluator versions, build and search settings with
+the source records. Keep `helpers.compute_rmsd` for known atom correspondence.
+
+Freeze the ordered systems, docking seeds, required check names, bootstrap
+seed and draw count before comparing arms. For example, save this synthetic
+panel as `panel.json`:
+
+```json
+{
+  "systems": ["A"], "seeds": [42], "checks": ["geometry"],
+  "results": [
+    {"arm": "reference", "system": "A", "seed": 42, "status": "failed"},
+    {"arm": "candidate", "system": "A", "seed": 42, "status": "ok", "poses": [
+      {"id": "p1", "rmsd": 1.5, "checks": {"geometry": false}},
+      {"id": "p2", "rmsd": 2.5, "checks": {"geometry": true}},
+      {"id": "p3", "rmsd": 1.9, "checks": {"geometry": true}}
+    ]}
+  ]
+}
+```
+
+```sh
+python tests/redocking_quality.py panel.json --bootstrap-seed 314159 --draws 10000
+python -m pytest -q tests/test_redocking_quality.py
+```
+
+The denominator for each arm is systems × seeds. Missing requests, explicit
+failures and empty lists contribute zero hits. Short lists use the available
+ranks in array order. A missing or null RMSD fails distance, and any missing
+or null required check fails validity. The request table counts affected poses
+separately. Duplicate IDs within a request, repeated JSON keys, duplicate
+requests and unplanned requests are errors.
+
+At ranks 1, 5 and 10, `distance`, `valid` and `joint` are request counts.
+Only a single pose satisfying both criteria can contribute a joint hit.
+In this example both marginal criteria are met within two poses, but the
+first joint hit is rank 3. The paired joint summary counts gains and losses
+per system across seeds. Its `delta` is the candidate minus reference hit
+rate. The two-sided 95% percentile interval uses nearest-rank quantiles of
+bootstrap draws, each sampling as many systems as in the panel with replacement
+and keeping both arms and every seed together. One system gives a degenerate
+interval. Scientific conclusions require a held-out panel and a prespecified
+decision rule. The synthetic tests exercise aggregation only.
 
 ### Adding a new golden system
 
 1. Choose a well-resolved crystal (< 2.0 Å) with clear ligand density
 2. Prepare enriched DMS: receptor + ligand
 3. Run docking with `seed=42`, `search_mode=balance`
-4. Record best RMSD to crystal and best score
+4. Record the top-ranked pose's RMSD and score together. Report best-of-k separately
 5. Commit reference SDF + expected values to `tests/data/`
 6. Write test asserting RMSD and score within tolerance
 
@@ -186,7 +235,7 @@ in the external ud2align tests.
 # Template for new golden test
 @pytest.mark.slow
 def test_redocking_XXXX_reproduces_crystal(dock_result_XXXX):
-    """Re-dock XXXX; best pose RMSD to crystal < 2.0 Å."""
+    """Re-dock XXXX; rank-one RMSD to crystal < 2.0 Å."""
     best = dock_result_XXXX.poses[0]
     rmsd = compute_rmsd(best.coords, crystal_coords)
     assert rmsd < 2.0, f"RMSD={rmsd:.2f} Å"
