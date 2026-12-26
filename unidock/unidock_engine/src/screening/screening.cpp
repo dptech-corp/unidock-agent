@@ -277,9 +277,16 @@ void run_screening(UDFixMol & dpfix_mol, UDFlexMolList &dpflex_mols, const std::
             if (dock_param.opt_steps < 0){
                 int natom_max = 0;
                 for (const auto& m : batch_flex_mol_list) natom_max = std::max(natom_max, m.natom);
-                batch_param.opt_steps = (25 + natom_max) / 3;
+                batch_param.opt_steps = heuristic_opt_steps(natom_max);
                 spdlog::info("opt_steps heuristic: (25 + {}) / 3 = {}", natom_max, batch_param.opt_steps);
+                spdlog::info("ud2_budget stage=heuristic batch={} natom_max={} opt_steps={}",
+                             batch_id, natom_max, batch_param.opt_steps);
             }
+            spdlog::info("ud2_budget stage=batch batch={} size={} backend={} seed={} "
+                         "exhaustiveness={} mc_steps={} opt_steps={} randomize={} constraint_docking={}",
+                         batch_id, batch_size, USE_CUDA && !batch_param.fixed_pose_scoring ? "cuda" : "cpu",
+                         batch_param.seed, batch_param.exhaustiveness, batch_param.mc_steps, batch_param.opt_steps,
+                         batch_param.randomize, batch_param.constraint_docking);
             DockTask task(dpfix_mol, std::move(batch_flex_mol_list), batch_param, batch_fns_flex, vdw_radii, type_props);
             // Attach per-ligand FF/SDF data (from multi-ligand merged DMS)
             if (!batch_ff_list.empty()) {

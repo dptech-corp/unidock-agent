@@ -5,6 +5,7 @@
 
 #include "mc_cpu.h"
 #include "geometry/quaternion.h"
+#include "search/center_sampling.h"
 #include <cmath>
 #include <vector>
 #include <cstring>
@@ -80,9 +81,14 @@ void randomize_pose_cpu(FlexPose* out_pose, const FlexPose* pose_old,
             new_center[2] = rng.rand_real_within(c.INNER_Z_LO, c.INNER_Z_HI);
         } else {
             Real a = gyration_radius_cpu(pose_old, &flex_topo);
-            new_center[0] = rng.rand_real_within(c.BOX_X_LO + a, c.BOX_X_HI - a);
-            new_center[1] = rng.rand_real_within(c.BOX_Y_LO + a, c.BOX_Y_HI - a);
-            new_center[2] = rng.rand_real_within(c.BOX_Z_LO + a, c.BOX_Z_HI - a);
+            // Consume one draw even on collapsed axes to keep later draws aligned.
+            const auto sample = [&](Real lo, Real hi) {
+                const auto bounds = center_sampling::interval(lo, hi, a);
+                return rng.rand_real_within(bounds.lo, bounds.hi);
+            };
+            new_center[0] = sample(c.BOX_X_LO, c.BOX_X_HI);
+            new_center[1] = sample(c.BOX_Y_LO, c.BOX_Y_HI);
+            new_center[2] = sample(c.BOX_Z_LO, c.BOX_Z_HI);
         }
         
         aux_g.center_g[0] = new_center[0] - out_pose->center[0];
@@ -265,7 +271,7 @@ void mc_single_pose_cpu(FlexPose* out_pose, const FlexTopo& flex_topo,
     }
     
     // Set thread-local deadline — checked inside line_search_cpu & bfgs_cpu
-    set_pose_deadline(POSE_TIMEOUT_SEC);
+    const ScopedPoseDeadline deadline(POSE_TIMEOUT_SEC);
 
     // Track best energy seen (matches CUDA best_e tracking)
     Real best_e = Real(1e9);
@@ -369,9 +375,10 @@ void mc_cpu(FlexPose* out_poses, const FlexTopo* flex_topos,
     spdlog::info("CPU Monte Carlo: nflex={}, exhaustiveness={}, mc_steps={}, opt_steps={}",
                  nflex, exhaustiveness, mc_steps, opt_steps);
     
-    int total_poses = nflex * exhaustiveness;
-    
+    // Sample a full orientation spiral for each ligand. The flat index still
+    // selects the output slot and its random stream.
 #if USE_OPENMP
+    const int total_poses = nflex * exhaustiveness;
     int num_threads = omp_get_max_threads();
     spdlog::info("Using OpenMP with {} threads", num_threads);
     
@@ -397,7 +404,7 @@ void mc_cpu(FlexPose* out_poses, const FlexTopo* flex_topos,
             auto t0 = std::chrono::steady_clock::now();
             mc_single_pose_cpu(pose, topo, fix_mol, param, fix_param,
                               rng, mc_steps, opt_steps, randomize,
-                              global_idx, total_poses, thread_mem[tid]);
+                              i_pose, exhaustiveness, thread_mem[tid]);
             auto t1 = std::chrono::steady_clock::now();
             double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             int done = poses_done.fetch_add(1) + 1;
@@ -426,7 +433,7 @@ void mc_cpu(FlexPose* out_poses, const FlexTopo* flex_topos,
 
             mc_single_pose_cpu(pose, topo, fix_mol, param, fix_param,
                               rng, mc_steps, opt_steps, randomize,
-                              global_idx, total_poses, mem);
+                              i_pose, exhaustiveness, mem);
         }
     }
 #endif

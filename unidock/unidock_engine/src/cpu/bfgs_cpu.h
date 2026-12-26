@@ -10,10 +10,21 @@
 #include "score_cpu.h"
 #include "model/model.h"
 #include "myutils/matrix.h"
+#include <chrono>
+#include <cmath>
 
 // Per-pose wall-time deadline (thread-local, set by MC, checked by line_search/BFGS)
 void set_pose_deadline(double seconds);
 bool pose_deadline_exceeded();
+
+class ScopedPoseDeadline {
+    std::chrono::steady_clock::time_point previous_;
+public:
+    explicit ScopedPoseDeadline(double seconds);
+    ~ScopedPoseDeadline();
+    ScopedPoseDeadline(const ScopedPoseDeadline&) = delete;
+    ScopedPoseDeadline& operator=(const ScopedPoseDeadline&) = delete;
+};
 
 // Line search parameters
 static const int LINE_SEARCH_STEPS_CPU = 10;
@@ -30,6 +41,52 @@ void minus_mat_vec_product_cpu(FlexPoseGradient* out_p, const Real* h,
  * @brief Dot product of two gradients
  */
 Real g_dot_product_cpu(const FlexPoseGradient* a, const FlexPoseGradient* b, int dim);
+
+enum class LineSearchStatus { accepted, exhausted, timed_out, nonfinite };
+
+// Internal-coordinate Vina and FF minimization share the acceptance and rollback
+// policy. A failed search returns the current iterate with zero displacement.
+template<class Evaluate, class Expired>
+LineSearchStatus backtrack_cpu(const FlexPose* x, const FlexPoseGradient* g,
+                               const FlexTopo& topo, const FlexPoseGradient* p,
+                               FlexPose* trial, FlexPoseGradient* trial_g,
+                               Real e0, int dim_g, int dim_x, Real* out_e, Real* out_alpha,
+                               bool skip_range_clamp, Evaluate evaluate, Expired expired) {
+    const Real pg = g_dot_product_cpu(p, g, dim_g);
+    auto rollback = [&](LineSearchStatus status) {
+        duplicate_pose_cpu(trial, x, dim_x, topo.natom);
+        duplicate_grad_cpu(trial_g, g, dim_g);
+        trial->energy = *out_e = e0;
+        *out_alpha = 0;
+        return status;
+    };
+    if (!std::isfinite(e0) || !std::isfinite(pg)) return rollback(LineSearchStatus::nonfinite);
+
+    Real alpha = 1;
+    bool has_finite_trial = false;
+    for (int i = 0; i < LINE_SEARCH_STEPS_CPU; ++i, alpha *= LINE_SEARCH_MULTIPLIER_CPU) {
+        if (expired()) return rollback(LineSearchStatus::timed_out);
+        duplicate_pose_cpu(trial, x, dim_x, topo.natom);
+        apply_grad_update_pose_cpu(trial, p, topo, alpha, skip_range_clamp);
+        const Real e = evaluate();
+        if (!std::isfinite(e)) continue;
+        bool finite = true;
+        for (int j = 0; j < dim_g; ++j) {
+            if (!std::isfinite(grad_index_read(trial_g, j))) {
+                finite = false;
+                break;
+            }
+        }
+        if (!finite) continue;
+        has_finite_trial = true;
+        if (e - e0 < LINE_SEARCH_C0_CPU * alpha * pg) {
+            trial->energy = *out_e = e;
+            *out_alpha = alpha;
+            return LineSearchStatus::accepted;
+        }
+    }
+    return rollback(has_finite_trial ? LineSearchStatus::exhausted : LineSearchStatus::nonfinite);
+}
 
 /**
  * @brief Line search with backtracking
@@ -50,7 +107,7 @@ Real g_dot_product_cpu(const FlexPoseGradient* a, const FlexPoseGradient* b, int
  * @param out_e Output new energy
  * @param out_alpha Output step size
  */
-void line_search_cpu(const FixMol& fix_mol, const FixParamVina& fix_param,
+LineSearchStatus line_search_cpu(const FixMol& fix_mol, const FixParamVina& fix_param,
                      const FlexParamVina& flex_param, const FlexPose* x,
                      const FlexPoseGradient* g, const FlexTopo& flex_topo,
                      const FlexPoseGradient* p, Real* aux_f,

@@ -44,8 +44,8 @@ links `ud2` into `$PREFIX/bin`.
 - **pybind11 pipeline** (`run_docking_pipeline`): keyword arguments for a subset of the binary's parameters. It has no
   `inner_box`, `angular_hbond`, weight blocks, grid settings, `rng_period`, `ncpu`, `tor_prec` / `box_prec`,
   `ligand_dms` / `protein_dms` or ring bias; torsion-library sampling is `use_tor_lib`, and it adds
-  `constrained_atom_indices`. It runs the tasks `screen`, `score` and `mc`; `optimize` and `randomize` end the process
-  with `Not supported task`. Its `search_mode` presets differ from the binary's, and it honours the caller's
+  `constrained_atom_indices`. It runs the tasks `screen`, `score` and `mc`. Unsupported tasks, search modes,
+  bias names and invalid FF modes raise `ValueError`. Its `search_mode` presets differ from the binary's, and it honours the caller's
   `randomize` under constraint docking. Since 0.4.6 the module reports `__version__`.
 
 ### Tasks (`Settings.task`, `ud2` binary)
@@ -58,7 +58,7 @@ links `ud2` into `$PREFIX/bin`.
 | `mc` | Monte Carlo without local optimisation, with clustering |
 | `randomize` | random starting poses only, no clustering |
 
-`benchmark_one` is accepted but not implemented.
+`benchmark_one` is unimplemented and returns a nonzero exit code.
 
 ### Search (`Settings.search_mode` and the `Advanced` block)
 

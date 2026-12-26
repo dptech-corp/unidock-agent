@@ -24,6 +24,8 @@
 
 #include <catch2/catch_amalgamated.hpp>
 #include <algorithm>
+#include <cfloat>
+#include <cfenv>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -387,6 +389,63 @@ int check_decomp_records(const std::vector<Record>& records, const Tyk2& t){
 }
 
 } // anonymous namespace
+
+
+TEST_CASE("Host rescoring and decomposition use a strict squared contact cutoff",
+          "[score_decomp][contact_boundary]"){
+    SFWeightsGuard guard;
+    SF.set_weights(VinaWeights{});
+    AtomTypeProps atp{};
+    init_default_atom_type_props(atp);
+    Box box{};
+    box.x_lo = box.y_lo = box.z_lo = -10;
+    box.x_hi = box.y_hi = box.z_hi = 10;
+    UDFixMol rec{};
+    UDFlexMol lig{};
+    rec.natom = lig.natom = 1;
+    rec.vina_types = lig.vina_types = {VN_TYPE_C_H};
+    lig.inter_pairs = {0, 0};
+    lig.r1_plus_r2_inter = {2 * VN_VDW_RADII[VN_TYPE_C_H]};
+
+    // The only pair has a nonzero Gaussian attraction near 8 Å. The unweighted
+    // apolar diagnostic independently records entry to the contact branch.
+    auto check = [&](Real x, Real y, Real ligand_x, bool inside){
+        rec.coords = {x, y, 0};
+        const Real xyz[] = {ligand_x, 0, 0};
+        FlexPose pose{};
+        ScoreDiag diag{};
+        score(&pose, xyz, rec, lig, box, atp, false, nullptr, nullptr, &diag);
+        std::vector<VinaTerms> atoms;
+        score_decomp(SF, xyz, rec, lig, atp, false, nullptr, nullptr, atoms, nullptr, nullptr);
+        CAPTURE(x, y, ligand_x, inside);
+        REQUIRE(diag.heavy_apolar.size() == 1);
+        REQUIRE(atoms.size() == 1);
+        REQUIRE((diag.heavy_apolar[0] > 0) == inside);
+        REQUIRE((pose.center[1] < 0) == inside);
+        REQUIRE((atoms[0].gauss2 < 0) == inside);
+        if (!inside){
+            REQUIRE(pose.center[1] == 0);
+            REQUIRE(atoms[0].total == 0);
+        }
+    };
+
+    const Real cutoff = 8;
+    const Real below = std::nextafter(cutoff, Real(0));
+    check(below, 0, 0, true);
+    check(cutoff, 0, 0, false);
+    check(std::nextafter(cutoff, Real(9)), 0, 0, false);
+
+    // In the usual binary32/64 evaluation mode both exact distances below
+    // are strictly inside, while the computed squared distance rounds to 64.
+    if (FLT_EVAL_METHOD == 0 && std::fegetround() == FE_TONEAREST){
+        check(cutoff, 0, (cutoff - below) / 4, false);
+        // u = 2^-digits, a = b²/2 in {u, 2u}. The exact squared distance
+        // divided by 64 is 1 + a(a - 4u + 2u²), strictly less than 1.
+        const Real b = std::ldexp(Real(1), -((std::numeric_limits<Real>::digits - 1) / 2));
+        const Real a = b * b / 2;
+        check(cutoff * (1 - a), cutoff * std::nextafter(b, Real(0)), 0, false);
+    }
+}
 
 
 TEST_CASE("score_decomp reconciles with score() under a non-default weight set", "[score_decomp]"){

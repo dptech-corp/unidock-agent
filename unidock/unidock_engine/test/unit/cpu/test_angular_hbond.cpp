@@ -88,6 +88,56 @@ struct MinimalFlexParam {
 };
 
 
+TEST_CASE("Angular gradient differentiates the capped total pair energy", "[cpu][angular_hbond][curl]") {
+    DockParam dp{};
+    dp.box.x_lo = dp.box.y_lo = dp.box.z_lo = -10;
+    dp.box.x_hi = dp.box.y_hi = dp.box.z_hi = 10;
+    AtomTypeProps props{};
+    init_default_atom_type_props(props);
+    init_constants_cpu(dp, props);
+
+    // Explicit donor hydrogen. Moving just H holds the heavy-atom distance fixed.
+    int types[] = {VN_TYPE_N_D, VN_TYPE_H};
+    Real xyz[] = {0, 0, 0, 1, 0, 0}, forces[6]{};
+    FlexPose pose{};
+    pose.coords = xyz;
+    FlexTopo topo{};
+    topo.natom = 2;
+    topo.vn_types = types;
+    FlexParamVina ligand{};
+    ligand.atom_types = types;
+    int start[] = {0, 1, 1}, indices[] = {1}, rotatable[] = {0, 0};
+    ligand.bonded_h_topo.h_start = start;
+    ligand.bonded_h_topo.h_indices = indices;
+    ligand.bonded_h_topo.donor_rotatable = rotatable;
+    int acceptor[] = {VN_TYPE_O_A};
+    FixParamVina fixed{};
+    fixed.atom_types = acceptor;
+    for (Real t : {Real(1), Real(2.5)}) {
+        std::vector<Real> rec_coords;
+        auto rec = make_receptor_grid(rec_coords, 1 + Real(0.6)*t, Real(0.8)*t, 0, acceptor[0]);
+        auto energy = [&](Real y) {
+            xyz[4] = y;
+            return cal_e_f_cpu(&pose, topo, rec, ligand, fixed, forces);
+        };
+        g_cpu_constants.USE_ANGULAR_HBOND = true;
+        const Real e = energy(0);
+        const Real gradient = forces[4];
+        CAPTURE(t, e, gradient);
+        REQUIRE((t == 1 ? e > 0 : e < 0));
+        REQUIRE(std::abs(gradient) > Real(0.1));
+        const Real h = sizeof(Real) == 4 ? Real(1e-3) : Real(1e-4);
+        const Real ep = energy(h);
+        const Real em = energy(-h);
+        REQUIRE(gradient == Approx((ep - em) / (2*h)).margin(sizeof(Real) == 4 ? 1e-3 : 1e-6));
+        g_cpu_constants.USE_ANGULAR_HBOND = false;
+        energy(0);
+        REQUIRE(forces[4] == 0);
+        free_spatial_grid(g_cpu_constants.receptor_grid);
+    }
+    g_cpu_constants.USE_ANGULAR_HBOND = dp.angular_hbond;
+}
+
 // ======================== TEST 1: angular_hbond_weight ========================
 
 TEST_CASE("angular_hbond_weight: known angle values", "[angular_hbond]") {

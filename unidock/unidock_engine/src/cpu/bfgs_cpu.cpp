@@ -26,6 +26,14 @@ bool pose_deadline_exceeded() {
     return std::chrono::steady_clock::now() > g_pose_deadline;
 }
 
+ScopedPoseDeadline::ScopedPoseDeadline(double seconds) : previous_(g_pose_deadline) {
+    set_pose_deadline(seconds);
+}
+
+ScopedPoseDeadline::~ScopedPoseDeadline() {
+    g_pose_deadline = previous_;
+}
+
 
 void minus_mat_vec_product_cpu(FlexPoseGradient* out_p, const Real* h,
                                 const FlexPoseGradient* g, int dim) {
@@ -50,40 +58,16 @@ Real g_dot_product_cpu(const FlexPoseGradient* a, const FlexPoseGradient* b, int
 }
 
 
-void line_search_cpu(const FixMol& fix_mol, const FixParamVina& fix_param,
+LineSearchStatus line_search_cpu(const FixMol& fix_mol, const FixParamVina& fix_param,
                      const FlexParamVina& flex_param, const FlexPose* x,
                      const FlexPoseGradient* g, const FlexTopo& flex_topo,
                      const FlexPoseGradient* p, Real* aux_f,
                      FlexPose* out_x_new, FlexPoseGradient* out_g_new,
                      Real e0, int dim_g, int dim_x, Real* out_e, Real* out_alpha) {
-    Real alpha = 1.0;
-    Real e_new = 0;
-    
-    const Real pg = g_dot_product_cpu(p, g, dim_g);
-    
-    for (int trial = 0; trial < LINE_SEARCH_STEPS_CPU; trial++) {
-        // Bail if the per-pose wall-time deadline has passed
-        if (pose_deadline_exceeded()) break;
-
-        // Copy x to x_new
-        duplicate_pose_cpu(out_x_new, x, dim_x, flex_topo.natom);
-        
-        // Apply alpha * gradient
-        apply_grad_update_pose_cpu(out_x_new, p, flex_topo, alpha);
-        
-        // Calculate new energy and gradient
-        e_new = cal_e_grad_cpu(out_x_new, out_g_new, flex_topo, fix_mol, flex_param, fix_param, aux_f);
-        
-        // Armijo condition
-        if (e_new - e0 < LINE_SEARCH_C0_CPU * alpha * pg) {
-            break;
-        }
-        
-        alpha *= LINE_SEARCH_MULTIPLIER_CPU;
-    }
-    
-    *out_e = e_new;
-    *out_alpha = alpha;
+    return backtrack_cpu(x, g, flex_topo, p, out_x_new, out_g_new, e0, dim_g, dim_x,
+                         out_e, out_alpha, /*skip_range_clamp=*/false, [&] {
+        return cal_e_grad_cpu(out_x_new, out_g_new, flex_topo, fix_mol, flex_param, fix_param, aux_f);
+    }, pose_deadline_exceeded);
 }
 
 
@@ -155,8 +139,10 @@ void bfgs_cpu(FlexPose* out_x, const FlexTopo& flex_topo, const FixMol& fix_mol,
         minus_mat_vec_product_cpu(aux_p, aux_h->matrix, aux_g, dim_g);
         
         // Line search
-        line_search_cpu(fix_mol, fix_param, flex_param, out_x, aux_g, flex_topo,
-                       aux_p, aux_f->f, aux_x_new, aux_g_new, E, dim_g, dim_x, &E1, &alpha);
+        const auto status = line_search_cpu(fix_mol, fix_param, flex_param, out_x, aux_g,
+                                            flex_topo, aux_p, aux_f->f, aux_x_new, aux_g_new,
+                                            E, dim_g, dim_x, &E1, &alpha);
+        if (status != LineSearchStatus::accepted) break;
         
         // aux_y = aux_g_new - aux_g
         duplicate_grad_cpu(aux_y, aux_g_new, dim_g);
@@ -183,9 +169,10 @@ void bfgs_cpu(FlexPose* out_x, const FlexTopo& flex_topo, const FixMol& fix_mol,
         // Heuristic initial Hessian at first step
         if (step == 0) {
             Real yy = g_dot_product_cpu(aux_y, aux_y, dim_g);
-            if (std::abs(yy) > EPSILON_CPU) {
-                Real yp = g_dot_product_cpu(aux_y, aux_p, dim_g);
-                Real scale = alpha * yp / yy;
+            const Real sy = alpha * g_dot_product_cpu(aux_y, aux_p, dim_g);
+            // Keep the identity if curvature is insufficient for the BFGS update.
+            if (yy > EPSILON_CPU && sy >= EPSILON_CPU) {
+                const Real scale = sy / yy;
                 for (int i = 0; i < dim_g; i++) {
                     aux_h->matrix[tri_mat_index(i, i)] = scale;
                 }

@@ -12,7 +12,7 @@ def run_docking_pipeline(
     size_x: float = 30.0,
     size_y: float = 30.0,
     size_z: float = 30.0,
-    task: Literal['screen', 'score', 'benchmark_one', 'mc'] = 'screen',
+    task: Literal['screen', 'score', 'mc'] = 'screen',
     search_mode: Literal['fast', 'balance', 'detail', 'free'] = 'balance',
     exhaustiveness: int = 512,
     randomize: bool = True,
@@ -50,7 +50,7 @@ def run_docking_pipeline(
         size_x: Box size in X dimension
         size_y: Box size in Y dimension
         size_z: Box size in Z dimension
-        task: Task type ("screen", "score", "benchmark_one", or "mc")
+        task: Task type ("screen", "score", or "mc")
         search_mode: Search mode ("fast", "balance", "detail", or "free")
         exhaustiveness: Number of independent runs
         randomize: Whether to randomize starting positions

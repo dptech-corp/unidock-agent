@@ -5,11 +5,24 @@
 //
 
 #include <catch2/catch_amalgamated.hpp>
+#include <spdlog/sinks/ostream_sink.h>
+#include <sstream>
+#include "screening/screening.h"
 #include <string>
 #include <yaml-cpp/yaml.h>
 
 #include "config/parse.h"
 #include "model/model.h"
+
+TEST_CASE("Pipeline parameter errors return to the caller", "[config][pipeline]") {
+    PipelineArgs args;
+    SECTION("unsupported search mode") { args.search_mode = "unknown"; }
+    SECTION("unsupported bias") { args.bias = "unknown"; }
+    SECTION("unsupported FF mode") { args.ff_minimize_mode = 2; }
+    SECTION("Cartesian mode without steps") { args.ff_minimize_mode = 1; }
+    REQUIRE_THROWS_AS(param_from_args(args), std::invalid_argument);
+    REQUIRE_NOTHROW(param_from_args(PipelineArgs{}));
+}
 
 namespace {
 
@@ -306,4 +319,85 @@ TEST_CASE("YAML and pipeline refinement limits default to 32, zero skips and -1 
     args.refine_top_k = -2;
     REQUIRE_THROWS_AS(parse_config(config, run), std::invalid_argument);
     REQUIRE_THROWS_AS(param_from_args(args), std::invalid_argument);
+}
+
+namespace {
+struct BudgetLog {
+    std::ostringstream stream;
+    std::shared_ptr<spdlog::logger> logger = spdlog::default_logger();
+    spdlog::level::level_enum old_level = logger->level();
+    BudgetLog() {
+        logger->sinks().push_back(std::make_shared<spdlog::sinks::ostream_sink_mt>(stream));
+        logger->set_level(spdlog::level::info);
+    }
+    ~BudgetLog() {
+        logger->set_level(old_level);
+        logger->sinks().pop_back();
+    }
+};
+}
+
+TEST_CASE("Search budgets retain route-specific presets and report the original request", "[config][budget]") {
+    struct Preset { const char* mode; int cli_chains, cli_mc, api_chains, api_mc, api_opt; };
+    const int factor = USE_CUDA ? 2 : 1;
+    const Preset presets[] = {
+        {"fast", 64 * factor, 20, 64, 30, 3},
+        {"balance", 128 * factor, 30, 64, 200, 5},
+        {"detail", 256 * factor, 40, 512, 300, 5},
+        {"free", 11, 13, 11, 13, 0},
+    };
+    for (const auto& preset : presets) {
+        for (int opt : {-1, 7}) {
+            for (bool constrained : {false, true}) {
+                CAPTURE(preset.mode, opt, constrained);
+                auto config = YAML::Load(BASE_YAML);
+                PipelineArgs args;
+                args.search_mode = preset.mode;
+                args.constraint_docking = constrained;
+                args.exhaustiveness = 11;
+                args.mc_steps = 13;
+                args.opt_steps = opt;
+                args.seed = 181129;
+                config["Settings"]["search_mode"] = args.search_mode;
+                config["Settings"]["constraint_docking"] = constrained;
+                config["Advanced"]["exhaustiveness"] = 11;
+                config["Advanced"]["mc_steps"] = 13;
+                config["Advanced"]["opt_steps"] = opt;
+                RunConfig run;
+                for (bool api : {false, true}) {
+                    BudgetLog log;
+                    const auto dp = api ? param_from_args(args) : parse_config(config, run);
+                    REQUIRE(dp.exhaustiveness == (api ? preset.api_chains : preset.cli_chains));
+                    REQUIRE(dp.mc_steps == (api ? preset.api_mc : preset.cli_mc));
+                    REQUIRE(dp.opt_steps == (api && preset.api_opt ? preset.api_opt : opt));
+                    REQUIRE(dp.randomize == (api || !constrained));
+                    REQUIRE(dp.constraint_docking == constrained);
+                    const auto text = log.stream.str();
+                    REQUIRE(text.find(api ? "stage=preset route=pybind" : "stage=preset route=cli") != std::string::npos);
+                    REQUIRE(text.find(fmt::format("build_backend={} mode={} seed=181129",
+                                     USE_CUDA ? "cuda" : "cpu", preset.mode)) != std::string::npos);
+                    REQUIRE(text.find(fmt::format("requested_exhaustiveness=11 requested_mc_steps=13 "
+                                     "requested_opt_steps={} requested_randomize=true requested_constraint_docking={} "
+                                     "exhaustiveness={} mc_steps={} opt_steps={} randomize={} constraint_docking={}",
+                                     opt, constrained, dp.exhaustiveness, dp.mc_steps, dp.opt_steps,
+                                     dp.randomize, constrained)) != std::string::npos);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Missing YAML budgets stay distinguishable from explicit defaults", "[config][budget]") {
+    auto config = YAML::Load(BASE_YAML);
+    config["Advanced"].remove("opt_steps");
+    RunConfig run;
+    BudgetLog log;
+    parse_config(config, run);
+    REQUIRE(log.stream.str().find("requested_opt_steps=unspecified") != std::string::npos);
+}
+
+TEST_CASE("Heuristic optimization budgets depend on the batch maximum", "[config][budget]") {
+    REQUIRE(heuristic_opt_steps(35) == 20);
+    REQUIRE(heuristic_opt_steps(80) == 35);
+    REQUIRE(heuristic_opt_steps(36) == 20);
 }

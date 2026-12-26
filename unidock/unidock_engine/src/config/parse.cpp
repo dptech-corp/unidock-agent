@@ -23,8 +23,7 @@ BiasType bias_type_from_name(const std::string& bias){
     } else if (bias == "align"){
         return BT_ALIGN;
     }
-    spdlog::critical("Not supported bias: {} doesn't belong to (no, pos, align)", bias);
-    exit(1);
+    throw std::invalid_argument("Unsupported bias '" + bias + "' (expected no, pos or align)");
 }
 
 void set_bias(DockParam& dp, BiasType type, Real k){
@@ -141,6 +140,26 @@ static void set_refine_top_k(DockParam& dp, int limit){
     dp.refine_top_k = limit;
 }
 
+// Capture the typed inputs before presets, task overrides and batch sizing.
+// The binding already filled its defaults. Only YAML distinguishes omitted keys.
+static void log_search_preset(const char* route, const std::string& mode, const DockParam& dp,
+                              int chains, int mc, int opt, bool randomize, const YAML::Node* yaml = nullptr){
+    const auto requested = [yaml](const char* section, const char* key, auto value){
+        if (yaml && (!(*yaml)[section] || !(*yaml)[section][key])) return std::string("unspecified");
+        return fmt::format("{}", value);
+    };
+    spdlog::info("ud2_budget stage=preset route={} version={} build_backend={} mode={} seed={} "
+                 "requested_exhaustiveness={} requested_mc_steps={} requested_opt_steps={} "
+                 "requested_randomize={} requested_constraint_docking={} "
+                 "exhaustiveness={} mc_steps={} opt_steps={} randomize={} constraint_docking={}",
+                 route, UD2_ENGINE_VERSION, USE_CUDA ? "cuda" : "cpu", mode, dp.seed,
+                 requested("Advanced", "exhaustiveness", chains),
+                 requested("Advanced", "mc_steps", mc), requested("Advanced", "opt_steps", opt),
+                 requested("Advanced", "randomize", randomize),
+                 requested("Settings", "constraint_docking", dp.constraint_docking),
+                 dp.exhaustiveness, dp.mc_steps, dp.opt_steps, dp.randomize, dp.constraint_docking);
+}
+
 DockParam parse_config(const YAML::Node& config, RunConfig& run){
     int mc_steps = 0;
     DockParam dock_param;
@@ -155,6 +174,7 @@ DockParam parse_config(const YAML::Node& config, RunConfig& run){
     set_randomize(dock_param, get_config_with_err<bool>(config, "Advanced", "randomize", dock_param.randomize));
     dock_param.mc_steps = get_config_with_err<int>(config, "Advanced", "mc_steps", mc_steps);
     dock_param.opt_steps = get_config_with_err<int>(config, "Advanced", "opt_steps", dock_param.opt_steps);
+    const int requested_opt_steps = dock_param.opt_steps;
     if (dock_param.opt_steps < 0){ //heuristic
         dock_param.opt_steps = -1;
         spdlog::info("Use heuristic method to decide opt_steps");
@@ -290,6 +310,9 @@ DockParam parse_config(const YAML::Node& config, RunConfig& run){
 
     // -------------------------------  Parse Settings -------------------------------
     std::string search_mode = get_config_with_err<std::string>(config, "Settings", "search_mode", "balance");
+    const int requested_chains = dock_param.exhaustiveness;
+    const int requested_mc_steps = dock_param.mc_steps;
+    const bool requested_randomize = dock_param.randomize;
     if (search_mode == "fast"){
 #if USE_CUDA
         dock_param.exhaustiveness = 128;
@@ -375,6 +398,8 @@ DockParam parse_config(const YAML::Node& config, RunConfig& run){
     // Output
     run.output_dir = get_config_with_err<std::string>(config, "Outputs", "dir");
 
+    log_search_preset("cli", search_mode, dock_param, requested_chains, requested_mc_steps,
+                      requested_opt_steps, requested_randomize, &config);
     return dock_param;
 }
 
@@ -410,13 +435,11 @@ DockParam param_from_args(const PipelineArgs& args){
     dock_param.seed = args.seed;
     dock_param.ff_minimize_steps = args.ff_minimize_steps;
     if (args.ff_minimize_mode < 0 || args.ff_minimize_mode > 1) {
-        spdlog::critical("ff_minimize_mode must be 0 (internal) or 1 (cartesian)");
-        exit(1);
+        throw std::invalid_argument("ff_minimize_mode must be 0 (internal) or 1 (cartesian)");
     }
     dock_param.ff_minimize_mode = static_cast<FFMinimizeMode>(args.ff_minimize_mode);
     if (dock_param.ff_minimize_mode == FFMIN_CARTESIAN && dock_param.ff_minimize_steps <= 0) {
-        spdlog::critical("ff_minimize_mode=cartesian requires ff_minimize_steps > 0");
-        exit(1);
+        throw std::invalid_argument("ff_minimize_mode=cartesian requires ff_minimize_steps > 0");
     }
     dock_param.decomp = args.decomp;
     set_tor_lib(dock_param, args.use_tor_lib);
@@ -439,8 +462,8 @@ DockParam param_from_args(const PipelineArgs& args){
     } else if (args.search_mode == "free"){
         //
     } else{
-        spdlog::critical("Not supported search_mode: {} doesn't belong to (fast, balance, detail, free)" , args.search_mode);
-        exit(1);
+        throw std::invalid_argument("Unsupported search_mode '" + args.search_mode +
+                                    "' (expected fast, balance, detail or free)");
     }
 
     if (dock_param.exhaustiveness < std::thread::hardware_concurrency()) {
@@ -459,5 +482,7 @@ DockParam param_from_args(const PipelineArgs& args){
     dock_param.constrained_atom_indices_per_flex = args.constrained_atom_indices;
 
     log_bias(dock_param);
+    log_search_preset("pybind", args.search_mode, dock_param, args.exhaustiveness, args.mc_steps,
+                      args.opt_steps, args.randomize);
     return dock_param;
 }

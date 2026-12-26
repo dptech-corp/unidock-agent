@@ -167,7 +167,7 @@ TEST_CASE("bfgs_ff_cartesian_cpu with atom mask: constrained atoms stay fixed", 
     pose_masked.rot_vec[0] = pose_masked.rot_vec[1] = pose_masked.rot_vec[2] = 0;
 
     // Set deadline so the loop runs
-    set_pose_deadline(60.0);
+    const ScopedPoseDeadline deadline(60.0);
 
     BFGSThreadMemory mem;
     bfgs_ff_cartesian_cpu(&pose_masked, fix.topo, fix.fix_mol, fix.ff, 200, mem, &mask);
@@ -258,7 +258,7 @@ TEST_CASE("bfgs_ff_cartesian_cpu with empty mask: same as nullptr", "[bfgs_ff_ma
     pose_empty.center[0] = fix.cx; pose_empty.center[1] = fix.cy; pose_empty.center[2] = fix.cz;
     pose_empty.rot_vec[0] = pose_empty.rot_vec[1] = pose_empty.rot_vec[2] = 0;
 
-    set_pose_deadline(60.0);
+    const ScopedPoseDeadline deadline(60.0);
 
     BFGSThreadMemory mem;
     bfgs_ff_cartesian_cpu(&pose_empty, fix.topo, fix.fix_mol, fix.ff, 200, mem, &emptyMask);

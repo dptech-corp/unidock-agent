@@ -7,6 +7,7 @@
 #include "cpu/cluster_cpu.h"
 #include "model/model.h"
 #include <cmath>
+#include <limits>
 #include <vector>
 #include <numeric>
 
@@ -17,6 +18,62 @@ static std::vector<int> seq_inds(int n) {
     std::vector<int> v(n);
     std::iota(v.begin(), v.end(), 0);
     return v;
+}
+
+TEST_CASE("CPU clustering applies a strict cutoff to the computed RMSD",
+          "[cpu][cluster][rmsd_boundary]") {
+    // Explicit indices and distinct energies isolate the distance decision.
+    auto check_pair = [](std::vector<Real> a, std::vector<Real> b, Real limit) {
+        FlexTopo topo{};
+        topo.natom = static_cast<int>(a.size() / 3);
+        const auto atoms = seq_inds(topo.natom);
+        FlexPose poses[2]{};
+        poses[0].coords = a.data();
+        poses[1].coords = b.data();
+        poses[0].energy = -1;
+        poses[1].energy = 0;
+        const Real rmsd = cal_rmsd_pair_cpu(poses, poses + 1, atoms.data(), topo.natom);
+        int indices[2] = {-1, -1}, count = 0;
+        std::vector<std::vector<int>> selected;
+        cluster_cpu(indices, &count, &selected, poses, &topo, 1, 2, limit, {atoms});
+        CAPTURE(limit, rmsd);
+        REQUIRE(count == (rmsd < limit ? 1 : 2));
+        REQUIRE(indices[0] == 0);
+        return rmsd;
+    };
+
+    for (Real limit : {Real(1), Real(8)}) {
+        const Real below = std::nextafter(limit, Real(0));
+        const Real above = std::nextafter(limit, 2 * limit);
+        CAPTURE(limit, below, above);
+        for (Real x : {below, limit, above}) {
+            // One axis, then two selected atoms with squared displacements 2x² and 0.
+            const Real single = check_pair({x, 0, 0}, {0, 0, 0}, limit);
+            const Real pair = check_pair({x, x, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0}, limit);
+            REQUIRE(single == x);
+            REQUIRE(pair == x);
+        }
+
+        // A quarter of the gap below the cutoff can disappear on subtraction.
+        // Bound the rounded result without requiring a specific compiler's last bit.
+        const Real q = (limit - below) / 4;
+        for (int s : {-1, 0, 1, 8}) {
+            const Real r = check_pair({limit, 0, 0}, {s * q, 0, 0}, limit);
+            CAPTURE(s, q, r);
+            if (s < 0) REQUIRE((r == limit || r == above));
+            if (s == 0) REQUIRE(r == limit);
+            if (s == 1) REQUIRE((r == limit || r == below));
+            if (s == 8) REQUIRE(r == limit - 8 * q);
+        }
+
+        // A two-axis near tie. For u = 2^-digits and a = b²/2 in {u, 2u},
+        // (1-a)² + (b(1-u))² = 1 + a(a-4u+2u²) < 1 in exact arithmetic.
+        const Real b = std::ldexp(Real(1), -((std::numeric_limits<Real>::digits - 1) / 2));
+        const Real a = b * b / 2;
+        const Real y = std::nextafter(b, Real(0));
+        const Real r = check_pair({limit * (1 - a), limit * y, 0}, {0, 0, 0}, limit);
+        REQUIRE((r == limit || r == below));
+    }
 }
 
 

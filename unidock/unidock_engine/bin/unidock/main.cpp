@@ -281,9 +281,7 @@ int main(int argc, char* argv[])
         run_screening(fix_mol, flex_mol_list, fns_flex, dp_out, dock_param, max_memory, vdw_radii, type_props, name_base, ff_data_list, sdf_data_list);
 
     } else if (task == "benchmark_one"){
-        spdlog::warn("benchmark task is not implemented");
-        spdlog::info("----------------------- RUN Benchmark on One-Crystal-Ligand Cases -----------------------");
-        spdlog::info("----------------------- Given poses are deemed as reference poses -----------------------");
+        throw std::invalid_argument("benchmark_one is not implemented");
 
     } else if (task == "mc"){
         set_randomize(dock_param, true);
