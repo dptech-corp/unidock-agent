@@ -265,7 +265,7 @@ void mc_single_pose_cpu(FlexPose* out_pose, const FlexTopo& flex_topo,
     }
     
     // Set thread-local deadline — checked inside line_search_cpu & bfgs_cpu
-    set_pose_deadline(POSE_TIMEOUT_SEC);
+    const ScopedPoseDeadline deadline(POSE_TIMEOUT_SEC);
 
     // Track best energy seen (matches CUDA best_e tracking)
     Real best_e = Real(1e9);

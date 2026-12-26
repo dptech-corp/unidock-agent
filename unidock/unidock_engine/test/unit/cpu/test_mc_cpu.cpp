@@ -256,9 +256,6 @@ TEST_CASE("mc_single_pose timeout prevents hang", "[mc][cpu]") {
     out_pose.dihedrals = nullptr;
     duplicate_pose_cpu(&out_pose, &f.pose, dof_x + f.topo.ntorsion, f.topo.natom);
 
-    // Set a very short deadline
-    set_pose_deadline(0.001);
-
     auto t0 = std::chrono::steady_clock::now();
 
     mc_single_pose_cpu(&out_pose, f.topo, f.fix_mol,
@@ -272,4 +269,21 @@ TEST_CASE("mc_single_pose timeout prevents hang", "[mc][cpu]") {
 
     REQUIRE(std::isfinite(out_pose.energy));
     REQUIRE(elapsed < 1.0);
+}
+
+TEST_CASE("MC restores its caller's deadline on worker reuse", "[mc][cpu][deadline]") {
+    MCTestFixture f{};
+    f.build(5, 0, 0, 0, 0, 0);
+    CPURandom rng(42);
+    MCThreadMemory mem;
+    // An expired outer deadline makes a leaked, fresh MC deadline observable
+    // immediately without a sleep or a timing threshold.
+    const ScopedPoseDeadline outer(-1);
+    for (int steps : {1, 0, 1}) {
+        REQUIRE(pose_deadline_exceeded());
+        mc_single_pose_cpu(&f.pose, f.topo, f.fix_mol, f.flex_param.param, f.fix_param,
+                           rng, steps, 1, false, 0, 1, mem);
+        REQUIRE(std::isfinite(f.pose.energy));
+        REQUIRE(pose_deadline_exceeded());
+    }
 }
