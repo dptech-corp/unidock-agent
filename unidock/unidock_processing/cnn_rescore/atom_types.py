@@ -20,6 +20,11 @@ AROMATIC_RESIDUE_ATOMS = (
 _PROP = re.compile(r"^>\s+<([^>]+)>\s*\n(.*)$", re.M)
 
 
+# A literal prefix skips the atom and bond blocks during the scoring pass. All tags
+# remain in the raw record, including those that the scorer never consults.
+_SCORE_PROP = re.compile(r"\n>\s+<(ud2_molecule_name|ud2_pose_index|vina_pose_score)>\s*\n(.*)")
+
+
 def fits_grid(xyz, types, half_edge=GRID_HALF_EDGE):
     """True when every heavy atom fits in the CNN cube centred on the heavy-atom centroid."""
     heavy = np.asarray([c for c, t in zip(xyz, types) if t >= 0], dtype=np.float64)
@@ -87,18 +92,19 @@ def _has_column(conn, table, column):
     return column in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
 
 
-def iter_records(sdf_path):
+def iter_records(sdf_path, *, scoring=False):
     """Yield (molecule name, properties dict, coordinates list, raw record text) per pose, in file order."""
     with open(sdf_path) as f:
         text = f.read()
     for block in text.split("$$$$\n"):
         if not block.strip():
             continue
-        lines = block.split("\n")
-        natom = int(lines[3][:3])
-        xyz = [(float(a[0:10]), float(a[10:20]), float(a[20:30])) for a in lines[4:4 + natom]]
-        props = dict(_PROP.findall(block))
-        yield props.get("ud2_molecule_name", lines[0]).strip(), props, xyz, block + "$$$$\n"
+        header = block.split("\n", 4)
+        natom = int(header[3][:3])
+        lines = header[4].split("\n", natom)
+        xyz = [(float(a[0:10]), float(a[10:20]), float(a[20:30])) for a in lines[:natom]]
+        props = dict((_SCORE_PROP if scoring else _PROP).findall(block))
+        yield props.get("ud2_molecule_name", header[0]).strip(), props, xyz, block + "$$$$\n"
 
 
 def add_properties(record, items):

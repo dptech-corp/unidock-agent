@@ -47,7 +47,7 @@ CHANNELS=(-c "$UD2_CHANNEL" -c conda-forge)
 if [ "$PROFILE" = rtx4090 ]; then
     CHANNELS=(-c conda-forge -c "$UD2_CHANNEL" -c anaconda --no-channel-priority)
     PKGS+=(cuda-version=12.8 'pytorch=2.9.1=gpu_cuda128*' 'libtorch=2.9.1=gpu_cuda128*'
-           '_openmp_mutex=5.1=1_gnu' 'molgrid=0.5.5=cuda*' openbabel=3.1)
+           '_openmp_mutex=5.1=1_gnu' 'molgrid=0.5.5=cuda*' openbabel=3.1 triton cuda-cudart-dev=12.8)
     ENGINE_FLAGS+=(-C cmake.define.USE_CUDA=ON -C cmake.define.CMAKE_CUDA_ARCHITECTURES=89
                    -C "cmake.define.CMAKE_CUDA_COMPILER=$NVCC" -C cmake.define.BUILD_TEST=OFF)
 elif [ "$PROFILE" = gpu ]; then
@@ -93,10 +93,10 @@ engine = packages / "unidock_engine/api/python/bin/ud2"
 (bin_dir / "ud2").symlink_to(os.path.relpath(engine, bin_dir))
 sys.path.insert(0, str(packages / "unidock_processing/cnn_rescore"))
 from rescore import Scorer
-scorer = Scorer("cuda:0", gridder="molgrid")
+scorer = Scorer("cuda:0")
 score = scorer.score([(2., 0., 0.)], [2], [([(0., 0., 0.)], [2])]).item()
 assert 0 <= score <= 1, score
-print("CUDA molgrid and five-model CNN smoke test passed")
+print(f"Five-model CNN smoke test passed (gridder={scorer.gridder_name}, backend={scorer.backend})")
 PY
     in_env ud2 --version
 else

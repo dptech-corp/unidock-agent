@@ -85,6 +85,10 @@ requirements:
         - cuda-version 12.8.*
         - pytorch ==2.9.1 gpu_cuda128*
         - libtorch ==2.9.1 gpu_cuda128*
+        # The selected CUDA PyTorch build pins its compatible Triton version.
+        - triton
+        # Triton compiles its driver wrapper against cuda.h on first use.
+        - cuda-cudart-dev 12.8.*
         # molgrid 0.5.5 links the Open Babel 3.1 library but declares only >=3.
         - molgrid ==0.5.5 cuda*
         - openbabel 3.1.*
@@ -100,7 +104,10 @@ tests:
       - if: backend == "cuda128"
         # The hosted build runner has no GPU. Check the library and grid shape on the host.
         then: >-
-          python -c "import torch, molgrid;
+          python -c "import sys, torch, molgrid, triton;
+          from pathlib import Path;
+          from unidock_processing.cnn_rescore.fused_inference import Fast;
+          assert (Path(sys.prefix) / 'targets/x86_64-linux/include/cuda.h').is_file();
           assert torch.version.cuda == '12.8';
           maker = molgrid.GridMaker(resolution=0.5, dimension=23.5);
           assert tuple(maker.grid_dimensions(28)) == (28, 48, 48, 48);
@@ -127,6 +134,8 @@ tests:
       files:
         - bin/ud2
         - bin/unidock2
+        - lib/python3.10/site-packages/unidock_processing/cnn_rescore/fused_inference.py
+        - lib/python3.10/site-packages/unidock_processing/cnn_rescore/pipeline.py
         - lib/python3.10/site-packages/unidock_processing/torsion_library/data/torsion_library.pkl
 
 about:

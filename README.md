@@ -41,8 +41,10 @@ Conda detects an NVIDIA driver supporting CUDA 12.8 or newer. If your Conda conf
 channel priority, append `--no-channel-priority` to the create command so it can select the matching
 PyTorch and libtorch builds from Anaconda. This option applies to that command only.
 
-GPU packages built from this checkout install CUDA molgrid 0.5.5 and Open Babel 3.1 automatically.
+GPU packages built from this checkout install Triton, CUDA molgrid 0.5.5 and Open Babel 3.1 automatically.
 Both `unidock-agent-gpu` and `ud2align-gpu` include them. Enable rescoring with `--cnn_rescore`.
+The scorer [selects molgrid and fused Triton inference](docs/cnn_rescore.md#automatic-inference-and-gridding)
+on supported GPUs and checks the first batch of each size against PyTorch.
 For older packages through `v0.0.1`, add `'molgrid=0.5.5=cuda*' 'openbabel=3.1'` to the GPU create command.
 To build from this checkout on a 4090, use the
 [RTX 4090 installer profile](#rtx-4090-installation-for-docking-with-cnn-rescoring).
@@ -179,8 +181,9 @@ bash scripts/build_molgrid.sh                        # about 3 minutes; download
 ```
 
 Use the source build on older drivers. The tested conda-forge build holds GPU machine code for sm_52 only,
-plus PTX that the driver must compile at run time; a driver older than CUDA 12.5/12.6 cannot, and `--cnn_rescore` then
-stops with `the provided PTX was compiled with an unsupported toolchain`. `scripts/build_molgrid.sh` builds the same
+plus PTX that the driver must compile at run time. On an older driver the startup probe can report
+`the provided PTX was compiled with an unsupported toolchain`. The auto gridder then uses PyTorch.
+`scripts/build_molgrid.sh` builds the same
 upstream source (with conda-forge's two patches, `scripts/molgrid/`) for sm_70, 75, 80, 86, 89 and 90
 (`MOLGRID_ARCHS`), so no particular driver version is needed. `MOLGRID_ZIP=<file>` uses a local copy of
 `v0.5.5.zip`. molgrid links the OpenBabel of the env (3.1: it does not load with 3.2); nothing of libmolgrid or

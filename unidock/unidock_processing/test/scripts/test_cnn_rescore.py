@@ -86,8 +86,6 @@ def test_fits_grid_extent_rule():
 
 
 def test_client_without_server_and_server_error_path():
-    import json
-    import socket
     import threading
     from unidock_processing.cnn_rescore.client import rescore_via_server
     from unidock_processing.cnn_rescore.rescore import serve
@@ -373,3 +371,69 @@ def test_molgrid_gridder_matches_torch():
     torch.cuda.synchronize()
     assert float(ours.abs().max()) > 0.5
     assert float((ours - theirs).abs().max()) < 1e-4
+
+
+def test_scoring_parser_keeps_original_sdf_and_ligand_identity(tmp_path):
+    src = tmp_path / "engine.sdf"
+    block = RECORD.format(k=11, score=-1.2).replace("lig\n", "title\n", 1)
+    block = block.replace("M  END\n", "M  END\n>  <annotation>\nfirst\nsecond\n\n")
+    src.write_text(block + RECORD.format(k=3, score=-7).replace(">  <ud2_molecule_name>\nlig\n\n", ""))
+    full = list(iter_records(src))
+    fast = list(iter_records(src, scoring=True))
+    assert len(full) == len(fast) == 2
+    for (name, props, xyz, record), (key, selected, coords, raw) in zip(full, fast):
+        assert name == key == "lig" and coords == xyz and raw == record
+        assert selected == {k: v for k, v in props.items() if k != "annotation"}
+    assert "first\nsecond" in fast[0][3]
+
+
+def test_batched_grid_check_matches_scalar_at_boundary(tmp_path, monkeypatch):
+    from unidock_processing.cnn_rescore import rescore
+
+    lig, rec = _minimal_dms_pair(tmp_path)
+    src = tmp_path / "batch.sdf"
+    records = [RECORD.format(k=i, score=-4).replace("    1.5000", f"{x:10.4f}")
+               for i, x in enumerate((24.5000, 24.5001, 24.4999, -22.5001, -22.5000))]
+    src.write_text("".join(records))
+    for types in ([2, 7], [-1, -1], [2, -1]):
+        monkeypatch.setattr(rescore, "ligand_types", lambda _: {"lig": types})
+        bad = [i for i, (_, _, xyz, _) in enumerate(iter_records(src)) if not fits_grid(xyz, types)]
+        if bad:
+            with pytest.raises(rescore._OutsideGrid) as exc:
+                rescore.prepare_request(src, lig, rec)
+            assert exc.value.outside_grid == {"lig": bad}
+        else:
+            assert len(rescore.prepare_request(src, lig, rec).pose_atoms) == len(records)
+
+
+def test_preparation_observes_replaced_receptor(tmp_path):
+    import sqlite3
+    from unidock_processing.cnn_rescore.rescore import prepare_request
+
+    lig, rec = _minimal_dms_pair(tmp_path)
+    src = tmp_path / "input.sdf"
+    src.write_text(RECORD.format(k=0, score=-1))
+    first = prepare_request(src, lig, rec)
+    with sqlite3.connect(rec) as conn:
+        conn.execute("UPDATE particle SET x=3 WHERE id=0")
+    conn.close()
+    second = prepare_request(src, lig, rec)
+    assert first.rec_xyz[0][0] == 0 and second.rec_xyz[0][0] == 3
+
+
+def test_dense_block_preserves_channel_and_batch_order():
+    import torch
+    from unidock_processing.cnn_rescore.models import DenseBlock
+
+    with torch.no_grad(), torch.random.fork_rng(devices=[]):
+        torch.manual_seed(19)
+        block = DenseBlock(4, level=0).eval()
+        x = torch.randn(3, 4, 6, 5, 4)
+        reference = x
+        previous = [x]
+        for layer in block.layers:
+            reference = layer(reference)
+            if isinstance(layer, torch.nn.Conv3d):
+                previous.append(torch.relu(reference))
+                reference = torch.cat(previous, 1)
+        assert torch.equal(block(x), reference)

@@ -26,13 +26,14 @@ class DenseBlock(nn.Module):
             feats += num_dense_filters
 
     def forward(self, x):
-        previous = [x]
+        # Concatenate contiguous channel slabs as matrices. This keeps PyTorch's
+        # batched CUDA copy path available for the otherwise five-dimensional cat.
+        previous = [x.flatten(1)]
         for layer in self.layers:
             x = layer(x)
             if isinstance(layer, nn.Conv3d):
-                x = F.relu(x)
-                previous.append(x)
-                x = torch.cat(previous, 1)
+                previous.append(F.relu(x).flatten(1))
+                x = torch.cat(previous, 1).view(x.size(0), -1, *x.shape[2:])
         return x
 
 

@@ -1,4 +1,4 @@
-"""Atom-density grids for the gnina pose networks, in torch only (reproduces libmolgrid's GridMaker to float precision).
+"""Atom-density grids for the gnina pose networks, using molgrid or PyTorch.
 
 Grid: 48 points per axis at 0.5 A, points at centre + (i - 23.5) * 0.5, centre = the ligand's heavy-atom centroid.
 Each atom paints exp(-2 u^2) for u = d / r < 1, (4 u^2 - 12 u + 9) / e^2 for 1 <= u < 1.5, 0 beyond, summed per channel.
@@ -163,12 +163,17 @@ class MolgridGridder:
         coords, types, radii = (torch.empty((b, n, 3), dtype=torch.float32, device=self.device),
                                 torch.empty((b, n), dtype=torch.float32, device=self.device),
                                 torch.empty((b, n), dtype=torch.float32, device=self.device))
-        coords[:, :nr] = torch.as_tensor(rx[close], device=self.device)
-        types[:, :nr] = torch.as_tensor(rec_ch[close].astype(np.float32), device=self.device)
-        radii[:, :nr] = torch.as_tensor(rec_r[close], device=self.device)
-        coords[:, nr:] = torch.as_tensor(lig_xyz, device=self.device)
-        types[:, nr:] = torch.as_tensor(lig_ch, device=self.device)
-        radii[:, nr:] = torch.as_tensor(lig_r, device=self.device)
+        # Queue these small uploads on the same stream as the broadcasts.
+        # None of the source arrays is mutated after submission.
+        def upload(array):
+            return torch.from_numpy(array).to(self.device, non_blocking=True)
+
+        coords[:, :nr] = upload(rx[close])
+        types[:, :nr] = upload(rec_ch[close].astype(np.float32))
+        radii[:, :nr] = upload(rec_r[close])
+        coords[:, nr:] = upload(lig_xyz)
+        types[:, nr:] = upload(lig_ch)
+        radii[:, nr:] = upload(lig_r)
         # not zeros: this forward overload memsets the grid it is given before launching (grid_maker.cu:279)
         out = torch.empty((b, CHANNELS, POINTS, POINTS, POINTS), dtype=torch.float32, device=self.device)
         for k in range(b):
@@ -183,7 +188,7 @@ class MolgridGridder:
 def make_gridder(device, choice="auto"):
     """The gridding callable (rec_xyz, rec_types, poses) -> (B, 28, 48, 48, 48) and its name.
 
-    choice: "auto" takes libmolgrid when it imports on a CUDA device and the torch gridder otherwise; "torch" and
+    choice: "auto" takes libmolgrid when its CUDA kernel works and the torch gridder otherwise; "torch" and
     "molgrid" force one, the latter raising when molgrid is unavailable.
     """
     if choice not in ("auto", "torch", "molgrid"):
@@ -191,7 +196,17 @@ def make_gridder(device, choice="auto"):
     if choice == "torch" or (choice == "auto" and device.type != "cuda"):
         return (lambda rec_xyz, rec_types, poses: make_grids(rec_xyz, rec_types, poses, device)), "torch"
     try:
-        return MolgridGridder(device), "molgrid"
+        gridder = MolgridGridder(device)
+        if choice == "auto":
+            # A binary can import successfully but contain PTX the driver cannot run.
+            with torch.cuda.device(device):
+                probe = gridder([(2., 0., 0.)], [2], [([(0., 0., 0.)], [2])])
+                peak = probe.amax().item()
+                if not math.isfinite(peak) or peak <= 0:
+                    raise RuntimeError("molgrid returned an invalid test grid")
+        return gridder, "molgrid"
+    except (MemoryError, torch.cuda.OutOfMemoryError):
+        raise
     except Exception as exc:                                                    # noqa: BLE001 - any import/CUDA failure
         if choice == "molgrid":
             raise

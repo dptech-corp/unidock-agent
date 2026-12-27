@@ -2,8 +2,22 @@
 
 For prebuilt CPU and CUDA 12.8 packages, see the [Conda release commands](../README.md#conda-release-linux-x86-64).
 The CUDA release also targets sm_75 and sm_120 (RTX 50 series). The GPU Conda recipe in
-this checkout installs CUDA molgrid 0.5.5 and Open Babel 3.1 for both GPU selectors.
-CPU packages use the torch gridder.
+this checkout installs Triton, CUDA molgrid 0.5.5 and Open Babel 3.1 for both GPU selectors.
+The CUDA PyTorch build selects a compatible Triton version. The recipe includes
+`cuda-cudart-dev` for the CUDA headers that Triton uses when compiling kernels.
+The RTX 4090 installer uses the same dependency selection. A working C compiler
+such as GCC must be on `PATH` for the initial compilation. CPU packages use
+PyTorch alone for scoring.
+
+To check a GPU environment, run the following command in the scorer's interpreter.
+
+```sh
+python -c 'import torch, triton, molgrid; print(torch.__version__, torch.version.cuda, triton.__version__)'
+```
+
+The [automatic scorer](cnn_rescore.md#automatic-inference-and-gridding) checks the
+GPU kernels at startup. If the compiler cache is read-only, set
+`TRITON_CACHE_DIR` to a writable directory before starting the scorer.
 
 This guide builds unidock-agent from source in a conda environment and checks the result. The short
 version is README "Installation" (steps 1–4) or `scripts/install.sh`; this page adds the choices behind each step, the
@@ -127,8 +141,8 @@ bash scripts/build_molgrid.sh                       # downloads the 36 MB source
 ```
 
 - The tested conda-forge build holds GPU machine code for sm_52 only plus PTX
-  (ISA 8.5). On a driver older than CUDA 12.5/12.6 the PTX cannot be compiled, and `--cnn_rescore` stops with
-  `the provided PTX was compiled with an unsupported toolchain`. `scripts/build_molgrid.sh` builds the same upstream
+  (ISA 8.5). Older drivers can report `the provided PTX was compiled with an unsupported toolchain`.
+  Auto mode then uses PyTorch for gridding. `scripts/build_molgrid.sh` builds the same upstream
   source (v0.5.5, with conda-forge's two patches in `scripts/molgrid/`) with machine code for every card in
   `MOLGRID_ARCHS`, so the driver version does not matter.
 - `MOLGRID_ARCHS` (default `70-real;75-real;80-real;86-real;89-real;90`), `MOLGRID_ZIP=<file>` (a local copy of

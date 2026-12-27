@@ -14,10 +14,10 @@ used only by a `rescore.py` that you start yourself with `--device cpu`, either 
 (below), which docking runs then use. `torch` comes with `unidock-agent` (the conda package depends
 on `pytorch` in every build; the CPU package pins the CPU build).
 
-The GPU Conda recipe installs CUDA molgrid 0.5.5 and Open Babel 3.1 automatically.
+The GPU Conda recipe installs Triton, CUDA molgrid 0.5.5 and Open Babel 3.1 automatically.
 Open Babel supplies a shared library required by molgrid. Atom types still come from the DMS tables.
-On CUDA, the default `auto` setting selects molgrid when it imports and falls back to torch if the
-import fails. CPU scoring uses the torch gridder.
+On CUDA, the default `auto` gridder tests one small molgrid input at startup and uses
+PyTorch if molgrid is missing or the probe fails. CPU scoring uses PyTorch.
 
 An older driver can load molgrid but fail when the first kernel runs. For an unsupported PTX error,
 set `UD2_CNN_GRIDDER=torch` before starting the scorer or follow the
@@ -36,6 +36,45 @@ Two ways to run it:
 
 Precision: fp16 autocast by default. `--precision fp32` on the server, or `UD2_CNN_PRECISION=fp32` for the per-run process, restores the
 reference numbers.
+
+### Automatic inference and gridding
+
+The default `--backend auto` tries fused Triton inference for the five bundled
+networks on Linux with NVIDIA compute capability 8.0 or newer, cuDNN and FP16.
+It uses PyTorch for CPU, FP32, custom weight directories and older GPUs.
+Start the resident scorer from the repository root and check the startup log
+for the selected gridder and backend.
+
+```bash
+python unidock/unidock_processing/cnn_rescore/rescore.py --serve
+```
+
+| Component | CLI | Environment | Python argument | Choices |
+|---|---|---|---|---|
+| Inference | `--backend` | `UD2_CNN_BACKEND` | `Scorer(backend=...)` | `auto`, `torch`, `triton` |
+| Density grids | `--gridder` | `UD2_CNN_GRIDDER` | `Scorer(gridder=...)` | `auto`, `torch`, `molgrid` |
+
+The environment sets CLI defaults, including for per-run processes. Restart
+an existing server to change either option. Explicit choices require that
+implementation to work. For example, `--backend torch --gridder molgrid` keeps
+the same gridder when comparing against fused inference.
+
+In auto mode, the scorer compares all five networks' logits with PyTorch at
+startup and on the first real batch of each size, using the same density tensor.
+If Triton cannot load or compile, or the check differs, the scorer logs a
+warning and uses PyTorch for the rest of the process. Batches larger than 693
+poses use PyTorch directly to avoid 32-bit indexing overflow. CUDA memory
+errors propagate. Leave the batch at 64 for screening. The first use compiles
+kernels, so reuse a server for repeated jobs. For a small one-off run,
+`--backend torch` avoids compilation.
+
+This path shares input pooling across the five networks and fuses operations
+around cuDNN convolutions. It uses cached weights for inference, so leave the
+loaded networks in evaluation mode and restart after a weight change.
+Ranking and SDF fields are unchanged. Grid generation can shift close scores.
+Keep the same gridder, checkpoints, precision and batch sizes when comparing
+inference backends. The first-batch check cannot guarantee identical rounding
+on every input and CUDA library version.
 
 ### Repeated batches on multiple GPUs
 
@@ -79,6 +118,50 @@ Each job publishes its output atomically after verifying one raw-CNN winner per 
 A missing winner, insufficient replacements or a lost server stops the job and leaves
 its previous output intact. Other jobs already in progress may finish independently.
 The regular `unidock2 docking` command retains its existing failure behavior.
+
+### Rescore existing pose pools across different receptors
+
+For a redocking dataset with many small SDFs and prepared DMS files, use
+`run_many` from a Python script. CPU workers prepare independent requests while a
+single scorer in the parent process evaluates them in input order. This only
+rescores existing poses. To dock and rank screening batches, use `screen_batches` above.
+
+Prepare a CSV with one row per request and columns `sdf`, `ligand_dms`,
+`receptor_dms` and `out`. Supply the complete pre-CNN pose pool as `sdf` and
+the matching enriched DMS files. Use a distinct output path for each row and
+keep the inputs independent of all outputs.
+
+```python
+import csv
+
+from unidock_processing.cnn_rescore.pipeline import Request, run_many
+from unidock_processing.cnn_rescore.rescore import Scorer
+
+
+def main():
+    scorer = Scorer(device="cuda:0")
+    with open("requests.csv", newline="") as manifest:
+        jobs = (Request(row["sdf"], row["ligand_dms"], row["receptor_dms"], row["out"])
+                for row in csv.DictReader(manifest))
+        for job, stats in run_many(jobs, scorer, workers=5, prefetch=10, keep=1):
+            print(job.out_path, stats["n_written"])
+
+
+if __name__ == "__main__":
+    main()
+```
+
+`prefetch` bounds the number of requests in flight, including the current
+request. Each holds its input records and typed atoms in host memory. Reduce
+it for large SDFs. The GPU batch size is still 64 poses by default. Requests
+never share inference batches. Set `keep=None` to write all ranked poses.
+
+By default the first error stops iteration. With `report_outside_grid=True`,
+an out-of-grid raw request instead yields a metrics dictionary containing
+only `outside_grid`, mapping ligand names to rejected pose indices. Check for
+that key before reading `n_written`. That request leaves its output untouched
+and later requests continue. Other failures still raise. The iterator does
+not run docking retries.
 
 ## What it does
 
@@ -133,4 +216,4 @@ Raw mode raises an error if a ligand cannot be CNN-scored. With `cnn_rescore: fa
   the engine order and gets no CNN tags; a warning names it.
 - Failure of the stage (missing torch, no enriched DMS, `molgrid` failing at run time, or `molgrid` missing under
   `UD2_CNN_GRIDDER=molgrid`): the engine SDF is left as written and the error is raised. Under the default `auto` gridder
-  a `molgrid` that does not import falls back to the torch gridder with a warning.
+  a missing or incompatible molgrid falls back to the torch gridder during startup.
