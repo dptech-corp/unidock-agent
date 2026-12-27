@@ -255,17 +255,16 @@ __device__ __forceinline__ void curl_warp(Real& e, Real& f, Real v){
  * Direction 1: ligand donor (i1, with bonded H from h_topo) -> receptor acceptor.
  * Direction 2: receptor donor (bonded H coords from rh) -> ligand acceptor (i1).
  * For DA-DA pairs the direction with the larger angular weight wins.
- * On return e_pair / f_div_r carry (w-1)*E_hb and the angular gradient terms have been
- * added: the ligand donor/acceptor contribution into (fx, fy, fz), the ligand H
- * contribution (direction 1 only) into aux_f via atomicAdd_block (the H belongs to a
- * lane other than this one).
+ * Accumulate the capped angular gradient here, including contributions to a
+ * ligand H or cone antecedent on another lane via aux_f. Leave the adjusted
+ * e_pair and radial f_div_r uncapped for the caller's curl_warp.
  */
 __device__ __forceinline__ void hbond_angular_pair_warp(
         int i1, Real lx, Real ly, Real lz, bool lig_is_donor, bool lig_is_acceptor,
         int i2, Real rx, Real ry, Real rz, int t1, int t2, Real d,
         const FlexPose* pose, const Real* fix_coords,
         const BondedHTopo& h_topo, const RecDonorHTopo& rh, const AtomTypeProps& atp,
-        Real& e_pair, Real& f_div_r, Real& fx, Real& fy, Real& fz, Real* aux_f){
+        Real v_cap, Real& e_pair, Real& f_div_r, Real& fx, Real& fy, Real& fz, Real* aux_f){
     Real f_hb = 0;
     Real e_hb = Score.weight_hbond_val() * Score.vina_hbond(d, &f_hb);
     f_hb *= Score.weight_hbond_val();
@@ -343,7 +342,9 @@ __device__ __forceinline__ void hbond_angular_pair_warp(
     f_div_r += (best_w - Real(1)) * f_hb;
 
     if (best_mode == 0 || fabsf(best_dw) <= Real(1e-12)) return;
-    const Real scale = e_hb * best_dw;
+    // Differentiate the same capped total pair energy as the radial term.
+    const Real factor = e_pair > 0 ? v_cap / (v_cap + e_pair) : Real(1);
+    const Real scale = (factor * factor) * (e_hb * best_dw);
 
     if (best_mode == 1){
         // Gradient on ligand D (this lane's atom) and ligand H (another lane's atom)
@@ -499,7 +500,7 @@ __device__ __forceinline__ Real cal_e_f_warp(const Tile& tile,
         if ((lig_is_donor || lig_is_acceptor) && d < Vina::hbond_high_val() && xs_h_bond_possible(t1, rec.type, atp)){
             hbond_angular_pair_warp(i1, lx, ly, lz, lig_is_donor, lig_is_acceptor,
                                     rec.index, rec.x, rec.y, rec.z, t1, rec.type, d, pose, fix_mol.coords, h_topo, rh, atp,
-                                    e_pair, f_div_r, fx, fy, fz, s_force);
+                                    v_cap, e_pair, f_div_r, fx, fy, fz, s_force);
         }
         curl_warp(e_pair, f_div_r, v_cap);
         energy += e_pair;
@@ -649,7 +650,7 @@ __device__ __forceinline__ Real cal_e_f_warp(const Tile& tile,
                                 if (lig_is_donor || lig_is_acceptor){
                                     hbond_angular_pair_warp(i1, lx, ly, lz, lig_is_donor, lig_is_acceptor,
                                                             rec.index, rec.x, rec.y, rec.z, t1, t2, d, pose, fix_mol.coords, h_topo, rh, atp,
-                                                            e_pair, f_div_r, hx, hy, hz, s_force);
+                                                            v_cap, e_pair, f_div_r, hx, hy, hz, s_force);
                                 }
                                 curl_warp(e_pair, f_div_r, v_cap);
                                 // minus what the map holds for it
@@ -685,7 +686,7 @@ __device__ __forceinline__ Real cal_e_f_warp(const Tile& tile,
                                 if (lig_is_donor || lig_is_acceptor){
                                     hbond_angular_pair_warp(i1, lx, ly, lz, lig_is_donor, lig_is_acceptor,
                                                             rec.index, rec.x, rec.y, rec.z, t1, t2, d, pose, fix_mol.coords, h_topo, rh, atp,
-                                                            e_pair, f_div_r, hx, hy, hz, s_force);
+                                                            v_cap, e_pair, f_div_r, hx, hy, hz, s_force);
                                 }
                                 curl_warp(e_pair, f_div_r, v_cap);
                                 // minus what the map holds for it
@@ -872,7 +873,7 @@ __device__ __forceinline__ Real cal_e_f_warp(const Tile& tile,
                 if (lig_hb_atom && xs_h_bond_possible(t1, t2, atp)){
                     hbond_angular_pair_warp(i1, lx, ly, lz, lig_is_donor, lig_is_acceptor,
                                             i2, rx, ry, rz, t1, t2, d, pose, fix_mol.coords, h_topo, rh, atp,
-                                            e_pair, f_div_r, fx, fy, fz, aux_f);
+                                            v_cap, e_pair, f_div_r, fx, fy, fz, aux_f);
                 }
                 curl_warp(e_pair, f_div_r, v_cap);
                 energy += e_pair;

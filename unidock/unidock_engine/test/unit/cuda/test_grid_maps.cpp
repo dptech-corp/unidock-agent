@@ -299,6 +299,63 @@ TEST_CASE("grid maps: interpolant gradient vs central finite differences", "[gri
 }
 
 
+TEST_CASE("CUDA angular H-bond gradient follows the pair energy cap", "[grid_maps][hbond][angular_cap]"){
+    AtomTypeProps atp{};
+    init_default_atom_type_props(atp);
+    DockParam dp{};
+    dp.angular_hbond = true;
+    dp.use_grid = true;
+    dp.box.x_lo = dp.box.y_lo = dp.box.z_lo = -6;
+    dp.box.x_hi = dp.box.y_hi = dp.box.z_hi = 6;
+    init_constants_cpu(dp, atp);
+    init_constants(dp, atp);
+
+    // Rotate N-H about N. Only the angle changes, so the derivative isolates
+    // the angular term even when the grid interpolates the radial energy.
+    RigidToy lig({VN_TYPE_N_D, VN_TYPE_H}, {0, 0, 0, 1, 0, 0});
+    lig.pose.center[0] = 0;
+    for (Real t : {Real(1), Real(2.5)}){
+        UDFixMol rec{};
+        rec.natom = 1;
+        rec.coords = {1 + Real(0.6)*t, Real(0.8)*t, 0};
+        rec.vina_types = {VN_TYPE_O_A};
+        FixMol fix{};
+        fix.natom = rec.natom;
+        fix.coords = rec.coords.data();
+        FixParamVina fp{};
+        fp.atom_types = rec.vina_types.data();
+        upload_receptor_grid(fix.coords, fp.atom_types, fix.natom, atp);
+        struct Cleanup {
+            ~Cleanup(){ free_receptor_maps(); free_receptor_grid(); }
+        } cleanup;
+        std::string summary;
+        REQUIRE(build_receptor_maps(rec, atp, {}, dp, {VN_TYPE_N_D}, 1, summary));
+
+        for (bool grid : {false, true}) for (bool authentic : {false, true}){
+            if (grid && authentic) continue;  // refinement is analytic
+            CAPTURE(t, grid, authentic);
+            auto evaluate = [&](Real angle){
+                lig.coords[3] = std::cos(angle);
+                lig.coords[4] = std::sin(angle);
+                FlexPoseGradient g{};
+                Real energy = 0, unused = 0;
+                g.dihedrals_g = &unused;
+                cal_e_grad_one_gpu_cap(fix, fp, lig.param, lig.pose, lig.topo, &g, &energy, grid, authentic);
+                return std::array<Real, 2>{energy, g.orientation_g[2]};
+            };
+            const Real h = Real(0.003);
+            const Real plus = evaluate(h)[0];
+            const Real minus = evaluate(-h)[0];
+            const auto [energy, gradient] = evaluate(0);
+            const Real fd = (plus - minus) / (2*h);
+            REQUIRE((t == 1 ? energy > 0 : energy < 0));
+            REQUIRE(std::abs(fd) > Real(0.1));
+            CHECK_THAT(gradient, Catch::Matchers::WithinAbs(fd, 1e-3));
+        }
+    }
+}
+
+
 TEST_CASE("grid maps: GRID vs analytic evaluation of the crystal pose; exact on map points", "[grid_maps]"){
     Tyk2Maps F;
     REQUIRE(F.built);

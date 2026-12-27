@@ -31,9 +31,8 @@ DMS receptor (bond + particle tables) --> RecDonorHTopo   (donor -> H coords, an
 ligand topology (bonds < 1.3 A)       --> BondedHTopo     (heavy atom -> H indices)
 ```
 
-Both are uploaded to the device: `common.cu` copies `USE_ANGULAR_HBOND` to a device constant
-and `vina.cu` uploads the receptor donor-H side table, so the GPU kernel evaluates the same
-weight and the same gradients as the CPU.
+Both topologies are uploaded to the device. The CPU and GPU use the same angular weight
+and apply the chain rule with the cap for the current optimization stage.
 
 ## C++ Engine
 
@@ -119,8 +118,22 @@ each ligand-receptor pair whose Vina types can hydrogen bond:
 4. `best_w = max(w1, w2)` — for donor-acceptor pairs on both sides the better geometry wins
 5. Adjust: `e_pair += (best_w - 1) * e_hb`. Since `e_hb <= 0`, w = 0 removes the credit entirely
    and w = 1 leaves it untouched; the base term was already added, so this is not a second term
-6. Accumulate the angular gradient on the movable atoms (H and D for direction 1, A for
-   direction 2). Ligand hydrogens are therefore not skipped in force accumulation
+6. During optimization, apply the energy cap to the adjusted pair energy. Accumulate the
+   angular gradient on the ligand donor and its explicit H or cone antecedent for direction 1,
+   or on the ligand acceptor for direction 2.
+
+### Capped pair gradients
+
+Let `U` be the total pair energy after step 5, before capping. Even a favorable hydrogen
+bond can occur in a repulsive pair. For `U > 0`, the optimizer uses `C(U) = v U / (v + U)`.
+The chain rule multiplies **both** the radial and angular derivatives by
+`C'(U) = (v / (v + U))²` exactly once. For `U ≤ 0`, the multiplier is one.
+
+CPU optimization uses `v = 10`. The CUDA defaults are `v = 10` during search and
+`v = 1000` during analytic refinement.
+The grid path applies this rule to each analytic hydrogen-bond pair before subtracting
+the corresponding capped non-hydrogen-bond contribution already represented on the map.
+The final CPU pose score uses the angular weight without this optimization cap.
 
 ### Configuration
 
@@ -172,10 +185,11 @@ sampling, so poses are steered toward good H-bond geometry rather than corrected
 - **Device uploads**: `cuda/common.cu` copies `USE_ANGULAR_HBOND` to a device constant;
   `cuda/vina.cu` uploads the receptor donor-H side table; `cuda/task.cu` carries the per-ligand
   bonded-H topology
-- **Tests**: `test/unit/cuda/test_score_gpu_vs_cpu.cpp` checks GPU against CPU for both
-  directions with the term on and off, and requires a bent geometry to score worse;
-  `test/unit/cpu/test_angular_hbond.cpp` adds finite-difference gradient checks for both
-  directions and for cone hydrogens
+- **Tests** in `test/unit/cuda/test_score_gpu_vs_cpu.cpp` compare both directions with
+  angular scoring enabled and disabled. The `[angular_cap]` case in `test/unit/cuda/test_grid_maps.cpp`
+  checks the rotational derivative against finite differences at fixed heavy-atom distance
+  for repulsive and attractive contacts in grid search, analytic search and analytic refinement.
+  `test/unit/cpu/test_angular_hbond.cpp` checks both directions and cone hydrogens on CPU.
 
 ## Python (ud2align)
 
