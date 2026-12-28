@@ -62,6 +62,7 @@ void randomize_pose_cpu(FlexPose* out_pose, const FlexPose* pose_old,
     std::vector<Real> dihedrals_g(flex_topo.ntorsion);
     FlexPoseGradient aux_g;
     aux_g.dihedrals_g = dihedrals_g.data();
+    Real new_center[3]{};
     
     if (c.FLAG_CONSTRAINT_DOCK) {
         // Center and orientation are fixed
@@ -73,9 +74,8 @@ void randomize_pose_cpu(FlexPose* out_pose, const FlexPose* pose_old,
         aux_g.orientation_g[2] = 0;
     } else {
         // Random center within box
-        Real new_center[3];
         if (c.USE_INNER_BOX) {
-            // Inner box: every chain starts with its reference point inside it
+            // Save the heavy-atom target until after torsions and rotation.
             new_center[0] = rng.rand_real_within(c.INNER_X_LO, c.INNER_X_HI);
             new_center[1] = rng.rand_real_within(c.INNER_Y_LO, c.INNER_Y_HI);
             new_center[2] = rng.rand_real_within(c.INNER_Z_LO, c.INNER_Z_HI);
@@ -130,6 +130,27 @@ void randomize_pose_cpu(FlexPose* out_pose, const FlexPose* pose_old,
     
     // Apply the randomization
     apply_grad_update_pose_cpu(out_pose, &aux_g, flex_topo, 1.0);
+    if (!c.USE_INNER_BOX || c.FLAG_CONSTRAINT_DOCK) return;
+
+    // The rotation pivot includes hydrogens. Translate it with the atoms
+    // so the heavy-atom centroid lands on the originally sampled target.
+    new_center[0] = center_sampling::inner_target(new_center[0], c.INNER_X_LO, c.INNER_X_HI);
+    new_center[1] = center_sampling::inner_target(new_center[1], c.INNER_Y_LO, c.INNER_Y_HI);
+    new_center[2] = center_sampling::inner_target(new_center[2], c.INNER_Z_LO, c.INNER_Z_HI);
+    Real shift[3]{};
+    int heavy = 0;
+    for (int i = 0; i < flex_topo.natom; ++i) {
+        if (c.atp.is_hydrogen[flex_topo.vn_types[i]]) continue;
+        for (int k = 0; k < 3; ++k) shift[k] += new_center[k] - out_pose->coords[3*i+k];
+        ++heavy;
+    }
+    if (!heavy) return;
+    for (int k = 0; k < 3; ++k) {
+        shift[k] /= heavy;
+        out_pose->center[k] += shift[k];
+    }
+    for (int i = 0; i < flex_topo.natom; ++i)
+        for (int k = 0; k < 3; ++k) out_pose->coords[3*i+k] += shift[k];
 }
 
 

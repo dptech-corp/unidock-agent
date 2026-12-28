@@ -98,8 +98,10 @@ the random translations, torsions and subsequent Monte Carlo moves.
 
 - `center_x/y/z` must be finite. Each `size_x/y/z` must give a finite, positive width at that center.
 - `inner_box` is a finite, nonnegative edge length in Å. Zero disables it by default.
-  A positive value limits the ligand's heavy-atom centroid to the inner box, clipped to the docking box.
-  The benchmark protocol uses 10 Å.
+  A positive value defines a box for the ligand's heavy-atom centroid, clipped to the docking box.
+  For randomized free docking, CPU and CUDA translate each ligand to its sampled centroid
+  after torsion and rotation updates. The search penalizes excursions outside this box.
+  Filtering keeps only poses inside it if any qualify. The benchmark protocol uses 10 Å.
 - Without an inner box, randomized starts leave a margin of one ligand radius of gyration
   on each side. If that leaves no space along an axis, the start uses the midpoint
   on that axis. The usual wall penalty still applies.

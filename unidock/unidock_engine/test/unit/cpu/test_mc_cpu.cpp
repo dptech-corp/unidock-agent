@@ -294,6 +294,80 @@ TEST_CASE("CPU randomization preserves other axes and the generator offset", "[m
     REQUIRE(rng.uniform() == ref.uniform());
 }
 
+TEST_CASE("Inner targets leave clearance at the box faces", "[mc][cpu][initial_pose]") {
+    using center_sampling::inner_target;
+    REQUIRE(inner_target(-5, -5, 5) > -5);
+    REQUIRE(inner_target(5, -5, 5) < 5);
+    REQUIRE(inner_target(2, -5, 5) == 2);
+    const Real narrow = std::nextafter(Real(1), Real(2));
+    REQUIRE(inner_target(1, 1, narrow) >= 1);
+    REQUIRE(inner_target(narrow, 1, narrow) <= narrow);
+}
+
+TEST_CASE("CPU inner-box starts place the heavy centroid and preserve the pivot", "[mc][cpu][initial_pose]") {
+    const int rotors = GENERATE(0, 1);
+    const bool constrained = GENERATE(false, true);
+    CAPTURE(rotors, constrained);
+    // Rotating the terminal O-H around atoms 1–2 shifts both centroids by different amounts.
+    Real coords[] = {0, 1, 0,  0, 0, 0,  1.5, 0, 0,  1.5, 1, 0,  1.5, 2, 0};
+    Real dst[15]{}, angle = 0, result = 0, range[] = {0.7, 1.1};
+    int types[] = {VN_TYPE_C_H, VN_TYPE_C_H, VN_TYPE_C_P, VN_TYPE_O_D, VN_TYPE_H};
+    int axis[] = {1, 2}, indices[] = {0, 1}, mobile[] = {3, 4};
+    FlexTopo topo{};
+    topo.natom = 5;
+    topo.ntorsion = rotors;
+    topo.vn_types = types;
+    topo.axis_atoms = axis;
+    topo.range_inds = indices;
+    topo.range_list = range;
+    topo.rotated_inds = indices;
+    topo.rotated_atoms = mobile;
+    FlexPose input{}, output{};
+    input.coords = coords;
+    input.dihedrals = &angle;
+    update_pose_center_cpu(&input, topo.natom);
+    output.coords = dst;
+    output.dihedrals = &result;
+
+    auto& c = g_cpu_constants;
+    const auto saved = c;
+    init_default_atom_type_props(c.atp);
+    set_large_box();
+    c.FLAG_CONSTRAINT_DOCK = constrained;
+    c.USE_INNER_BOX = true;
+    c.INNER_X_LO = 4;  c.INNER_X_HI = 6;
+    c.INNER_Y_LO = -3; c.INNER_Y_HI = -1;
+    c.INNER_Z_LO = 1;  c.INNER_Z_HI = 3;
+    CPURandom rng(17), ref(17);
+    randomize_pose_cpu(&output, &input, topo, rng, 3, 8);
+    c.atp = saved.atp;
+    c.FLAG_CONSTRAINT_DOCK = saved.FLAG_CONSTRAINT_DOCK;
+    c.USE_INNER_BOX = saved.USE_INNER_BOX;
+    c.BOX_X_LO = saved.BOX_X_LO; c.BOX_X_HI = saved.BOX_X_HI;
+    c.BOX_Y_LO = saved.BOX_Y_LO; c.BOX_Y_HI = saved.BOX_Y_HI;
+    c.BOX_Z_LO = saved.BOX_Z_LO; c.BOX_Z_HI = saved.BOX_Z_HI;
+    c.INNER_X_LO = saved.INNER_X_LO; c.INNER_X_HI = saved.INNER_X_HI;
+    c.INNER_Y_LO = saved.INNER_Y_LO; c.INNER_Y_HI = saved.INNER_Y_HI;
+    c.INNER_Z_LO = saved.INNER_Z_LO; c.INNER_Z_HI = saved.INNER_Z_HI;
+
+    if (constrained) {
+        for (int i = 0; i < 9; ++i) REQUIRE(dst[i] == coords[i]);
+    } else {
+        const Real target[] = {ref.rand_real_within(4, 6), ref.rand_real_within(-3, -1),
+                               ref.rand_real_within(1, 3)};
+        for (int k = 0; k < 3; ++k) {
+            const Real heavy = dst[k] + dst[3+k] + dst[6+k] + dst[9+k];
+            REQUIRE_THAT(heavy / 4, Catch::Matchers::WithinAbs(target[k], 1e-4));
+            REQUIRE_THAT(output.center[k], Catch::Matchers::WithinAbs((heavy + dst[12+k]) / 5, 1e-4));
+        }
+    }
+    if (rotors) {
+        (void)ref.randint(0, 0);
+        REQUIRE_THAT(result, Catch::Matchers::WithinAbs(ref.rand_real_within(range[0], range[1]), 1e-5));
+    }
+    REQUIRE(rng.uniform() == ref.uniform());
+}
+
 // ===================== TEST 2: deterministic with same seed =====================
 
 TEST_CASE("mc_single_pose deterministic with same seed", "[mc][cpu]") {

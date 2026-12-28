@@ -8,11 +8,15 @@
 //
 
 #include <catch2/catch_amalgamated.hpp>
+#include <algorithm>
 #include <cmath>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
 #include "optimize/bfgs.h"
+#include "search/mc.h"
 #include "cuda/common.cuh"
 #include "cpu/common_cpu.h"
 #include "cpu/score_cpu.h"
@@ -214,6 +218,74 @@ static void fd_check_gpu_center(const FixMol& fix, const FixParamVina& fp, ToyLi
     }
 }
 
+
+void initial_center_words_gpu(uint4* out, int count, int seed);
+
+TEST_CASE("CUDA randomized starts place the heavy centroid at the sampled target", "[test_cuda][initial_pose]"){
+    // A mobile branch carries a terminal hydrogen. A torsion changes the pivot,
+    // and rotation about that all-atom pivot moves the heavy-atom centroid.
+    constexpr int n = 16, seed = 9876, atoms = 5;
+    struct Batch {
+        int types[atoms] = {VN_TYPE_C_H, VN_TYPE_C_H, VN_TYPE_C_H, VN_TYPE_C_H, VN_TYPE_H};
+        int axis[2] = {1, 2}, ranges[2] = {0, 1}, rotated[2] = {0, 1}, mobile[2] = {3, 4};
+        Real limits[2] = {-PI, PI};
+        FlexTopo topo{atoms, 1, types, axis, ranges, limits, rotated, mobile};
+        FixMol fix{};
+        FixParamVina fp{};
+        FlexParamVina param{};
+        int intra_start[atoms + 1]{};
+        FlexPose poses[n], aux[n * STRIDE_POSE];
+        FlexForce forces[n];
+        FlexPoseHessian hess[n];
+        Real coords[n][3 * atoms], angles[n], scratch[n][3 * atoms], temp_angles[n], f[n][3 * atoms];
+        Real state[n][(dof_x + 1) * (dof_x + 2) / 2 + STRIDE_G * (dof_g + 1)];
+        uint4 words[n];
+    };
+    void* memory = nullptr;
+    REQUIRE(cudaMallocManaged(&memory, sizeof(Batch)) == cudaSuccess);
+    std::unique_ptr<Batch, decltype(&cudaFree)> b(new (memory) Batch{}, &cudaFree);
+    b->param.atom_types = b->types;
+    b->param.intra_start = b->intra_start;
+    const Real xyz[] = {0,1,0, 0,0,0, 1,0,0, 1,2,0, 1,3,0};
+    for (int i = 0; i < n; ++i){
+        std::copy_n(xyz, 3 * atoms, b->coords[i]);
+        b->poses[i].coords = b->coords[i];
+        b->poses[i].dihedrals = &b->angles[i];
+        b->poses[i].center[0] = Real(0.6);
+        b->poses[i].center[1] = Real(1.2);
+        // Zero MC steps uses only the accepted pose and returns it without minimization.
+        b->aux[i * STRIDE_POSE + 1].coords = b->scratch[i];
+        b->aux[i * STRIDE_POSE + 1].dihedrals = &b->temp_angles[i];
+        b->forces[i].f = b->f[i];
+        b->hess[i].matrix = b->state[i];
+    }
+    AtomTypeProps atp; init_default_atom_type_props(atp);
+    DockParam dp = large_box_param(false);
+    dp.use_inner_box = true;
+    dp.inner_box = {-5, 5, -5, 5, -5, 5};
+    dp.box_prec = 1;
+    free_receptor_grid();
+    init_constants(dp, atp);
+    set_kernel_max_natom(atoms);
+    set_kernel_max_ntorsion(1);
+    initial_center_words_gpu(b->words, n, seed);
+    mc_cu(b->poses, &b->topo, b->fix, &b->param, b->fp, b->aux, b->hess, b->forces,
+          0, 0, 1, n, seed, true, false, nullptr, false);
+    init_constants(large_box_param(false), atp);
+    for (int i = 0; i < n; ++i){
+        const unsigned words[] = {b->words[i].x, b->words[i].y, b->words[i].z};
+        for (int k = 0; k < 3; ++k){
+            CAPTURE(i, k);
+            const Real target = get_real_within_by_int(words[k], -5, 5, 11);
+            Real heavy = 0;
+            for (int a = 0; a < atoms - 1; ++a) heavy += b->coords[i][3 * a + k];
+            const Real all = heavy + b->coords[i][3 * (atoms - 1) + k];
+            CHECK_THAT(heavy / (atoms - 1), Catch::Matchers::WithinAbs(target, 1e-4));
+            CHECK(std::abs(heavy / (atoms - 1)) <= 5);
+            CHECK_THAT(b->poses[i].center[k], Catch::Matchers::WithinAbs(all / atoms, 1e-4));
+        }
+    }
+}
 
 TEST_CASE("gpu vs cpu: C-C pair energies and gradients", "[gpu_vs_cpu]"){
     AtomTypeProps atp; init_default_atom_type_props(atp);
