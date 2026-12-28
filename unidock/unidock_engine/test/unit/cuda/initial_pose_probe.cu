@@ -1,10 +1,18 @@
 #include "cuda/pose_rng.cuh"
+#include "myutils/errors.h"
 #include "search/center_sampling.h"
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
 
 namespace {
+
+__global__ void reference_center_words(uint4* out, int seed) {
+    curandStatePhilox4_32_10_t state;
+    curand_init(seed, threadIdx.x, 0, &state);
+    (void)curand_uniform4(&state);
+    out[threadIdx.x] = curand4(&state);
+}
 
 __device__ bool same(uint4 a, uint4 b) {
     return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
@@ -49,6 +57,12 @@ __global__ void check_initial_pose(curandStatePhilox4_32_10_t* states, int* fail
 }
 
 } // namespace
+
+void initial_center_words_gpu(uint4* out, int count, int seed) {
+    reference_center_words<<<1, count>>>(out, seed);
+    checkCUDA(cudaGetLastError());
+    checkCUDA(cudaDeviceSynchronize());
+}
 
 bool check_initial_pose_gpu() {
     curandStatePhilox4_32_10_t* states = nullptr;

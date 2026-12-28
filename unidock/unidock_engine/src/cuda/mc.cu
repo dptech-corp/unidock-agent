@@ -28,6 +28,7 @@ __device__ __forceinline__ void randomize_pose_warp(const Tile& tile,
                                                     int n,
                                                     curandStatePhilox4_32_10_t* state){
     uint4 ri4 = initial_pose_words(tile.thread_rank(), state);
+    Real target[3]{};
 
     // copy cartesian coordinates
     for (int i = tile.thread_rank(); i < flex_topo.natom * 3; i += tile.num_threads()){
@@ -61,10 +62,13 @@ __device__ __forceinline__ void randomize_pose_warp(const Tile& tile,
         else{
             // random center, set gradient
             if (USE_INNER_BOX){
-                // Inner box: every chain starts with its reference point inside it
+                // Save the heavy-atom target until after torsions and rotation.
                 tmp4[0] = center_sampling::draw(ri4.x, INNER_X_LO, INNER_X_HI, 0, BOX_PREC);
                 tmp4[1] = center_sampling::draw(ri4.y, INNER_Y_LO, INNER_Y_HI, 0, BOX_PREC);
                 tmp4[2] = center_sampling::draw(ri4.z, INNER_Z_LO, INNER_Z_HI, 0, BOX_PREC);
+                target[0] = center_sampling::inner_target(tmp4[0], INNER_X_LO, INNER_X_HI);
+                target[1] = center_sampling::inner_target(tmp4[1], INNER_Y_LO, INNER_Y_HI);
+                target[2] = center_sampling::inner_target(tmp4[2], INNER_Z_LO, INNER_Z_HI);
             }
             else{
                 Real a = gyration_radius(pose_old, &flex_topo);
@@ -122,7 +126,28 @@ __device__ __forceinline__ void randomize_pose_warp(const Tile& tile,
     tile.sync();
 
     apply_grad_update_pose_warp<TORLIB>(tile, out_pose_new, aux_g, flex_topo, 1., aux_scratch);
+    if (!USE_INNER_BOX || FLAG_CONSTRAINT_DOCK) return;
 
+    // Average displacements from the target to avoid summing large absolute
+    // coordinates. Keep the all-atom rotation pivot attached to the ligand.
+    for (int k = 0; k < 3; ++k) target[k] = tile.shfl(target[k], 0);
+    Real shift[3]{};
+    int heavy = 0;
+    for (int i = tile.thread_rank(); i < flex_topo.natom; i += tile.num_threads()){
+        if (g_atp.is_hydrogen[flex_topo.vn_types[i]]) continue;
+        for (int k = 0; k < 3; ++k) shift[k] += target[k] - out_pose_new->coords[3*i+k];
+        ++heavy;
+    }
+    heavy = cg::reduce(cg_tile(tile), heavy, cg::plus<int>());
+    if (!heavy) return;
+    for (int k = 0; k < 3; ++k){
+        shift[k] = cg::reduce(cg_tile(tile), shift[k], cg::plus<Real>()) / heavy;
+        if (tile.thread_rank() == 0) out_pose_new->center[k] += shift[k];
+    }
+    for (int i = tile.thread_rank(); i < flex_topo.natom; i += tile.num_threads()){
+        for (int k = 0; k < 3; ++k) out_pose_new->coords[3*i+k] += shift[k];
+    }
+    tile.sync();
 }
 
 

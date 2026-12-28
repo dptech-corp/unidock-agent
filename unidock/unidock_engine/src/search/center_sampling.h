@@ -10,6 +10,14 @@ struct Interval {
     Real lo, hi;
 };
 
+// A sampled face can round outside when the translated coordinates are
+// averaged again. Leave a few ULPs of clearance, even on a narrow axis.
+SCOPE_INLINE Real inner_target(Real target, Real lo, Real hi) {
+    const Real scale = fmax(Real(1), fmax(fabs(lo), fabs(hi)));
+    const Real margin = fmin((hi - lo) * Real(0.5), Real(8) * EPSILON * scale);
+    return clamp_by_range(target, hi - margin, lo + margin);
+}
+
 // Both position and torsion draws ultimately take a remainder by a signed int.
 // Check before conversion, including the float value just above INT_MAX.
 SCOPE_INLINE int bin_count(Real span, Real precision) {
