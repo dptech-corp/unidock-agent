@@ -49,14 +49,14 @@ covalent:                       # covalent docking (ud2-covalent-docking); the l
   covalent_ligand: false
   covalent_residue_atom_info_list: null   # [[chain, resname, resid, atom], ...] anchor, bond start, bond end
 
-# Needs the external ud2align package; see the ud2-bias-align skill.
+# Optional launcher guidance requires a compatible provider.
+# Replace the synthetic sites with atom labels from the prepared receptor.
 # bias:
-#   template_sdf: template.sdf  # setting it makes the run biased
-#   aligner: zalign             # zalign | hbond | hbond_charge
-#   bias_k: 0.05
-#   bias_type: align            # align | pos
-#   ref_atom_indices: null      # restrict the bias to these template atoms; null = every atom the aligner pairs
-#   translate: true             # move each ligand to the template centroid first
-#   ring_bias: false            # aromatic ring overlay (needs bias_type align)
-#   ref_ring_indices: null      # restrict the ring bias to these template rings; null = every ring paired
-#   ring: {k: null, s: null, d0: null}   # ring-term parameters; null keeps the engine default (30, 3, 1)
+#   bias_type: receptor_hbond
+#   sites:
+#     - donor: "A:12:SER:OG"
+#     - acceptor: "A:14:ASN:OD1"
+#   aggregation: sum
+#   bias_k: 0.04
+#   refinement_bias_k: 0.01
+#   ranking: false

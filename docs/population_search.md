@@ -59,10 +59,10 @@ corresponding site labels. The residue labels and coordinates are synthetic.
 Check protonation and explicit hydrogens. No template molecule is required.
 The receptor and ligand annotations must refer to the actual DMS particles.
 
-The high-level launcher can also forward a `bias` block when a compatible
-bias provider is installed. Its interface uses `bias_type` and `bias_k`
-where native YAML uses `type` and `k`. Use native YAML directly when supplying
-your own annotated DMS files. Check the following engine features.
+Use `bias.type` and `bias.k` in native YAML with annotated DMS files.
+The corresponding optional launcher fields are `bias.bias_type` and
+`bias.bias_k`. Check `unidock2 docking --help` for launcher options and
+`ud2 --version` for engine support.
 
 | Feature | Purpose |
 |---|---|

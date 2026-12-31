@@ -56,7 +56,9 @@ The CLI reads the YAML with pydantic models that accept unknown keys, so these m
 - **Plugin keys under `Preprocessing:`** (template_docking, reference_sdf_file_name, core_atom_mapping_dict_list,
   covalent_ligand, covalent_residue_atom_info_list) still work, with a deprecation warning. New files put them in
   the `template:` / `covalent:` blocks.
-- **A plugin block needs its plugin.** A `bias:` block that sets anything is an error when ud2align is not installed.
+- **Optional guidance.** An active `bias` block requires a compatible provider.
+  Leave the block absent or all-null for ordinary docking. For annotated DMS inputs,
+  use the native engine as described in `docs/population_search.md`.
 - **The CNN stage needs CUDA torch** in the scorer's interpreter (`UD2_CNN_PYTHON`, default the current one), on
   device `gpu_device_id`. It is skipped for template, covalent and biased runs, which keep the engine order.
 
@@ -88,11 +90,11 @@ CNN pose re-ranking (pose prediction; it does not improve the ranking of ligands
 Settings: {cnn_rescore: true}            # the engine writes rescore_pool poses, the stage keeps num_pose
 ```
 
-Template, covalent and biased runs: see ud2-template-docking, ud2-covalent-docking and ud2-bias-align for the inputs.
+For template, covalent or biased runs, choose just the relevant block below.
 ```yaml
 template: {template_docking: true, reference_sdf_file_name: reference.sdf, core_atom_mapping_dict_list: null}
 covalent: {covalent_ligand: true, covalent_residue_atom_info_list: [["", "CYX", 25, "CA"], ["", "CYX", 25, "CB"], ["", "CYX", 25, "SG"]]}
-bias: {template_sdf: template.sdf, aligner: hbond, bias_k: 0.05}
+bias: {template_sdf: template.sdf, bias_type: align, bias_k: 0.04}
 ```
 
 ## Every feature: where it is set
@@ -120,10 +122,9 @@ bias: {template_sdf: template.sdf, aligner: hbond, bias_k: 0.05}
 | FF minimisation | flag | `--ff_minimize_steps 1000`; engine YAML `Advanced: {ff_minimize_steps: 1000, ff_minimize_mode: 0}` |
 | template docking | plugin block | `template: {template_docking: true, reference_sdf_file_name: ref.sdf}` |
 | covalent docking | plugin block | `covalent: {covalent_ligand: true, covalent_residue_atom_info_list: [...]}` |
-| atom position bias | plugin block (ud2align) | `bias: {template_sdf: t.sdf, aligner: zalign, bias_k: 0.05, bias_type: align}` |
-| bias on chosen template atoms | plugin block (ud2align) | `bias: {template_sdf: t.sdf, ref_atom_indices: [0, 1, 2, 5]}` |
-| bias without moving to the template | plugin block (ud2align) | `bias: {template_sdf: t.sdf, translate: false}` |
-| aromatic-ring bias | plugin block (ud2align) | `bias: {template_sdf: t.sdf, ring_bias: true, ref_ring_indices: null, ring: {k: 30, s: 3, d0: 1}}` |
+| atom position bias | optional launcher block | `bias: {template_sdf: t.sdf, bias_k: 0.04, bias_type: align}` |
+| receptor donor | optional launcher block | `bias: {bias_type: receptor_hbond, donor: "A:12:SER:OG", bias_k: 0.04, ranking: false}` |
+| receptor cation | optional launcher block | `bias: {bias_type: receptor_cation_pi, sites: [{cation: "A:10:LYS"}], bias_k: 0.04, ranking: false}` |
 | inner box | engine YAML | `Settings: {inner_box: 10}` |
 | weight sets | engine YAML | `Settings: {affinity_weights: {hbond: -0.587439}}` (keys not named keep their default) |
 | torsion strain | automatic | from the `ud2_torsion_penalties` rows of ligand preparation; its weight is `torsion_strain` in the weight sets |
@@ -134,8 +135,10 @@ bias: {template_sdf: template.sdf, aligner: hbond, bias_k: 0.05}
 | CPU run that repeats exactly | engine YAML | `Hardware: {ncpu: 1}` (the CLI uses every core) |
 | PROTAC ternary docking | no YAML | `examples/protac_docking/run_protac_docking.py` options (protac-docking) |
 
-The ring bias adds rows only for template rings the ring aligner pairs with a query ring. When none pair, the run is
-an atom-only biased run with no `ud2_ring_bias_raw` tag in the output, and nothing warns. Check the tag.
+The receptor site labels above are synthetic. Use the labels in the prepared DMS.
+The launcher takes `bias_type` and `bias_k`. The native engine takes `type` and `k`.
+Check `ud2 --version` for the required features. With `ranking: false`, turn off
+CNN rescoring to keep the engine's Vina pose order.
 
 CNN stage environment variables:
 - `UD2_CNN_PYTHON`: interpreter of the per-run scorer process.

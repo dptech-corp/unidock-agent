@@ -176,9 +176,7 @@ class CLICommand:
             plugin_cls.cli_options(parser)
 
     def check_unrecognized_arguments(arguments):
-        """An option of a known plugin that is not installed (``--<name>_...`` or ``--no_<name>_...``, e.g.
-        ``--bias_template_sdf`` without ud2align) is the clear error naming the plugin's module, as a 'bias:' block
-        is in io.yaml, instead of argparse's 'unrecognized arguments' (main.py calls this before that error)."""
+        """Identify missing option providers before argparse reports unknown arguments."""
         from unidock_processing.io.yaml import plugin_missing
         from unidock_processing.plugins.registry import missing_plugins
         for name, spec in missing_plugins().items():

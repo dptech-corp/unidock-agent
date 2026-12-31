@@ -227,7 +227,7 @@ bias:                             # optional top-level block
 | Energy range default | 5.0 | 10.0 |
 | CPU count | `Hardware.n_cpu` (Python preparation) | `Hardware.ncpu` (the Python layer writes all detected CPUs) |
 | Python-only keys | `Required.ligand_batch`, `Settings.cnn_rescore`, `Preprocessing.*` | — |
-| Bias | `bias:` block of the external `ud2align` plugin | top-level `bias:` block (`Advanced.bias` / `Advanced.bias_k` are deprecated aliases) |
+| Bias | optional launcher `bias` block | top-level `bias:` block (`Advanced.bias` / `Advanced.bias_k` are deprecated aliases) |
 | Extra C++ keys | — | `tor_prec`, `box_prec`, `cluster_atom_indices`, `use_grid`, `grid_spacing`, `grid_margin`, `ff_minimize_mode`, `rng_period`, `inner_box`, `angular_hbond`, `*_weights` |
 
 **Search mode presets**
@@ -373,7 +373,9 @@ and read by the C++ engine:
 | `ud2_bond_stereo` | `(bond_p0, bond_p1, stereo)` — V2000 stereo flags; empty in practice (RDKit clears wedge directions on read), and the engine does not write them |
 | `ud2_atom_aromatic` | `(atom_id)` — aromatic ligand atoms |
 | `ud2_torsion_penalties` | `(atom_i/j/k/l, kind, tolerance, weight_share, class_name)` — torsional-strain quadruples |
-| `ud2_bias`, `ud2_ring_bias`, `ud2_ring_bias_atoms` | position / aromatic-ring bias rows from the external `ud2align` plugin |
+| `ud2_bias`, `ud2_ring_bias`, `ud2_ring_bias_atoms` | template position and ring annotations |
+| `ud2_hbond_acceptor`, `ud2_hbond_donor` | ligand heavy atoms for receptor hydrogen bonds |
+| `ud2_cation_pi_atoms` | ligand ring atoms for receptor cation–π guidance |
 
 In a merged DMS the per-ligand tables carry a `molecule_id` column
 (`ud2_atom_aromatic`, `ud2_torsion_penalties` and the bias tables are keyed by
@@ -399,7 +401,6 @@ The pybind11 entry point (`pipeline.so`) also accepts DMS paths directly.
 A public helper in `core/dms.py` (also importable from
 `unidock_protocol_runner.py`) builds enriched ligand + receptor DMS directly,
 without GAFF2 parameterization or throwaway docking.
-Used by `ud2align`.
 
 ```python
 def prepare_dms_lightweight(sdf_path, receptor_path, working_dir, keep_h_rotors=False) -> (lig_dms, rec_dms)
@@ -1006,25 +1007,21 @@ uses unique internal IDs but always writes the original name to output.
   orientation stay fixed.
 - **Use case:** Template docking with core atom constraints
 
-### 10.2 ud2align — Position / Alignment Bias
+### 10.2 Template bias and receptor guidance
 
-Separate package (`ud2align`, not included in this repository) that injects bias potentials into the
-ligand DMS before running `ud2`.
+The native `bias` block selects the potential for prepared ligand DMS annotations.
 
-| Bias type | Parameter | Description |
-|-----------|-----------|-------------|
-| `BT_POS` | `bias: {type: pos}` | Spring potential pulling atoms to reference coordinates |
-| `BT_ALIGN` | `bias: {type: align}` | Similarity-matrix-weighted alignment (ZAligner, HBondAligner) |
+| Native `bias.type` | Geometric input |
+|---|---|
+| `pos` | Atom positions relative to reference points |
+| `align` | Atom positions and optional ring geometry relative to a template |
+| `receptor_hbond` | Receptor donors or acceptors and compatible ligand atoms |
+| `receptor_cation_pi` | Receptor cations and ligand aromatic rings |
 
-Workflow:
-1. Prepare enriched DMS (normal path)
-2. Compute similarity matrix between query and template
-3. Inject bias data into ligand DMS via `bias_injector.py`
-4. Run `ud2` with bias-enabled config
-
-**Note:** `ENERGY_CEILING` (CPU backend) only activates for ligands with ≥ 600 atoms,
-so it does not interfere with ud2align's position bias (which can
-have legitimately high initial energies that need optimizing down).
+For population search, template alignment supports atom rows only and
+`pos` is unavailable. Both receptor modes support multiple sites.
+See [the stage settings](population_search.md#engine-input-and-stages)
+to guide sampling while keeping Vina pose ordering.
 
 ### 10.3 Torsion Library
 
@@ -1271,7 +1268,7 @@ cmake -B build_cpu -S . -DUSE_CUDA=OFF -DUSE_OPENMP=ON \
 | `unidock_processing/cli/docking.py` | Docking CLI command |
 | `unidock_processing/io/yaml.py` | YAML config parser (Pydantic) |
 | `unidock_processing/core/runner.py` | Orchestrator (`unidocktools/unidock_protocol_runner.py` is a compatibility shim) |
-| `unidock_processing/core/dms.py` | DMS building and enrichment; `prepare_dms_lightweight()` (no GAFF2/docking), used by ud2align |
+| `unidock_processing/core/dms.py` | DMS building and enrichment; `prepare_dms_lightweight()` (no GAFF2/docking) |
 | `unidock_processing/unidocktools/unidock_receptor_topology_builder.py` | Receptor prep |
 | `unidock_processing/unidocktools/unidock_ligand_topology_builder.py` | Ligand prep |
 | `unidock_processing/unidocktools/unidock_ligand_pose_writer.py` | Mol-list-based SDF writing |

@@ -46,12 +46,13 @@ Settings:
                             # use recommended settings of exhaustiveness and search steps
 
   constraint_docking: !!bool false # if True, cancel the translation & orientation DOFs
-  center_x: !!float -22.3   # X coordinate of the center (Angstrom)
-  center_y: !!float 1
-  center_z: !!float 27.3
-  size_x: !!float 30        # size in the X dimension (Angstrom)
-  size_y: !!float 30.0
-  size_z: !!float 30
+  # Replace this synthetic box with the pocket center and dimensions in Angstrom.
+  center_x: !!float 0.0
+  center_y: !!float 0.0
+  center_z: !!float 0.0
+  size_x: !!float 24.0
+  size_y: !!float 24.0
+  size_z: !!float 24.0
 
 Outputs:
   dir: !!str ./res2         # output directory, default is `./res`
@@ -70,11 +71,11 @@ Inputs:
 #     - donor: "A:12:SER:OG"
 #     - acceptor: "A:14:ASN:OD1"
 #   # aggregation: sum     # default, one best contact per site. Use max for alternatives.
-#   k: 0.05
+#   k: 0.04
 #   search: true
 #   rescore: true
 #   refinement: true
-#   refinement_bias_k: 0.015  # absolute, inherits k if omitted in engine YAML
+#   refinement_bias_k: 0.01   # absolute, inherits k if omitted in engine YAML
 #   ranking: false            # Vina only, raw engine default is true
 
 )";

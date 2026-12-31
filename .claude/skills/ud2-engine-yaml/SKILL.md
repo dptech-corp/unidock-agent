@@ -79,10 +79,15 @@ Inputs: {ligand_dms_full: ligand.dms, receptor_dms_full: receptor.dms}
   at a time.
 - **Exact repeats on CPU** (`Hardware.ncpu: 1`): the CPU engine repeats its output only with one thread.
 
-## Bias rows by hand
+## Guidance from annotated DMS inputs
 
-The engine applies a bias when the ligand DMS has rows and the YAML has `bias: {type: align, k: 0.05}`
-(`Advanced.bias` / `bias_k` are read as deprecated aliases). ud2align writes these tables; to write them yourself:
+The native engine reads `bias.type` and `bias.k`. See
+`examples/receptor_guidance/engine.yaml` for a synthetic multi-site job and
+`docs/population_search.md` for the required tables. Use `receptor_hbond` for
+donors and acceptors or `receptor_cation_pi` for cations. Set `ranking: false`
+to use Vina pose ordering. Check the feature list from `ud2 --version`.
+
+For template alignment, use `bias: {type: align, k: 0.04}` with these DMS tables.
 
 ```sql
 CREATE TABLE ud2_bias (atom_id INTEGER, ref_x REAL, ref_y REAL, ref_z REAL, v_set REAL, r REAL);
@@ -91,7 +96,7 @@ CREATE TABLE ud2_ring_bias (ring_row INTEGER, cx REAL, cy REAL, cz REAL, nx REAL
 CREATE TABLE ud2_ring_bias_atoms (ring_row INTEGER, pos INTEGER, atom_id INTEGER);   -- ring atoms in ring order
 ```
 
-`type: pos` is a Gaussian well, `type: align` the Z-align well (ring rows apply under `align` only). Optional ring
+`type: pos` selects the Gaussian well and `type: align` selects the alignment well (ring rows apply under `align` only). Optional ring
 parameters: `bias: {ring: {k: 30, s: 3, d0: 1}}`. Engine 0.4.5 reads the block, 0.4.6 the ring rows; older binaries
 ignore both and dock unbiased.
 

@@ -7,9 +7,9 @@ unidock-agent starts from the Uni-Dock2 docking engine (dp.tech) and differs fro
 
 - **A basic engine plus plugins.** Free docking, screening, scoring, CNN rescoring, torsion-library sampling, force
   fields and energy decomposition are the core. Features that need a second molecule or a chemical annotation are
-  plugins: template (core-constrained) docking and covalent docking ship with the core, and the template-alignment
-  bias is provided by the external `ud2align` package, which is not included in this repository. Plugins are found
-  through the `unidock2.plugins` entry-point group.
+  plugins. Template (core-constrained) docking and covalent docking ship with the core.
+  The launcher discovers optional providers through the `unidock2.plugins` entry-point group.
+  Native guidance accepts annotated DMS inputs directly.
 - **Agent skills and feature docs.** `.claude/skills/` holds one skill per task an agent is asked to do (docking,
   template docking, covalent docking, bias alignment, the configuration YAML, the engine YAML, PROTAC docking,
   verifying a change), and
@@ -27,22 +27,22 @@ the `unidock_processing` and `unidock_engine` packages.
 
 ### Conda release (Linux x86-64)
 
-The CPU and CUDA packages are published on Baymax. Create a Python 3.10 environment with the alignment
-plugin and the CUDA 12.8 engine in one transaction:
+Set `UD2_CHANNEL` to a Conda channel that provides UniDock-Agent packages.
+For a Python 3.10 environment with the CUDA engine, run
 
 ```sh
-conda create -n ud2 python=3.10 ud2align-gpu \
-    -c conda-forge -c http://quetz.dp.tech:8088/get/baymax -c anaconda
+conda create -n ud2 python=3.10 unidock-agent-gpu \
+    -c conda-forge -c "$UD2_CHANNEL" -c anaconda
 conda activate ud2
 ```
 
-`ud2align-gpu` selects the GPU engine and CUDA 12.8 PyTorch for CNN rescoring. Install on a GPU node where
+`unidock-agent-gpu` selects the GPU engine and CUDA 12.8 PyTorch for CNN rescoring. Install on a GPU node where
 Conda detects an NVIDIA driver supporting CUDA 12.8 or newer. If your Conda configuration uses strict
 channel priority, append `--no-channel-priority` to the create command so it can select the matching
 PyTorch and libtorch builds from Anaconda. This option applies to that command only.
 
 GPU packages built from this checkout install CUDA molgrid 0.5.5 and Open Babel 3.1 automatically.
-Both `unidock-agent-gpu` and `ud2align-gpu` include them. Enable rescoring with `--cnn_rescore`.
+Enable rescoring with `--cnn_rescore`.
 For older packages through `v0.0.1`, add `'molgrid=0.5.5=cuda*' 'openbabel=3.1'` to the GPU create command.
 To build from this checkout on a 4090, use the
 [RTX 4090 installer profile](#rtx-4090-installation-for-docking-with-cnn-rescoring).
@@ -50,11 +50,10 @@ To build from this checkout on a 4090, use the
 For CPU docking, including on a GPU machine, use:
 
 ```sh
-conda create -n ud2-cpu python=3.10 ud2align-cpu \
-    -c http://quetz.dp.tech:8088/get/baymax -c conda-forge
+conda create -n ud2-cpu python=3.10 unidock-agent-cpu \
+    -c "$UD2_CHANNEL" -c conda-forge
 ```
 
-Use `unidock-agent-gpu` or `unidock-agent-cpu` in the same commands for the engine without the alignment plugin.
 Both variants include PyTorch. The CPU build supports docking, while CNN rescoring started by a docking run requires CUDA
 (on the CPU it needs a resident scorer, see [docs/cnn_rescore.md](docs/cnn_rescore.md)).
 
@@ -75,8 +74,7 @@ Use `--name NAME` to choose a different new environment.
 
 This profile needs Conda, system CMake, Make and C/C++ compilers, a CUDA 12.0 toolkit (`/usr/bin/nvcc`, or set
 `CUDACXX` to its path), and an NVIDIA driver supporting the CUDA 12.8 PyTorch runtime. Template and
-covalent docking ship with the source install. The external `ud2align` plugin is available with the
-Conda release above.
+covalent docking ship with the source install.
 
 **Measured on one RTX 4090.** For the 7,316-ligand PPARG screen, the CUDA 12.8 packaged engine took
 101.7 s and the nvcc 12.0 engine took 98.0 s. In a separate scorer comparison, the packaged scorer took
@@ -91,7 +89,7 @@ The `unidock2` conda package on the Uni-Dock2 conda channel is a Uni-Dock2 build
 not unidock-agent: it has none of the bundled plugins or the changes above.
 
 `scripts/install.sh` runs steps 1–3 below in one go and checks the result:
-`UD2_CHANNEL=http://quetz.dp.tech:8088/get/baymax bash scripts/install.sh [--profile gpu] [--name NAME]`.
+`bash scripts/install.sh [--profile gpu] [--name NAME]`.
 For environment choices, full verification, shared-disk/GPU setup and troubleshooting, see
 [docs/installation.md](docs/installation.md).
 
@@ -101,8 +99,8 @@ For environment choices, full verification, shared-disk/GPU setup and troublesho
 git clone https://github.com/dptech-corp/unidock-agent.git
 cd unidock-agent
 
-# UD2_CHANNEL: the Uni-Dock2 conda channel, which serves msys_viparr_lpsolve55 and ambertools_stable
-export UD2_CHANNEL=http://quetz.dp.tech:8088/get/baymax
+# Set UD2_CHANNEL to a channel that provides msys_viparr_lpsolve55 and ambertools_stable.
+: "${UD2_CHANNEL:?Set UD2_CHANNEL before installation}"
 
 # GPU (Linux, an NVIDIA GPU of compute capability 7.0, 8.0, 8.6, 8.9 or 9.0; tested with driver 535, CUDA 12.2)
 conda create -n unidock-agent -c "$UD2_CHANNEL" -c conda-forge --no-repodata-use-zst \
@@ -162,7 +160,7 @@ unidock2 --version && unidock2 docking --help
 ```
 
 The core version comes from git (setuptools-scm), so install from a clone, not from a copied directory.
-The optional `ud2align` bias plugin is a separate package and is not included in this repository.
+For high-level guidance, install a compatible bias provider separately.
 
 ### 4. Optional source build of the GPU gridder for `--cnn_rescore`
 
@@ -234,7 +232,7 @@ unidock2 docking -r receptor.dms -lb ligand_list.txt -cf config.yaml      # one 
 | `--ff_minimize_steps N` | force-field minimisation steps per selected output pose (default 0, off). With CNN ranking, minimisation follows CNN selection. |
 | `--template_docking`, `--reference_sdf_file_name`, `--core_atom_mapping_dict_list` | template plugin |
 | `--covalent_ligand`, `--covalent_residue_atom_info_list` | covalent plugin |
-| `--bias_template_sdf`, `--bias_aligner`, `--bias_k`, `--bias_type`, `--bias_ring`, ... | external bias plugin (`ud2align` installed separately) |
+| `--bias_template_sdf`, `--bias_aligner`, `--bias_k`, `--bias_type`, `--bias_ring`, ... | optional bias provider |
 
 `unidock2 --version` and `unidock2 docking --help` show the installed version and the full option list.
 
@@ -297,10 +295,10 @@ template:                    # template (core-constrained) docking
 covalent:                    # covalent docking
   covalent_ligand: true
   covalent_residue_atom_info_list: [["", "CYX", 25, "CA"], ["", "CYX", 25, "CB"], ["", "CYX", 25, "SG"]]
-bias:                        # alignment to a template pose (needs external ud2align)
+bias:                        # optional launcher guidance
   template_sdf: template.sdf
-  aligner: zalign            # zalign | hbond | hbond_charge
-  bias_k: 0.05
+  bias_type: align
+  bias_k: 0.04
 ```
 
 The template and covalent keys are still read under `Preprocessing:`, with a deprecation warning.
@@ -348,7 +346,7 @@ runner.run_unidock_protocol()
 The runner's defaults differ from the YAML defaults above in `opt_steps`: it is 15 here (pass `opt_steps=-1` for the
 per-ligand heuristic).
 
-A configured plugin goes in `plugins=[...]`, for example `BiasPlugin` from `ud2align.plugin`.
+Pass configured plugins to the runner with `plugins=[...]`.
 
 ### Receptor PDB input and the non-protein part of the pocket
 
@@ -425,7 +423,7 @@ Notes on these examples:
 | `ud2-docking` | docking, re-docking, screening, scoring, the output tags |
 | `ud2-template-docking` | core-constrained docking and the atom_mapper workflow |
 | `ud2-covalent-docking` | covalent ligands |
-| `ud2-bias-align` | alignment to a template pose with external ud2align |
+| `ud2-bias-align` | alignment to a template pose using a bias provider |
 | `ud2-config-yaml` | writing and checking the `unidock2` configuration YAML |
 | `ud2-engine-yaml` | the `ud2` engine YAML |
 | `protac-docking` | PROTAC ternary complexes |

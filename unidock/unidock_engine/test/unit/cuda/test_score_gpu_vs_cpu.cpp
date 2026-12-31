@@ -1232,8 +1232,7 @@ TEST_CASE("gpu vs cpu: position bias, synthetic ligand with over 4096 intra pair
 
 
 // ---------------------------------------------------------------------------------------------------------------
-// Aromatic-ring bias (ext/bias/ring_term.h ring_bias_frame / ring_bias_atom_grad / RingBiasTerm, run by score/terms.h TermSet
-// from score_cpu.cpp "4." and bfgs.cuh "3b."; the October cases of feat/ud2align-ring-bias).
+// Compare the aromatic ring frame, energy and atomic gradients on CPU and CUDA.
 
 static void ring_frame(const Real* x, const int* ids, int m, double* c, double* n){
     c[0] = c[1] = c[2] = 0;

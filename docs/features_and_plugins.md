@@ -23,11 +23,11 @@ Uni-Dock2 has three layers:
 | FF minimisation (`--ff_minimize_steps` > 0) | engine + core | needs `utop` (unitop) or `tleap` on PATH when the receptor goes through fepfixer; `tleap` comes with `ambertools_stable`, `utop` is not a declared dependency |
 | template (constraint) docking | **template plugin**, built into the core | included |
 | covalent docking | **covalent plugin**, built into the core | included |
-| position bias and aromatic-ring bias (alignment to a template pose) | **external bias plugin = the `ud2align` package** | install `ud2align` separately inside the unidock-agent environment |
+| template bias and receptor guidance | native engine with annotated DMS | use a compatible bias provider for the high-level launcher |
 | MCS-tree workflow (`tree_align`, `scheduled_docking`) | external `atom_mapper` package; it drives the template plugin | install atom_mapper separately; it also needs `numba` and `rustworkx`, which `unidock-agent` does not depend on |
 
-Only the bias feature needs a plugin package. Template and covalent docking are plugins too, but they ship in the core
-wheel and are always registered.
+Template and covalent docking ship with the core. For native guidance with prepared
+inputs, see [the engine example](../examples/receptor_guidance/engine.yaml).
 
 A source install puts `ud2` inside site-packages (`unidock_engine/api/python/bin/ud2`), not on PATH: add that
 directory, or a CMake build's `bin/`, to PATH before running `unidock2 docking`. The `unidock-agent` conda package
@@ -220,9 +220,9 @@ site definitions, required tables and build capabilities.
 
 YAML-only settings:
 - `Advanced`: exhaustiveness, randomize, mc_steps, opt_steps, refine_steps, num_pose, rescore_pool, rmsd_limit,
-  energy_range, seed, use_tor_lib
+  energy_range, seed, use_tor_lib, population_evaluations
 - `Hardware`: n_cpu, gpu_device_id
-- `Settings`: box_size, task, search_mode, cnn_ranking (`cnn_rescore` also has a CLI flag)
+- `Settings`: box_size, task, search_mode, population_search, cnn_ranking (`cnn_rescore` also has a CLI flag)
 - `Preprocessing`: preserve_receptor_hydrogen, temp_dir_name (`output_receptor_dms_file_name` is read by `protein_prep`;
   docking ignores it)
 
@@ -232,10 +232,10 @@ engine YAML: runner runs use the compiled weights, angular hbonds on, and no inn
 ## 4. The plugins
 
 Plugins are found through the `unidock2.plugins` entry-point group, a built-in list (template, covalent) and a list of
-known external plugins (bias -> `ud2align.plugin:BiasPlugin`).
+known optional providers.
 
-- **A missing plugin:** if a configuration uses a plugin that is not installed (a `bias:` block or a `--bias_*`
-  option without ud2align), the run stops with an error that names the package.
+- **A missing provider.** The launcher reports an error for an active configuration
+  block or option whose provider is unavailable. An all-null `bias` block leaves guidance disabled.
 - **Plugin hooks:** each plugin can add a YAML block and CLI options. It can edit the receptor builder before
   preparation and add per-ligand hooks to the ligand builder. It can write extra DMS tables, set engine settings
   (`constraint_docking`) and add an engine YAML block. It can also post-process the output.
@@ -273,31 +273,27 @@ known external plugins (bias -> `ud2align.plugin:BiasPlugin`).
   - The old `Preprocessing:` keys still work, with a deprecation warning.
 - **No CNN stage:** covalent runs keep the engine order.
 
-### Bias plugin (the `ud2align` package): alignment to a template pose
+### Optional guidance in the launcher
 
-`ud2align` is external and is not included in this repository. Install it separately inside the unidock-agent
-environment.
+Use `unidock2 docking --help` to inspect the available options. A compatible
+provider can accept a top-level `bias` block. The launcher uses `bias_type` and
+`bias_k` where the engine uses `type` and `k`. For example, the following
+launcher block names a synthetic receptor donor and hydrogen.
 
-- **What:** a soft bias that pulls query atoms toward the positions of a template ligand. Unlike template docking,
-  the search stays free.
-  - **Aligners** pair query and template atoms:
-    - `zalign` (default): element, charge, and bond and ring environment
-    - `hbond`: hydrogen-bond donors and acceptors
-    - `hbond_charge`: H-bond + formal charge
-  - **Ring bias** (`ring_bias`, default off): adds the aromatic-ring term, pairing every query aromatic ring with
-    every similar template ring.
-  - By default each ligand is first moved to the template centroid (`translate`).
-  - Each ligand's pose order uses the bias-aware pose pass (section 2), and the CNN stage is skipped.
-- **Enable, inside a docking run:**
-  - YAML: `bias: {template_sdf: tmpl.sdf, aligner: zalign, bias_k: 0.05, bias_type: align, ref_atom_indices: [...], ring_bias: false, ref_ring_indices: [...], translate: true}`
-  - CLI: `--bias_template_sdf`, `--bias_aligner`, `--bias_k`, `--bias_type`, `--bias_ref_atom_indices`,
-    `--bias_ring`, `--bias_ref_ring_indices`, `--no_bias_translate`
-  - API: `UnidockProtocolRunner(..., plugins=[BiasPlugin(template_sdf=..., aligner_name=..., ...)])`
-- **Enable, standalone (one template; one or more queries, all aligned in one engine run):**
-  - `ud2align-cli -q query.sdf -t template.sdf [-r receptor] -o out.sdf`, with the options `--aligner`, `--topn`,
-    `--exhaustiveness`, `--bias-weight`, `--tor-lib`, `--ring-bias` and `--score-only`
-  - Python: `perform_mol_align` (no receptor), `perform_dock_align` (with a receptor) and their `_score` variants
-- **Engine:** >= 0.4.5 for the bias block, >= 0.4.6 for ring rows.
+```yaml
+bias:
+  bias_type: receptor_hbond
+  donor: "A:12:SER:OG:HG"
+  bias_k: 0.04
+  refinement_bias_k: 0.01
+  ranking: false
+```
+
+Use the actual atom labels in your prepared receptor. Receptor guidance
+requires no template pose. With CNN rescoring off, `ranking: false` keeps
+Vina pose ordering after any guided search and refinement. Check the
+[stage controls and required DMS tables](population_search.md#engine-input-and-stages)
+before using the native engine.
 
 ## 5. Compatibility kept for one release
 
