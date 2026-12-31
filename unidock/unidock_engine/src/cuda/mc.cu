@@ -26,7 +26,7 @@ __device__ __forceinline__ void randomize_pose_warp(const Tile& tile,
                                                     FlexPose* out_pose_new, Real* aux_g, Real* aux_scratch,
                                                     const FlexPose* pose_old, const FlexTopo& flex_topo,
                                                     int n,
-                                                    curandStatePhilox4_32_10_t* state){
+                                                    curandStatePhilox4_32_10_t* state, int orientation_slot = -1){
     uint4 ri4 = initial_pose_words(tile.thread_rank(), state);
     Real target[3]{};
 
@@ -87,6 +87,7 @@ __device__ __forceinline__ void randomize_pose_warp(const Tile& tile,
             // https://doi.org/10.1109/CVPR52688.2022.00811
 
             int id_pose = ((blockIdx.x * blockDim.x + threadIdx.x) % (n * TILE_SIZE)) / TILE_SIZE; // global idx of the thread
+            if (orientation_slot >= 0) id_pose = orientation_slot;
             DPrint1("id_pose: %d\n", id_pose);
 
             Real s = id_pose + 0.5;
@@ -492,11 +493,13 @@ static void launch_mc_kernel(bool use_grid, bool large, int npose, int block_siz
 }
 
 
+#include "population.cuh"
+
 void mc_cu(FlexPose* out_poses, const FlexTopo* topos,
            const FixMol& fix_mol, const FlexParamVina* flex_param, const FixParamVina& fix_param,
            FlexPose* aux_poses, FlexPoseHessian* aux_hessians, FlexForce* aux_forces,
            int mc_steps, int opt_steps, int nflex, int exhuastiveness, int seed, bool randomize, bool use_grid,
-           const int* rng_slots, bool torlib){
+           const int* rng_slots, bool torlib, int population_search, int population_evaluations){
     //------- perform MC on GPU -------//
 
     const int block_size = TILE_SIZE; // One block for one tile (for 32, namely one warp per block)
@@ -520,11 +523,15 @@ void mc_cu(FlexPose* out_poses, const FlexTopo* topos,
     const char* large_env = std::getenv("UD2_MC_LARGE_LAUNCH");
     const int large_launch = large_env ? std::atoi(large_env) : UD2_MC_LARGE_LAUNCH;
     const bool large = use_grid && large_launch > 0 && npose >= large_launch;
-    const int min_blocks = large ? UD2_MC_LARGE_MIN_BLOCKS : UD2_MC_MIN_BLOCKS;
+    const int min_blocks = large && !population_search ? UD2_MC_LARGE_MIN_BLOCKS : UD2_MC_MIN_BLOCKS;
     spdlog::info("mc_kernel launch: {} blocks, {} kernel, {} min blocks/SM (large-launch threshold {})",
                  npose, use_grid ? "grid" : "analytic", min_blocks, large_launch);
     spdlog::debug("mc_kernel torsion-library variant: {}", torlib);
-    if (torlib){
+    if (population_search){
+        population::run(nflex, out_poses, topos, fix_mol, flex_param, fix_param,
+                        aux_poses, aux_hessians, aux_forces, states, seed, rng_slots, mc_steps,
+                        opt_steps, population_search, population_evaluations, exhuastiveness);
+    } else if (torlib){
         launch_mc_kernel<true>(use_grid, large, npose, block_size, out_poses, topos, fix_mol, flex_param, fix_param,
                                aux_poses, aux_hessians, aux_forces, states, seed, randomize,
                                mc_steps, opt_steps, exhuastiveness, rng_slots);

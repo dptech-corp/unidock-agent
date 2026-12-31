@@ -32,7 +32,7 @@ void mc_cu(FlexPose* out_poses, const FlexTopo* topos,
            const FixMol& fix_mol, const FlexParamVina* flex_param, const FixParamVina& fix_param,
            FlexPose* aux_poses, FlexPoseHessian* aux_hessians, FlexForce* aux_forces,
            int mc_steps, int opt_steps, int nflex, int exhuastiveness, int seed, bool randomize, bool use_grid,
-           const int* rng_slots, bool torlib);
+           const int* rng_slots, bool torlib, int population_search = 0, int population_evaluations = 61);
 #endif
 
 

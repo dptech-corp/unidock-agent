@@ -197,6 +197,14 @@ OpenBabel is shipped in this repository. Skip the step and the stage keeps worki
 
 ## Usage
 
+### Population search and receptor guidance
+
+Use [population search](docs/population_search.md) for optional CUDA grid
+screening. Ordinary Monte Carlo remains the default. The native engine also
+supports receptor hydrogen-bond and cation–π guidance with annotated DMS
+inputs. Set `bias.ranking: false` for final Vina pose ordering and inspect
+`ud2_bias_energy` separately. Run `ud2 --version` to check support.
+
 ### Prepare the receptor once
 
 ```sh

@@ -62,6 +62,10 @@ links `ud2` into `$PREFIX/bin`.
 
 ### Search (`Settings.search_mode` and the `Advanced` block)
 
+For randomized CUDA grid screening in free mode, `Settings.population_search`
+can replace the default MC loop with generations of local solves. See
+[population search and its evaluation budget](population_search.md#population-search).
+
 | `search_mode` | CUDA exhaustiveness / mc_steps | CPU exhaustiveness / mc_steps |
 |---|---|---|
 | `fast` | 128 / 20 | 64 / 20 |
@@ -126,9 +130,14 @@ A Vina-form function with these terms: `gauss1`, `gauss2`, `repulsion`, `hydroph
 - **Energy decomposition** (`Settings.decomp`): per-atom and per-residue terms that sum to `vina_pose_inter`, the
   inter part of `vina_pose_score`.
 
-### Bias terms (used only through the bias plugin)
+### Bias terms
 
-- **Block:** `bias: {type: no | pos | align, k: <weight>, ring: {k, s, d0}}`. `Advanced.bias` and `Advanced.bias_k`
+The native engine accepts prepared DMS annotations and a top-level `bias`
+block. See [receptor hydrogen bonds](population_search.md#receptor-hydrogen-bonds)
+and [cation–π guidance](population_search.md#receptor-cation-pi) for the
+site definitions, required tables and build capabilities.
+
+- **Template block:** `bias: {type: no | pos | align, k: <weight>, ring: {k, s, d0}}`. `Advanced.bias` and `Advanced.bias_k`
   are still read as aliases, with a deprecation warning.
 - **Engine requirements:** engine >= 0.4.5 for the block, >= 0.4.6 for ring rows. An older engine ignores the bias
   silently, so the Python side refuses to run a biased job on it.
@@ -136,11 +145,13 @@ A Vina-form function with these terms: `gauss1`, `gauss2`, `repulsion`, `hydroph
   `ud2_bias` table.
 - **Aromatic-ring bias:** parallel stacking of query rings on template rings, from the `ud2_ring_bias` and
   `ud2_ring_bias_atoms` tables. It applies under `align` only. Defaults are k 30, s 3, d0 1.
-- **Search and ranking:** the bias acts in the search. In a biased run the pose pass orders the poses by
-  `vina_pose_score` + the bias energy. `vina_pose_score` and every affinity value stay unbiased, and the bias energy
-  is written as `ud2_bias_energy`.
-- **Hydrogens:** after a search the engine places polar hydrogens (with angular hbonds on); biased and constrained
-  runs skip that and keep the input hydrogens.
+- **Stages and ranking.** The engine accepts separate search, analytic rescore,
+  refinement and ranking controls. With `ranking: false` it sorts by
+  `vina_pose_score` alone. The default includes the bias in the sort key.
+  The SDF reports the external energy separately as `ud2_bias_energy`.
+- **Hydrogens.** With angular scoring enabled, receptor guidance preserves
+  normal ligand donor-H placement. Template bias and fixed-root docking
+  retain the input hydrogens.
 
 ### Inputs and outputs
 

@@ -7,7 +7,10 @@
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
 #include <array>
+#include <charconv>
 #include <cmath>
+#include <iterator>
+#include <map>
 #include <limits>
 #include <stdexcept>
 #include <set>
@@ -1286,6 +1289,460 @@ static std::vector<MolBoundary> read_mol_boundaries(sqlite3* db) {
     return result;
 }
 
+static Real checked_dh_length(const Real* d, const Real* h) {
+    const Real r = std::hypot(d[0]-h[0], d[1]-h[1], d[2]-h[2]);
+    if (!(r >= 0.5 && r <= 1.5))
+        throw std::runtime_error("Invalid D-H bond length for receptor_hbond");
+    return r;
+}
+
+// Input atom types and coordinates are validated by the DMS reader before any
+// batch reordering. Use bonds (not a distance search) to identify actual H and X.
+static size_t ligand_donor_pairs(sqlite3* db, const UDFlexMolList& ligands,
+                                 const std::vector<MolBoundary>& bounds,
+                                 const AtomTypeProps& types, std::vector<std::vector<int>>& rows) {
+    std::unordered_map<int,std::vector<int>> neighbors;
+    SqliteStmt bonds(db, "SELECT p0,p1 FROM bond");
+    while (bonds.step()) {
+        const int a = read_index(bonds, 0, "bond.p0");
+        const int b = read_index(bonds, 1, "bond.p1");
+        neighbors[a].push_back(b);
+        neighbors[b].push_back(a);
+    }
+    size_t cones = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].empty()) continue;
+        const auto& m = ligands[i];
+        const int off = bounds[i].atom_offset;
+        if (m.coords.size() != size_t(m.natom)*3)
+            throw std::runtime_error("Missing ligand donor coordinates");
+        auto xyz = [&](int atom) { return m.coords.data()+3*atom; };
+        std::vector<int> pairs;
+        for (int d : rows[i]) {
+            const int t = m.vina_types.at(d);
+            if (!types.is_donor[t] || t == VN_TYPE_Met_D)
+                throw std::runtime_error("Expected a typed ligand N/O donor at " + std::to_string(off+d));
+            auto& linked = neighbors[off+d];
+            std::sort(linked.begin(),linked.end());
+            std::vector<int> hs;
+            int x = -1, heavy = 0, previous = -1;
+            for (int id : linked) {
+                const int j = id-off;
+                if (j < 0 || j >= m.natom || j == d || id == previous)
+                    throw std::runtime_error("Invalid ligand donor bond at " + std::to_string(off+d));
+                previous = id;
+                if (types.is_hydrogen[m.vina_types.at(j)]) {
+                    if (neighbors.at(id).size() != 1)
+                        throw std::runtime_error("Shared ligand donor H at " + std::to_string(id));
+                    checked_dh_length(xyz(d), xyz(j));
+                    hs.push_back(j);
+                } else {
+                    x = j;
+                    ++heavy;
+                }
+            }
+            if (hs.empty() || hs.size() > 3)
+                throw std::runtime_error("Expected 1-3 explicit ligand donor H at " + std::to_string(off+d));
+            // Several heavy neighbors give no unique rotation axis. Planar
+            // NH2 also retains both explicit H, as in the native geometry test.
+            if (heavy == 1 && hbond_donor_rotatable_geom(t, static_cast<int>(hs.size()),
+                    xyz(d),xyz(x),xyz(hs.front()),hs.size()>1 ? xyz(hs[1]) : nullptr)) {
+                if (!(std::hypot(xyz(d)[0]-xyz(x)[0],xyz(d)[1]-xyz(x)[1],xyz(d)[2]-xyz(x)[2]) > 1e-6))
+                    throw std::runtime_error("Invalid ligand donor axis at " + std::to_string(off+d));
+                pairs.insert(pairs.end(), {d, -1-x});
+                ++cones;
+            } else {
+                for (int h : hs) pairs.insert(pairs.end(), {d, h});
+            }
+        }
+        rows[i] = std::move(pairs);
+    }
+    return cones;
+}
+
+namespace {
+
+struct ResolvedHBondSite {
+    ReceptorHBondSite geometry;
+    int id, nh, antecedent;
+    std::string hids;
+};
+
+ResolvedHBondSite resolve_hbond_site(SqliteDB& receptor, const AtomTypeProps& types,
+                                     const std::string& spec, bool reverse) {
+    std::istringstream input(spec);
+    std::array<std::string, 4> fields;
+    for (auto& field : fields) {
+        if (!std::getline(input, field, ':') || field.empty())
+            throw std::invalid_argument("Expected chain:resid:resname:atom and optional donor H");
+    }
+    std::string hname;
+    if (!input.eof() && (reverse || !std::getline(input,hname,':') || hname.empty() || !input.eof()))
+        throw std::invalid_argument("Invalid receptor_hbond selector: " + spec);
+    int resid;
+    const auto& res = fields[1];
+    const auto parsed = std::from_chars(res.data(), res.data() + res.size(), resid);
+    if (parsed.ec != std::errc{} || parsed.ptr != res.data() + res.size())
+        throw std::invalid_argument("Invalid receptor_hbond residue: " + spec);
+
+    // The cropped receptor has discarded explicit H atoms and renumbered its
+    // heavy atoms. Use original enriched particle IDs for both directions.
+    std::array<Real,12> dh{};
+    int site_type = -1;
+    auto read_atom = [&](const std::string& name, int slot) {
+        SqliteStmt q(receptor.db,
+            "SELECT p.id, p.anum, a.vina_type, p.x, p.y, p.z FROM particle p "
+            "LEFT JOIN ud2_atom_props a ON a.atom_id=p.id "
+            "WHERE p.chain=? AND p.resid=? AND p.resname=? AND p.name=?");
+        sqlite3_bind_text(q.stmt, 1, fields[0].c_str(), -1, SQLITE_STATIC);
+        sqlite3_bind_int(q.stmt, 2, resid);
+        sqlite3_bind_text(q.stmt, 3, fields[2].c_str(), -1, SQLITE_STATIC);
+        sqlite3_bind_text(q.stmt, 4, name.c_str(), -1, SQLITE_STATIC);
+        if (!q.step()) throw std::runtime_error("Missing " + name + " for receptor_hbond " + spec);
+        const int id = read_index(q, 0, "particle.id");
+        const int anum = read_index(q, 1, "particle.anum");
+        const int type = read_index(q, 2, "ud2_atom_props.vina_type");
+        if (type >= types.num_types || type > VN_TYPE_Met_D ||
+            !matches_element(type, anum, AtomSource::receptor) ||
+            (slot == 0 ? (!(reverse ? types.is_acceptor[type] : types.is_donor[type]) ||
+                          (anum != 7 && anum != 8)) : anum != 1) ||
+            !finite_fields(q, 3))
+            throw std::runtime_error("Invalid typed atom or coordinates for receptor_hbond " + spec);
+        if (slot == 0) site_type = type;
+        for (int k = 0; k < 3; ++k) dh[3 * slot + k] = static_cast<Real>(q.col_dbl(3 + k));
+        if (q.step()) throw std::runtime_error("Ambiguous " + name + " for receptor_hbond " + spec);
+        return id;
+    };
+    const int site = read_atom(fields[3], 0);
+    std::vector<int> hydrogens;
+    int heavy = 0, antecedent = -1;
+    std::array<Real,3> x{};
+    if (!reverse && !hname.empty()) {
+        hydrogens.push_back(read_atom(hname, 1));
+    } else if (!reverse) {
+        SqliteStmt linked(receptor.db,
+            "SELECT p.id,p.anum,p.name,p.x,p.y,p.z FROM bond b LEFT JOIN particle p ON "
+            "p.id=CASE WHEN b.p0=?1 THEN b.p1 ELSE b.p0 END "
+            "WHERE b.p0=?1 OR b.p1=?1 ORDER BY p.id");
+        sqlite3_bind_int(linked.stmt, 1, site);
+        while (linked.step()) {
+            const int id = read_index(linked, 0, "particle.id");
+            const int anum = read_index(linked, 1, "particle.anum");
+            if (anum != 1) {
+                if (anum < 2 || anum > 118 || id == site || id == antecedent || !finite_fields(linked,3))
+                    throw std::runtime_error("Invalid donor antecedent for bias.donor " + spec);
+                ++heavy;
+                antecedent = id;
+                for (int k = 0; k < 3; ++k) x[k] = static_cast<Real>(linked.col_dbl(3+k));
+                continue;
+            }
+            if (hydrogens.size() >= 3 || read_atom(linked.col_str(2), int(hydrogens.size())+1) != id)
+                throw std::runtime_error("Invalid bonded H for bias.donor " + spec);
+            hydrogens.push_back(id);
+        }
+        if (hydrogens.empty()) throw std::runtime_error("Missing explicit H for bias.donor " + spec);
+    }
+    std::string hids;
+    for (size_t i = 0; i < hydrogens.size(); ++i) {
+        const int h = hydrogens[i];
+        SqliteStmt bond(receptor.db, "SELECT p0,p1 FROM bond WHERE p0=?1 OR p1=?1");
+        sqlite3_bind_int(bond.stmt, 1, h);
+        if (!bond.step())
+            throw std::runtime_error("Missing explicit bond for bias.donor " + spec);
+        const int p0 = read_index(bond, 0, "bond.p0");
+        const int p1 = read_index(bond, 1, "bond.p1");
+        if (!((p0 == h && p1 == site) || (p0 == site && p1 == h)) || bond.step())
+            throw std::runtime_error("Expected exactly one bond from H to donor for bias.donor " + spec);
+        checked_dh_length(dh.data(),dh.data()+3*(i+1));
+        if (i) hids += ",";
+        hids += std::to_string(h);
+    }
+
+    // Only automatic mode considers a cone. Validate all prepared H first,
+    // then represent every mobile H on the same axis by one optimum per A.
+    const bool receptor_cone = heavy == 1 &&
+        hbond_donor_rotatable_geom(site_type, static_cast<int>(hydrogens.size()),
+                                   dh.data(), x.data(), dh.data()+3,
+                                   hydrogens.size()>1 ? dh.data()+6 : nullptr);
+    if (receptor_cone) {
+        if (!(std::hypot(dh[0]-x[0],dh[1]-x[1],dh[2]-x[2]) > 1e-6))
+            throw std::runtime_error("Invalid donor axis for bias.donor " + spec);
+        std::fill(dh.begin()+3, dh.end(), Real(0));
+        std::copy(x.begin(), x.end(), dh.begin()+3);
+    }
+
+    ResolvedHBondSite result{{}, site, static_cast<int>(hydrogens.size()),
+                             heavy == 1 ? antecedent : -1, hids};
+    std::copy(dh.begin(), dh.end(), result.geometry.dh);
+    result.geometry.nh = receptor_cone ? 1 : result.nh;
+    result.geometry.cone = receptor_cone;
+    return result;
+}
+
+struct HBondPartners {
+    std::vector<std::vector<int>> rows;
+    size_t count = 0, empty = 0, pairs = 0, cones = 0;
+};
+
+HBondPartners read_hbond_partners(SqliteDB& ligand, const UDFlexMolList& ligands,
+                                  const AtomTypeProps& types, bool reverse) {
+    const std::string table = reverse ? "ud2_hbond_donor" : "ud2_hbond_acceptor";
+    if (!table_exists(ligand.db, table.c_str()))
+        throw std::runtime_error("receptor_hbond requires the ligand " + table + " table");
+    std::vector<MolBoundary> bounds;
+    if (table_exists(ligand.db, "ud2_molecules")) bounds = read_mol_boundaries(ligand.db);
+    else if (ligands.size() == 1) bounds.push_back({0, "", 0, ligands.front().natom});
+    if (bounds.empty() || bounds.size() != ligands.size())
+        throw std::runtime_error("Ligand count mismatch loading " + table);
+    std::map<int, size_t> starts;
+    for (size_t i = 0; i < bounds.size(); ++i) {
+        if (bounds[i].natom != ligands[i].natom ||
+            !starts.emplace(bounds[i].atom_offset, i).second)
+            throw std::runtime_error("Invalid ligand atom ranges loading " + table);
+    }
+    std::vector<std::vector<int>> candidates(ligands.size());
+    SqliteStmt rows(ligand.db, "SELECT atom_id FROM " + table + " ORDER BY atom_id");
+    size_t count = 0;
+    while (rows.step()) {
+        const int id = read_index(rows, 0, "H-bond candidate atom_id");
+        auto it = starts.upper_bound(id);
+        if (it == starts.begin()) throw std::runtime_error("Orphan " + table + ".atom_id");
+        const size_t i = std::prev(it)->second;
+        const int atom = id - bounds[i].atom_offset;
+        if (atom >= bounds[i].natom || types.is_hydrogen[ligands[i].vina_types.at(atom)] ||
+            (!candidates[i].empty() && candidates[i].back() == atom))
+            throw std::runtime_error("Invalid or repeated " + table + ".atom_id " + std::to_string(id));
+        candidates[i].push_back(atom);
+        ++count;
+    }
+    HBondPartners result;
+    result.count = count;
+    if (reverse) result.cones = ligand_donor_pairs(ligand.db, ligands, bounds, types, candidates);
+    for (const auto& row : candidates) {
+        if (row.empty()) ++result.empty;
+        if (reverse) result.pairs += row.size()/2;
+    }
+    result.rows = std::move(candidates);
+    return result;
+}
+
+} // anonymous namespace
+
+void read_receptor_hbond_bias(const std::string& receptor_path, const std::string& ligand_path,
+                              DockParam& params, UDFlexMolList& ligands, const AtomTypeProps& types) {
+    const bool multi = !params.hbond_sites.empty();
+    if (multi && (!params.hbond_donor.empty() || !params.hbond_acceptor.empty() ||
+                  params.hbond_sites.size() > MAX_HBOND_SITES))
+        throw std::invalid_argument("Invalid receptor_hbond site list or conflicting single-site options");
+    const auto single = std::make_pair(params.hbond_donor, params.hbond_acceptor);
+    const auto n = multi ? params.hbond_sites.size() : size_t(1);
+    SqliteDB receptor(receptor_path), ligand(ligand_path);
+    std::set<int> distinct;
+    std::vector<ReceptorHBondSite> resolved;
+    HBondPartners donors, acceptors;
+    bool need_donors = false, need_acceptors = false;
+    for (size_t i=0; i<n; ++i) {
+        const auto& site = multi ? params.hbond_sites[i] : single;
+        if (site.first.empty() == site.second.empty())
+            throw std::invalid_argument("Specify exactly one donor or acceptor for each receptor site");
+        const bool reverse = !site.second.empty();
+        const auto& spec = reverse ? site.second : site.first;
+        const auto r = resolve_hbond_site(receptor, types, spec, reverse);
+        if (!distinct.insert(r.id).second)
+            throw std::invalid_argument("Duplicate receptor_hbond particle for " + spec);
+        resolved.push_back(r.geometry);
+        if (reverse) {
+            if (!need_donors) donors = read_hbond_partners(ligand, ligands, types, true);
+            need_donors = true;
+            spdlog::info("receptor_hbond acceptor={} A={} donors={} zero_row_ligands={} explicit_pairs={} cones={}",
+                         spec,r.id,donors.count,donors.empty,donors.pairs-donors.cones,donors.cones);
+        } else {
+            if (!need_acceptors) acceptors = read_hbond_partners(ligand, ligands, types, false);
+            need_acceptors = true;
+            spdlog::info("receptor_hbond donor={} D={} H={} n_H={} acceptors={} zero_row_ligands={} cone={} X={}",
+                         spec,r.id,r.hids,r.nh,acceptors.count,acceptors.empty,r.geometry.cone,r.antecedent);
+        }
+    }
+    // Publish only after all sites and both partner tables have been validated.
+    for (size_t i=0; i<ligands.size(); ++i) {
+        auto& m = ligands[i];
+        if (need_donors) m.hbond_donor_pairs = std::move(donors.rows[i]);
+        else m.hbond_donor_pairs.clear();
+        if (need_acceptors) m.hbond_acceptors = std::move(acceptors.rows[i]);
+        else m.hbond_acceptors.clear();
+    }
+    const ReceptorHBondSite legacy = multi ? ReceptorHBondSite{} : resolved.front();
+    std::copy_n(legacy.dh, 12, params.hbond_dh);
+    params.hbond_nh = legacy.nh;
+    params.hbond_receptor_cone = legacy.cone;
+    if (multi) {
+        params.hbond_resolved = std::move(resolved);
+        spdlog::info("receptor_hbond sites={} aggregation={}",n,params.hbond_max ? "max" : "sum");
+    } else {
+        params.hbond_resolved.clear();
+    }
+}
+
+
+namespace {
+
+// Read the original particles, before receptor cropping or any ligand batch reorder.
+CationSite resolve_cation_site(sqlite3* db, const std::string& spec, std::set<int>& anchors) {
+    std::istringstream input(spec);
+    std::string chain, number, residue;
+    if (!std::getline(input, chain, ':') || chain.empty() || !std::getline(input, number, ':') ||
+        !std::getline(input, residue, ':') || !input.eof() || (residue != "ARG" && residue != "LYS"))
+        throw std::invalid_argument("Expected CHAIN:RESID:ARG or CHAIN:RESID:LYS for receptor_cation_pi");
+    int resid;
+    const auto parsed = std::from_chars(number.data(), number.data() + number.size(), resid);
+    if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size())
+        throw std::invalid_argument("Invalid cation residue: " + spec);
+
+    const bool arg = residue == "ARG";
+    const char* anchor = arg ? "CZ" : "CE";
+    std::map<std::string,int> atoms;
+    std::array<double,3> sum{};
+    SqliteStmt q(db, "SELECT p.name,p.id,p.anum,a.vina_type,p.x,p.y,p.z FROM particle p "
+                     "LEFT JOIN ud2_atom_props a ON a.atom_id=p.id "
+                     "WHERE p.chain=? AND p.resid=? AND p.resname=?");
+    sqlite3_bind_text(q.stmt, 1, chain.data(), static_cast<int>(chain.size()), SQLITE_STATIC);
+    sqlite3_bind_int(q.stmt, 2, resid);
+    sqlite3_bind_text(q.stmt, 3, residue.c_str(), -1, SQLITE_STATIC);
+    while (q.step()) {
+        const std::string name = q.col_str(0);
+        const bool nitrogen = arg ? (name == "NE" || name == "NH1" || name == "NH2") : name == "NZ";
+        if (!nitrogen && name != anchor) continue;
+        const int id = read_index(q, 1, "particle.id");
+        const int anum = read_index(q, 2, "particle.anum");
+        const int type = read_index(q, 3, "ud2_atom_props.vina_type");
+        if (!atoms.emplace(name,id).second || anum != (nitrogen ? 7 : 6) ||
+            type > VN_TYPE_Met_D || !matches_element(type, anum, AtomSource::receptor) ||
+            (nitrogen && type != VN_TYPE_N_D && type != VN_TYPE_N_DA) || !finite_fields(q, 4))
+            throw std::runtime_error("Ambiguous or invalid receptor_cation_pi atom " + spec + ":" + name);
+        if (nitrogen) for (int j=0; j<3; ++j) sum[j] += q.col_dbl(4+j);
+    }
+    if (atoms.size() != (arg ? 4u : 2u))
+        throw std::runtime_error("Incomplete receptor_cation_pi site " + spec);
+    const int carbon = atoms.at(anchor);
+    if (!anchors.insert(carbon).second)
+        throw std::invalid_argument("Duplicate receptor_cation_pi site " + spec);
+    SqliteStmt edges(db, "SELECT CASE WHEN p0=?1 THEN p1 ELSE p0 END FROM bond WHERE p0=?1 OR p1=?1");
+    sqlite3_bind_int(edges.stmt, 1, carbon);
+    std::set<int> linked;
+    while (edges.step()) {
+        if (!linked.insert(read_index(edges, 0, "cation bond")).second)
+            throw std::runtime_error("Duplicate cation bond in " + spec);
+    }
+    for (const auto& atom : atoms)
+        if (atom.first != anchor && !linked.count(atom.second))
+            throw std::runtime_error("Missing cation bond to " + atom.first + " in " + spec);
+    CationSite result{};
+    for (int j=0; j<3; ++j) result.xyz[j] = static_cast<Real>(sum[j] / (arg ? 3 : 1));
+    return result;
+}
+
+// Ligand preparation perceives aromaticity. Validate the supplied cycles against
+// the enriched graph and atom flags, allowing shared atoms between fused rings.
+std::vector<std::vector<RingBiasRow>> read_cation_rings(sqlite3* db, const UDFlexMolList& ligands) {
+    if (!table_exists(db, "ud2_cation_pi_atoms"))
+        throw std::runtime_error("receptor_cation_pi requires the ligand ud2_cation_pi_atoms table");
+    std::vector<MolBoundary> bounds;
+    if (table_exists(db, "ud2_molecules")) bounds = read_mol_boundaries(db);
+    else if (ligands.size() == 1) bounds.push_back({0, "", 0, ligands.front().natom});
+    if (bounds.empty() || bounds.size() != ligands.size())
+        throw std::runtime_error("Ligand count mismatch loading ud2_cation_pi_atoms");
+    std::map<int,size_t> starts;
+    for (size_t i=0; i<bounds.size(); ++i) {
+        if (bounds[i].natom != ligands[i].natom || !starts.emplace(bounds[i].atom_offset, i).second)
+            throw std::runtime_error("Invalid ligand atom ranges loading ud2_cation_pi_atoms");
+    }
+    int previous_end = 0;
+    for (const auto& entry : starts) {
+        if (entry.first < previous_end) throw std::runtime_error("Overlapping ligand atom ranges");
+        previous_end = entry.first + bounds[entry.second].natom;
+    }
+
+    std::vector<std::vector<RingBiasRow>> result(ligands.size());
+    SqliteStmt rows(db, "SELECT ring_row,pos,atom_id FROM ud2_cation_pi_atoms ORDER BY ring_row,pos");
+    if (!rows.step()) return result;
+    // One pass per table, including for an unindexed merged DMS.
+    std::set<int> charged;
+    SqliteStmt fc(db, "SELECT id FROM particle WHERE formal_charge IS NOT 0");
+    while (fc.step()) charged.insert(read_index(fc, 0, "charged particle"));
+    if (table_exists(db,"ud2_formal_charges")) {
+        SqliteStmt sparse(db, "SELECT atom_id FROM ud2_formal_charges WHERE formal_charge IS NOT 0");
+        while (sparse.step()) charged.insert(read_index(sparse, 0, "ud2_formal_charges.atom_id"));
+    }
+    std::set<std::pair<int,int>> edges;
+    SqliteStmt bonds(db, "SELECT p0,p1 FROM bond");
+    while (bonds.step()) {
+        int a = read_index(bonds, 0, "bond.p0"), b = read_index(bonds, 1, "bond.p1");
+        edges.emplace(std::min(a,b), std::max(a,b));
+    }
+    std::set<std::vector<int>> seen;
+    int row = 0;
+    bool more = true;
+    while (more) {
+        const int first = read_index(rows, 2, "ud2_cation_pi_atoms.atom_id");
+        auto it = starts.upper_bound(first);
+        if (it == starts.begin()) throw std::runtime_error("Orphan ud2_cation_pi_atoms.atom_id");
+        const size_t i = std::prev(it)->second;
+        const auto& m = ligands[i];
+        const int off = bounds[i].atom_offset;
+        RingBiasRow ring;
+        std::vector<int> ids;
+        do {
+            const int id = read_index(rows, 2, "ud2_cation_pi_atoms.atom_id");
+            const int atom = id - off;
+            if (read_index(rows, 0, "ring_row") != row || read_index(rows, 1, "pos") != ring.n ||
+                ring.n >= 6 || atom < 0 || atom >= m.natom || charged.count(id) ||
+                m.vina_types.at(atom) == VN_TYPE_H || !m.aromatic.at(atom))
+                throw std::runtime_error("Invalid receptor_cation_pi ring " + std::to_string(row));
+            ids.push_back(id);
+            ring.atoms[ring.n++] = atom;
+            more = rows.step();
+        } while (more && read_index(rows, 0, "ring_row") == row);
+        if (ring.n < 5) throw std::runtime_error("Expected five or six atoms in cation-pi ring");
+        for (int k=0; k<ring.n; ++k) {
+            const int a = ids[k], b = ids[(k+1) % ring.n];
+            if (!edges.count({std::min(a,b), std::max(a,b)}))
+                throw std::runtime_error("Missing cyclic bond in cation-pi ring " + std::to_string(row));
+        }
+        std::sort(ids.begin(),ids.end());
+        if (std::adjacent_find(ids.begin(),ids.end()) != ids.end() || !seen.insert(ids).second)
+            throw std::runtime_error("Repeated atom or duplicate cation-pi ring");
+        result[i].push_back(ring);
+        ++row;
+    }
+    return result;
+}
+
+} // anonymous namespace
+
+void read_receptor_cation_pi_bias(const std::string& receptor_path, const std::string& ligand_path,
+                                  DockParam& params, UDFlexMolList& ligands) {
+    if (params.cation_sites.empty() || params.cation_sites.size() > MAX_CATION_SITES)
+        throw std::invalid_argument("Invalid receptor_cation_pi site count");
+    SqliteDB receptor(receptor_path), ligand(ligand_path);
+    std::set<int> anchors;
+    std::vector<CationSite> resolved;
+    for (const auto& spec : params.cation_sites) {
+        const auto site = resolve_cation_site(receptor.db, spec, anchors);
+        resolved.push_back(site);
+        spdlog::info("receptor_cation_pi cation={} center=({},{},{})",
+                     spec, site.xyz[0], site.xyz[1], site.xyz[2]);
+    }
+    auto rings = read_cation_rings(ligand.db, ligands);
+    size_t total = 0, empty = 0;
+    for (size_t i=0; i<ligands.size(); ++i) {
+        total += rings[i].size();
+        if (rings[i].empty()) ++empty;
+        ligands[i].cation_rings = std::move(rings[i]);
+    }
+    params.cation_resolved = std::move(resolved);
+    spdlog::info("receptor_cation_pi sites={} aggregation={} rings={} zero_row_ligands={}",
+                 params.cation_sites.size(), params.cation_max ? "max" : "sum", total, empty);
+}
 
 /// Rows of one molecule-keyed table (ud2_root_atoms, ud2_torsions, ...) grouped by molecule_id.
 /// The protocol runner writes these tables without a molecule_id index, so a "WHERE molecule_id = k"

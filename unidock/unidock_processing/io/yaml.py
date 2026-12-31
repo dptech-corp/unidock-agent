@@ -35,6 +35,7 @@ class AdvancedConfig(BaseModel):
     randomize: bool = True
     mc_steps: int = 40
     opt_steps: int = -1
+    population_evaluations: StrictInt = Field(default=61, ge=2, le=512)
     refine_steps: int = 5
     refine_top_k: StrictInt = Field(default=32, ge=-1, le=2**31 - 1)
     num_pose: int = 10
@@ -56,8 +57,14 @@ class SettingsConfig(BaseModel):
     )
     task: str = 'screen'
     search_mode: str = 'balance'
+    population_search: Literal['off', 'diverse', 'score', 'random'] = 'off'
     cnn_rescore: bool = False
     cnn_ranking: Literal["blend", "raw"] = "raw"
+
+    @field_validator('population_search', mode='before')
+    def normalize_population_search(cls, value):
+        # PyYAML parses an unquoted 'off' as False.
+        return 'off' if value is False else value
 
     @field_validator('box_size')
     def validate_box_size(cls, v):
@@ -100,11 +107,12 @@ def build_config_mapping(plugin_classes: List[Type[Plugin]]) -> ConfigMapping:
         ('Required', 'required', RequiredConfig,
          ['receptor', 'ligand', 'ligand_batch', 'center']),
         ('Advanced', 'advanced', AdvancedConfig, [
-         'exhaustiveness', 'randomize', 'mc_steps', 'opt_steps',
+         'exhaustiveness', 'randomize', 'mc_steps', 'opt_steps', 'population_evaluations',
          'refine_steps', 'refine_top_k', 'num_pose', 'rescore_pool', 'rmsd_limit', 'energy_range',
          'seed', 'use_tor_lib', 'ff_minimize_steps', 'ff_minimize_mode']),
         ('Hardware', 'hardware', HardwareConfig, ['n_cpu', 'gpu_device_id']),
-        ('Settings', 'settings', SettingsConfig, ['box_size', 'task', 'search_mode', 'cnn_rescore', 'cnn_ranking']),
+        ('Settings', 'settings', SettingsConfig,
+         ['box_size', 'task', 'search_mode', 'population_search', 'cnn_rescore', 'cnn_ranking']),
         ('Preprocessing', 'preprocessing', PreprocessingConfig, [
          name for name in PreprocessingConfig.model_fields
          if DEPRECATED_PREPROCESSING_KEYS.get(name) not in installed]),
@@ -180,6 +188,11 @@ def build_unidock_model(mapping: ConfigMapping, missing: Dict[str, str], plugin_
         @classmethod
         def from_dict(cls, data: Dict[str, Any]) -> 'UnidockConfig':
             """Create UnidockConfig from a dictionary."""
+            # Misplaced search controls must not silently switch to a different workload.
+            for key, block in (("population_search", "Settings"), ("population_evaluations", "Advanced")):
+                if key in data or any(name != block and isinstance(obj, dict) and key in obj
+                                      for name, obj in data.items()):
+                    raise ValueError(f"Place {key} under {block}")
             check_blocks_without_plugin(data, missing)
             processed_data = {}
             for dict_key, attr_name, model_cls, _ in mapping:
@@ -201,6 +214,11 @@ def build_unidock_model(mapping: ConfigMapping, missing: Dict[str, str], plugin_
                 if plugin is not None:
                     kwargs_dict.setdefault('plugins', []).append(plugin)
                     continue
+                # Never silently drop an explicit receptor-site request.
+                bias_type = getattr(config, 'bias_type', None)
+                if attr_name == 'bias' and bias_type in ('receptor_hbond', 'receptor_cation_pi'):
+                    raise RuntimeError(f"The installed bias plugin declined {bias_type}. "
+                                       "Use a bias provider that supports the requested receptor sites.")
                 for field_name in field_names:
                     kwargs_dict[field_name] = getattr(config, field_name)
 
@@ -211,6 +229,10 @@ def build_unidock_model(mapping: ConfigMapping, missing: Dict[str, str], plugin_
             # The runner chooses the cutoff after CLI overrides and plugin setup.
             if "rmsd_limit" not in self.advanced.model_fields_set:
                 kwargs_dict.pop("rmsd_limit")
+            if "population_search" not in self.settings.model_fields_set:
+                kwargs_dict.pop("population_search")
+            if "population_evaluations" not in self.advanced.model_fields_set:
+                kwargs_dict.pop("population_evaluations")
             return kwargs_dict
 
     return UnidockConfig

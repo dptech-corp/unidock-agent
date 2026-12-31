@@ -11,6 +11,7 @@ void build_bonded_h_topo(BondedHTopo& topo, const Real* coords, const int* vn_ty
 void free_bonded_h_topo(BondedHTopo& topo);
 #include "myutils/errors.h"
 #include <cstring>
+#include <stdexcept>
 
 // Host mirror of one device arena: put() lands at the same offset it would have on the device and
 // upload() sends the whole arena with one cudaMemcpy, replacing many small synchronous copies.
@@ -102,6 +103,14 @@ void DockTask::cp_to_cpu(){
 
 
 void DockTask::alloc_device(){
+#ifdef UD2_GPU_BIAS_OFF
+    if (dock_param.bias_type == BT_RECEPTOR_CATION_PI)
+        throw std::invalid_argument("receptor_cation_pi requires a CUDA build with bias enabled");
+    if (dock_param.bias_type == BT_RECEPTOR_HBOND)
+        throw std::invalid_argument("receptor_hbond requires a CUDA build with bias enabled");
+    if (dock_param.population_search && dock_param.bias_type != BT_NO)
+        throw std::invalid_argument("Population alignment requires a CUDA build with bias enabled");
+#endif
     spdlog::info("Memory Allocation on GPU...");
     checkCUDA(cudaDeviceSynchronize());
     //======================= constants =======================
@@ -307,14 +316,15 @@ void DockTask::alloc_device(){
     TorsionPenaltyRow* p_tors_cu = flex_param_list_tors_cu;
     // aromatic-ring bias rows (RingBiasTerm), one pooled arena sliced per ligand; nothing is allocated without rows
     size_t size_ring_all = 0;
-    for (int i = 0; i < nflex; i++) size_ring_all += udflex_mols[i].ring.rows.size();
+    for (int i = 0; i < nflex; i++) size_ring_all += udflex_mols[i].search_rings(dock_param.bias_type).size();
     flex_param_list_ring_cu = nullptr;
     if (size_ring_all > 0) checkCUDA(cudaMalloc(&flex_param_list_ring_cu, size_ring_all * sizeof(RingBiasRow)));
     RingBiasRow* p_ring_cu = flex_param_list_ring_cu;
     // position-bias rows, a separate pooled pair of arenas sliced per ligand (same layout as task_cpu.cpp)
     size_t size_bias_int_all = 0, size_bias_real_all = 0;
     for (int i = 0; i < nflex; i++){
-        size_bias_int_all += udflex_mols[i].natom * 2;
+        const auto& m = udflex_mols[i];
+        size_bias_int_all += m.natom * 2 + m.hbond_acceptors.size() + m.hbond_donor_pairs.size();
         size_bias_real_all += udflex_mols[i].bias.rows.size() * 5;
     }
     checkCUDA(cudaMalloc(&flex_param_list_bias_int_cu, std::max(size_bias_int_all, (size_t)1) * sizeof(int)));
@@ -348,11 +358,12 @@ void DockTask::alloc_device(){
             p_tors_cu += m.torsion_penalties.size();
         }
 
-        fp.terms.ring.n = static_cast<int>(m.ring.rows.size());
+        const auto& rings = m.search_rings(dock_param.bias_type);
+        fp.terms.ring.n = static_cast<int>(rings.size());
         if (fp.terms.ring.n > 0){
             fp.terms.ring.rows = p_ring_cu;
-            param_ring.put(p_ring_cu, m.ring.rows.data(), m.ring.rows.size() * sizeof(RingBiasRow));
-            p_ring_cu += m.ring.rows.size();
+            param_ring.put(p_ring_cu, rings.data(), rings.size() * sizeof(RingBiasRow));
+            p_ring_cu += rings.size();
         }
 
         fp.intra_start = p_int_cu;
@@ -437,6 +448,15 @@ void DockTask::alloc_device(){
                 param_bias_real.put(p_bias_real_cu, vals.data(), vals.size() * sizeof(Real));
             }
             p_bias_int_cu += m.natom * 2;
+            auto put_partners = [&](const std::vector<int>& ids, ReceptorHBondTerm& term) {
+                if (ids.empty()) { term = {}; return; }
+                const int count = static_cast<int>(ids.size());
+                term = {p_bias_int_cu, count};
+                param_bias_int.put(p_bias_int_cu, ids.data(), count * sizeof(int));
+                p_bias_int_cu += count;
+            };
+            put_partners(m.hbond_acceptors, fp.terms.receptor);
+            put_partners(m.hbond_donor_pairs, fp.terms.ligand_donors);
             p_bias_real_cu += vals.size();
         }
 

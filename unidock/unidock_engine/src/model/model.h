@@ -11,6 +11,8 @@
 #include <string>
 #include <set>
 #include <map>
+#include <optional>
+#include <utility>
 #include <spdlog/spdlog.h>
 
 #include "myutils/common.h"
@@ -288,7 +290,9 @@ const std::array<std::string, 2> SCOREFUNC_NAMES = {"vina", "gaff2"};
 enum BiasType{
     BT_NO,
     BT_POS,
-    BT_ALIGN
+    BT_ALIGN,
+    BT_RECEPTOR_HBOND,
+    BT_RECEPTOR_CATION_PI
 };
 
 enum FFMinimizeMode {
@@ -342,8 +346,36 @@ struct RingBiasParams{
 struct SearchPolicy{
     bool randomize = true;                // = DockParam::randomize (Advanced.randomize; the binary turns it off under constraint docking)
     bool static_root = false;             // = DockParam::constraint_docking: no translation / orientation DOF (Settings.constraint_docking)
-    bool keep_template_hydrogens = false; // the input hydrogens are kept, no hydrogen placement: constraint docking or an active bias
+    bool keep_template_hydrogens = false; // preserve input ligand H for a static root, BT_ALIGN or BT_POS
     bool use_torsion_ranges = false;      // torsion-library ranges in the search (Advanced.tor_lib / use_tor_lib)
+};
+
+// Gates for the external atom/ring potential only. The host diagnostic always
+// uses the full configured potential, independent of the selection objective.
+struct BiasStages {
+    bool search = true;
+    bool rescore = true;    // YAML default follows search, before GRID clustering
+    bool refinement = true;
+    bool ranking = true;
+    // Absolute scale of the external potential in analytic refinement only.
+    std::optional<Real> refinement_bias_k;
+
+    Real refinement_k(Real base_k) const {
+        return refinement ? refinement_bias_k.value_or(base_k) : Real(0);
+    }
+};
+
+// Bounded storage for the run-wide CPU and CUDA score settings.
+constexpr int MAX_CATION_SITES = 8;
+struct CationSite {
+    Real xyz[3]{}; // receptor nitrogen centroid, in the input coordinate frame
+};
+
+constexpr int MAX_HBOND_SITES = 8;
+struct ReceptorHBondSite {
+    Real dh[12]{}; // receptor position followed by explicit H or the cone axis atom
+    int nh = 0;    // zero for a receptor acceptor, one for a cone
+    bool cone = false;
 };
 
 struct DockParam{
@@ -354,6 +386,12 @@ struct DockParam{
     bool randomize = true; // mirrored by policy.randomize; set both through config/parse.h set_randomize
     int mc_steps = 20; // MC steps
     int opt_steps = -1; // optimization steps in MC process. Zero if only pure MC search is required.
+    // Experimental CUDA grid search: mc_steps counts reseeding rounds after the initial population.
+    int population_search = 0; // 0 off, 1 diverse parents, 2 score-only parents, 3 independent restarts
+    int population_evaluations = 61; // per local solve, including the initial evaluation and line-search trials
+    static constexpr bool valid_population_width(int width) {
+        return width == 512 || width == 1024 || width == 2048;
+    }
     int refine_steps = 5; // optimization steps after MC, namely a pure local refinement
     // 0 skips final refinement, -1 refines all representatives. Positive limits apply
     // to CUDA grid search and are raised to at least max(num_pose, rescore_pool).
@@ -400,8 +438,20 @@ struct DockParam{
     Box inner_box;
     bool use_inner_box = false;
     BiasType bias_type = BT_NO; // with bias_k the run's TermSettings (score/terms.h); set through config/parse.h set_bias
-    Real bias_k = 0.3;          // (policy.keep_template_hydrogens follows them)
+    Real bias_k = 0.3;          // strength is independent of the ligand H placement policy
     RingBiasParams ring_bias;   // the ring term's parameters (bias: ring: {k, s, d0}); its rows are per ligand (UDFlexMol::ring)
+    BiasStages bias_stages;
+    std::string hbond_donor;   // chain:resid:resname:donor[:hydrogen]
+    std::string hbond_acceptor; // chain:resid:resname:acceptor
+    Real hbond_dh[12]{};      // site followed by up to three H, or the cone antecedent X (angstrom)
+    int hbond_nh = 1;         // 0 for an acceptor, 1 for a cone, otherwise explicit H count
+    bool hbond_receptor_cone = false;
+    std::vector<std::pair<std::string,std::string>> hbond_sites; // one of donor, acceptor per entry
+    std::vector<ReceptorHBondSite> hbond_resolved;
+    bool hbond_max = false;
+    std::vector<std::string> cation_sites;
+    std::vector<CationSite> cation_resolved;
+    bool cation_max = false;
     SearchPolicy policy;        // what the search may move / keeps; the readers of constraint docking use policy.static_root
     bool angular_hbond = true;
     // CUDA GRID path (src/cuda/maps.cuh): precomputed receptor maps for the MC kernel
@@ -544,6 +594,14 @@ struct UDFlexMol{
     std::vector<Real> r1_plus_r2_intra; // vdW radii summations of each pair, intra part
     std::vector<Real> r1_plus_r2_inter; // vdW radii summations of each pair, inter part
     PositionBiasRows bias; // position-bias data from ud2align (ud2_bias table)
+    std::vector<int> hbond_acceptors; // unique ligand-local atoms from ud2_hbond_acceptor
+    // One [D,H] pair per fixed H, or one [D,-1-X] per mobile donor with antecedent X.
+    std::vector<int> hbond_donor_pairs;
+    std::vector<RingBiasRow> cation_rings; // ligand cycles only, no template parameters
+    // Mutually exclusive modes share the compact ring upload and indexing.
+    const std::vector<RingBiasRow>& search_rings(int type) const {
+        return type == BT_RECEPTOR_CATION_PI ? cation_rings : ring.rows;
+    }
     RingBiasRows ring;     // aromatic-ring bias rows from ud2align (ud2_ring_bias tables), empty without them
 };
 

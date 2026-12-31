@@ -157,13 +157,38 @@ void DockTask::prepare_fixed_poses(){
 }
 
 void DockTask::select_search_candidates(){
+    // alloc_device initializes the complete settings afresh for each batch.
+    // Stage switches are ordered between completed launches. No flag is cached
+    // across tasks and the configured bias remains available for diagnostics.
+    const auto& stages = dock_param.bias_stages;
+    const auto base = term_settings_of(dock_param);
+    auto active = base;
+    auto apply_bias = [&](const TermSettings& settings) {
+        if (dock_param.bias_type == BT_NO ||
+            (active.bias_type == settings.bias_type && active.bias_k == settings.bias_k)) return;
+#if USE_CUDA
+        upload_term_settings(settings);
+#else
+        for (int i = 0; i < nflex; ++i) flex_param_list_cu[i].terms.settings = settings;
+#endif
+        active = settings;
+    };
+    apply_bias(term_settings_of(dock_param, stages.search));
     run_search();
 #if USE_CUDA
     // Rank the grid search results by their analytic energies before clustering.
-    if (use_grid_now) run_rescore();
+    if (use_grid_now) {
+        apply_bias(term_settings_of(dock_param, stages.rescore));
+        run_rescore();
+    }
 #endif
     run_cluster();
-    if (dock_param.refinement_enabled()) run_refine();
+    if (dock_param.refinement_enabled()) {
+        apply_bias(refinement_term_settings(dock_param));
+        run_refine();
+    }
+    // Restore the original settings without recomputing the energies used by run_filter.
+    apply_bias(base);
     run_filter();
     run_place_h();
 }
@@ -235,6 +260,10 @@ void DockTask::prepare_vina(){
  * One Step of MC to mutate?
  */
 void DockTask::run_search(){
+    if (dock_param.population_search && (!use_grid_now || torlib_kernels ||
+                                        !DockParam::valid_population_width(dock_param.exhaustiveness))){
+        throw std::invalid_argument("Population search requires the CUDA grid, 512/1024/2048 starts and no torsion library");
+    }
     spdlog::info("Global Search (MC)...");
     // Advanced.rng_period: per-ligand stream slots on the device; nullptr keeps each ligand's slot in the launch
     int* rng_slots_cu = nullptr;
@@ -247,7 +276,8 @@ void DockTask::run_search(){
           *fix_mol_cu, flex_param_list_cu, *fix_param_cu,
           aux_poses_cu, aux_hessians_cu, aux_forces_cu,
           dock_param.mc_steps, dock_param.opt_steps, nflex, dock_param.exhaustiveness,
-          dock_param.seed, dock_param.randomize, use_grid_now, rng_slots_cu, torlib_kernels);
+          dock_param.seed, dock_param.randomize, use_grid_now, rng_slots_cu, torlib_kernels,
+          dock_param.population_search, dock_param.population_evaluations);
     if (rng_slots_cu){
         checkCUDA(cudaFree(rng_slots_cu));
     }
@@ -315,7 +345,7 @@ void DockTask::run_filter(){
         std::sort(sorted_indices.begin(), sorted_indices.end(),
         [this, &clustered_inds](int a, int b) { return this->flex_pose_list_res[clustered_inds[a]].energy < this->flex_pose_list_res[clustered_inds[b]].energy; });
 
-        // UD2_LOG_POSE_ENERGY set: log each clustered pose energy (search / refinement energy, bias included)
+        // Log the last stage's energy, including bias only when active in that stage.
         if (std::getenv("UD2_LOG_POSE_ENERGY") != nullptr){
             for (auto& j: sorted_indices){
                 spdlog::info("pose_energy ligand {} name {} pose {} energy {:.9g}", i, udflex_mols[i].name,
@@ -487,14 +517,13 @@ void DockTask::run_score(){
 
         // Order the output poses by the pose-selection score, so the first pose is the chosen one
         // even when the reported affinity comes from a different function.
-        // A biased run (bias type set) orders them by vina_pose_score + the candidate's bias energy, the search's atom
+        // With bias.ranking enabled, sort by vina_pose_score + the candidate's bias energy, the search's atom
         // and ring terms evaluated here on the host (score/terms.h HostTermSet) at the coordinates score() rescores,
         // so the pose the bias pulled onto the template is not displaced by a better-scoring unaligned one (plan
         // step 7). vina_pose_score (rot_vec[2]), the decomposition and every energy stay unbiased; the affinity
         // pass takes its reference intra from the written top pose, the first of this order, as in an unbiased run,
         // so when the bias changes the top-1 every affinity of the ligand is relative to
-        // the new top pose. The bias energy is written as ud2_bias_energy. An unbiased run sorts by vina_pose_score
-        // alone, as before.
+        // the new top pose. With bias.ranking disabled we still report ud2_bias_energy.
         const bool biased = dock_param.bias_type != BT_NO;
         std::unique_ptr<HostTermSet> host_terms;
         if (biased) host_terms = std::make_unique<HostTermSet>(mol, term_settings_of(dock_param));
@@ -510,7 +539,8 @@ void DockTask::run_score(){
         }
         if (dock_param.selected_poses.empty()) {
             auto selection_score = [&](int j) {
-                return biased ? scores[j].rot_vec[2] + pose_bias.at(j) : scores[j].rot_vec[2];
+                return biased && dock_param.bias_stages.ranking
+                    ? scores[j].rot_vec[2] + pose_bias.at(j) : scores[j].rot_vec[2];
             };
             std::stable_sort(filtered_pose_inds_list[i].begin(), filtered_pose_inds_list[i].end(),
                              [&](int a, int b){ return selection_score(a) < selection_score(b); });

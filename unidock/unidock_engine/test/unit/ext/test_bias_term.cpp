@@ -285,3 +285,220 @@ TEST_CASE("TermSet: the dispatch both kernels call; every term off adds nothing 
     REQUIRE(fp.terms.bias.inds == nullptr);
     REQUIRE_FALSE(fp.terms.active());
 }
+
+TEST_CASE("One fixed donor selects a single reward with symmetric tie gradients", "[bias_term][receptor_hbond]"){
+    using Catch::Matchers::WithinAbs;
+    DockParam dp;
+    dp.bias_type = BT_RECEPTOR_HBOND;
+    dp.hbond_dh[3] = 1;
+    dp.bias_k = Real(0.05);
+    UDFlexMol m;
+    m.natom = 2;
+    m.vina_types = {VN_TYPE_O_A, VN_TYPE_O_A};
+    m.hbond_acceptors = {0,1};
+    HostTermSet host(m, term_settings_of(dp));
+    Real x[6] = {3,0,0, 3,0,0};
+    REQUIRE_THAT(host.energy(x), WithinAbs(-6, 1e-6));
+    for (Real g : host.scratch_f) REQUIRE(g == 0);
+    x[0] = 0; x[3] = 1;
+    REQUIRE(host.energy(x) == 0);
+    for (Real g : host.scratch_f) REQUIRE(g == 0);
+
+    x[0] = x[3] = Real(2.45);  // both radial ramps are at their midpoints
+    REQUIRE_THAT(host.energy(x), WithinAbs(-1.5, 1e-5));
+    REQUIRE_THAT(host.scratch_f[0], WithinAbs(-9, 2e-5));
+    REQUIRE_THAT(host.scratch_f[3], WithinAbs(-9, 2e-5));
+    x[3] = 6;
+    REQUIRE_THAT(host.energy(x), WithinAbs(-1.5, 1e-5));
+    REQUIRE_THAT(host.scratch_f[0], WithinAbs(-18, 4e-5));
+    REQUIRE(host.scratch_f[3] == 0);
+
+    x[0] = Real(2.1); x[1] = Real(1.48); x[2] = Real(0.34);
+    const Real e = host.energy(x);
+    const auto gradient = host.scratch_f;
+    REQUIRE(e < 0);
+    std::reverse(m.hbond_acceptors.begin(),m.hbond_acceptors.end());
+    REQUIRE(host.energy(x) == e);
+    REQUIRE(host.scratch_f == gradient);
+    // Rotate 90 degrees about z, then translate all three points.
+    for (Real* pair : {dp.hbond_dh, x}) {
+        for (int i : {0,3}) {
+            const Real old = pair[i];
+            pair[i] = 7 - pair[i+1];
+            pair[i+1] = old - 2;
+            pair[i+2] += 4;
+        }
+    }
+    host.terms.settings = term_settings_of(dp);
+    REQUIRE_THAT(host.energy(x), WithinAbs(e, 2e-5));
+    REQUIRE_THAT(host.scratch_f[0], WithinAbs(-gradient[1], 3e-5));
+    REQUIRE_THAT(host.scratch_f[1], WithinAbs(gradient[0], 3e-5));
+    REQUIRE_THAT(host.scratch_f[2], WithinAbs(gradient[2], 3e-5));
+    dp.bias_stages.refinement_bias_k = Real(0.015);
+    host.terms.settings = refinement_term_settings(dp);
+    REQUIRE_THAT(host.energy(x), WithinAbs(0.3*e, 2e-5));
+    dp.bias_stages.refinement = false;
+    host.terms.settings = refinement_term_settings(dp);
+    REQUIRE(host.energy(x) == 0);
+}
+
+TEST_CASE("Multiple receptor H compete and reverse Cartesian gradients include the moving axis",
+          "[bias_term][receptor_hbond]"){
+    using Catch::Matchers::WithinAbs;
+    DockParam dp;
+    dp.bias_type = BT_RECEPTOR_HBOND;
+    dp.bias_k = Real(0.05);
+    dp.hbond_nh = 2;
+    dp.hbond_dh[3] = 1;
+    dp.hbond_dh[7] = 1;
+    UDFlexMol m;
+    m.natom = 2;
+    m.vina_types = {VN_TYPE_O_A, VN_TYPE_O_A};
+    m.hbond_acceptors = {1,0};
+    HostTermSet forward(m, term_settings_of(dp));
+    Real a[6] = {2.45,0,0, 0,2.45,0};
+    REQUIRE_THAT(forward.energy(a), WithinAbs(-1.5, 2e-5));
+    REQUIRE_THAT(forward.scratch_f[0], WithinAbs(-9, 5e-5));
+    REQUIRE_THAT(forward.scratch_f[4], WithinAbs(-9, 5e-5));
+    a[4] = 3;
+    REQUIRE_THAT(forward.energy(a), WithinAbs(-6, 1e-6));
+    std::swap_ranges(dp.hbond_dh+3,dp.hbond_dh+6,dp.hbond_dh+6);
+    forward.terms.settings = term_settings_of(dp);
+    std::reverse(m.hbond_acceptors.begin(),m.hbond_acceptors.end());
+    REQUIRE_THAT(forward.energy(a), WithinAbs(-6, 1e-6));
+
+    dp.hbond_nh = 0;
+    dp.hbond_dh[0] = 2.98; dp.hbond_dh[1] = 1.34; dp.hbond_dh[2] = 0.3;
+    m.hbond_acceptors.clear();
+    for (bool cone : {false,true}) {
+        CAPTURE(cone);
+        m.hbond_donor_pairs = {0,cone ? -2 : 1};
+        Real x[6] = {0,0,0, cone ? Real(-1.35) : Real(1),Real(0.2),Real(0.1)};
+        HostTermSet rev(m,term_settings_of(dp));
+        const Real e = rev.energy(x);
+        REQUIRE(e < 0);
+        REQUIRE(e > -6);
+        const auto grad = rev.scratch_f;
+        for (int j=0; j<6; ++j) {
+            const Real x0=x[j], h=Real(0.001);
+            x[j]=x0+h;
+            const Real plus=rev.energy(x);
+            x[j]=x0-h;
+            const Real minus=rev.energy(x);
+            x[j]=x0;
+            CHECK_THAT(grad[j],WithinAbs((plus-minus)/(2*h),0.006));
+        }
+    }
+}
+
+TEST_CASE("Multiple receptor sites aggregate per-site optima and honor stages",
+          "[bias_term][receptor_hbond]") {
+    using Catch::Matchers::WithinAbs;
+    DockParam dp;
+    dp.bias_type = BT_RECEPTOR_HBOND;
+    dp.bias_k = Real(.05);
+    dp.bias_stages.refinement_bias_k = Real(.015);
+    UDFlexMol m;
+    m.natom=3;
+    m.vina_types={VN_TYPE_O_DA,VN_TYPE_H,VN_TYPE_O_A};
+    m.hbond_acceptors={0,2};
+    m.hbond_donor_pairs={0,1};
+    ReceptorHBondSite forward, reverse;
+    forward.nh=2; forward.dh[3]=1; forward.dh[7]=1;
+    reverse.dh[0]=3; reverse.dh[1]=3;
+    dp.hbond_sites={{"D",""},{"","A"}};
+    dp.hbond_resolved={forward,reverse};
+    Real coords[]={3,0,0, 3,1,0, 0,3,0};
+    for (bool maximum : {false,true}) {
+        dp.hbond_max=maximum;
+        HostTermSet host(m,term_settings_of(dp));
+        REQUIRE_THAT(host.energy(coords),WithinAbs(maximum ? -6 : -12,1e-5));
+        host.terms.settings=refinement_term_settings(dp);
+        REQUIRE_THAT(host.energy(coords),WithinAbs(maximum ? -1.8 : -3.6,1e-5));
+        host.terms.settings=term_settings_of(dp,false);
+        REQUIRE(host.energy(coords)==0);
+    }
+    dp.hbond_max=false;
+    m.hbond_acceptors.clear();
+    REQUIRE(HostTermSet(m,term_settings_of(dp)).energy(coords)==-6);
+    m.hbond_donor_pairs.clear();
+    REQUIRE(HostTermSet(m,term_settings_of(dp)).energy(coords)==0);
+    m.hbond_acceptors={0,2};
+    dp.hbond_sites.resize(MAX_HBOND_SITES);
+    dp.hbond_resolved.assign(MAX_HBOND_SITES,forward);
+    for (int i=0; i<MAX_HBOND_SITES; ++i)
+        dp.hbond_resolved[i].dh[2]=dp.hbond_resolved[i].dh[5]=Real(.01)*i;
+    REQUIRE(HostTermSet(m,term_settings_of(dp)).energy(coords)==-6*MAX_HBOND_SITES);
+    dp.hbond_max=true;
+    REQUIRE(HostTermSet(m,term_settings_of(dp)).energy(coords)==-6);
+    dp.hbond_sites.emplace_back("other","");
+    dp.hbond_resolved.push_back(forward);
+    REQUIRE_THROWS(term_settings_of(dp));
+}
+
+TEST_CASE("Cation-pi Cartesian gradients, both faces, best ring, ties and degeneracy",
+          "[bias_term][receptor_cation_pi]") {
+    using Catch::Matchers::WithinAbs;
+    for (int n : {5,6}) {
+        UDFlexMol m;
+        m.natom=2*n;
+        m.vina_types.assign(m.natom,VN_TYPE_C_H);
+        std::vector<Real> xyz;
+        for (int r=0;r<2;++r) {
+            RingBiasRow row;
+            row.n=n;
+            for (int i=0;i<n;++i) {
+                row.atoms[i]=r*n+i;
+                const double a=6.283185307179586*i/n;
+                xyz.push_back(Real(cos(a)+r*8));
+                xyz.push_back(Real(sin(a)));
+                xyz.push_back(0);
+            }
+            m.cation_rings.push_back(row);
+        }
+        DockParam dp;
+        dp.bias_type=BT_RECEPTOR_CATION_PI;
+        dp.bias_k=Real(.05);
+        dp.bias_stages.refinement_bias_k=Real(.015);
+        dp.cation_sites={"X:12:ARG","X:24:LYS"};
+        CationSite a{{0,0,Real(4.3)}}, b{{8,0,Real(-4.3)}};
+        dp.cation_resolved={a,b};
+        HostTermSet host(m,term_settings_of(dp));
+        REQUIRE_THAT(host.energy(xyz.data()), WithinAbs(-12,2e-5));
+        host.terms.settings=refinement_term_settings(dp);
+        REQUIRE_THAT(host.energy(xyz.data()), WithinAbs(-3.6,2e-5));
+        host.terms.settings=term_settings_of(dp,false);
+        REQUIRE(host.energy(xyz.data())==0);
+        dp.cation_max=true;
+        host.terms.settings=term_settings_of(dp);
+        REQUIRE_THAT(host.energy(xyz.data()), WithinAbs(-6,2e-5));
+        dp.cation_resolved[0]=CationSite{{Real(.8),Real(-.7),Real(3.7)}};
+        dp.cation_resolved[1]=CationSite{{Real(7.6),Real(.4),Real(-4.9)}};
+        xyz[2]=Real(0.12);
+        double worst=0;
+        for (bool maximum : {false,true}) {
+            dp.cation_max=maximum;
+            host.terms.settings=term_settings_of(dp);
+            const Real e=host.energy(xyz.data());
+            const auto forces=host.scratch_f;
+            for (size_t j=0;j<xyz.size();++j) {
+                const Real x=xyz[j],h=Real(.002);
+                xyz[j]=x+h; const Real plus=host.energy(xyz.data());
+                xyz[j]=x-h; const Real minus=host.energy(xyz.data());
+                xyz[j]=x;
+                worst=std::max(worst,std::abs(double((plus-minus)/(2*h)-forces[j])));
+            }
+            auto& rows=m.cation_rings;
+            std::reverse(rows.begin(),rows.end());
+            for (auto& row : rows) std::reverse(row.atoms,row.atoms+n);
+            REQUIRE_THAT(host.energy(xyz.data()),WithinAbs(e,2e-5));
+        }
+        printf("[cation_pi] ring size %d Cartesian max FD error %.8g\n",n,worst);
+        CHECK(worst<0.004);
+        std::fill(xyz.begin(),xyz.end(),0);
+        REQUIRE(host.energy(xyz.data())==0);
+        for (auto f : host.scratch_f) REQUIRE(f==0);
+        m.cation_rings.clear();
+        REQUIRE(HostTermSet(m,term_settings_of(dp)).energy(xyz.data())==0);
+    }
+}

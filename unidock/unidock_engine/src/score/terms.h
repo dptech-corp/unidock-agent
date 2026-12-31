@@ -14,8 +14,11 @@
 #define UD2_SCORE_TERMS_H
 
 #include <algorithm>
+#include <stdexcept>
 #include <vector>
 #include "ext/bias/bias_term.h"
+#include "ext/bias/receptor_hbond.h"
+#include "ext/bias/receptor_cation_pi.h"
 #include "ext/bias/ring_term.h"
 
 /**
@@ -25,21 +28,60 @@
  * same DockParam, so its guard stays a constant-memory operand and not a global load through FlexParamVina.
  */
 struct TermSettings {
-    int  bias_type = BT_NO;   // BiasType: BT_NO / BT_POS / BT_ALIGN
+    int  bias_type = BT_NO;
     Real bias_k = 0.3;        // bias_k: scale of every bias row's V_set (atom rows and ring rows)
     RingBiasParams ring;      // the ring term's k, s, d0 (DockParam::ring_bias)
+    Real hbond_dh[12]{};
+    int hbond_nh = 1;
+    bool hbond_receptor_cone = false;
+    int site_count = 0;
+    bool hbond_max = false;
+    ReceptorHBondSite sites[MAX_HBOND_SITES]{};
+    int cation_count = 0;
+    bool cation_max = false;
+    CationSite cations[MAX_CATION_SITES]{};
 };
 
-/// The term settings of a run: the DockParam fields the config parser sets (config/parse.h set_bias).
-inline TermSettings term_settings_of(const DockParam& dock_param){
+#if USE_CUDA
+// Update only the extension terms, leaving native Vina and its angular H-bonds intact.
+void upload_term_settings(const TermSettings& settings);
+#endif
+
+/// Keep the full settings for host diagnostics even when the current optimizer omits bias.
+inline TermSettings term_settings_of(const DockParam& dock_param, bool bias_enabled = true){
     TermSettings s;
-    s.bias_type = static_cast<int>(dock_param.bias_type);   // BiasType has no fixed underlying type
+    s.bias_type = static_cast<int>(bias_enabled ? dock_param.bias_type : BT_NO);
     s.bias_k = dock_param.bias_k;
     s.ring = dock_param.ring_bias;
+    std::copy_n(dock_param.hbond_dh, 12, s.hbond_dh);
+    s.hbond_nh = dock_param.hbond_nh;
+    s.hbond_receptor_cone = dock_param.hbond_receptor_cone;
+    if (dock_param.hbond_resolved.size() > MAX_HBOND_SITES ||
+        dock_param.hbond_sites.size() != dock_param.hbond_resolved.size())
+        throw std::invalid_argument("Invalid or unresolved receptor H-bond sites");
+    s.site_count = static_cast<int>(dock_param.hbond_resolved.size());
+    s.hbond_max = dock_param.hbond_max;
+    std::copy(dock_param.hbond_resolved.begin(), dock_param.hbond_resolved.end(), s.sites);
+    if (dock_param.cation_resolved.size() > MAX_CATION_SITES ||
+        dock_param.cation_sites.size() != dock_param.cation_resolved.size() ||
+        (dock_param.bias_type == BT_RECEPTOR_CATION_PI && dock_param.cation_resolved.empty()))
+        throw std::invalid_argument("Invalid or unresolved receptor cation sites");
+    s.cation_count = static_cast<int>(dock_param.cation_resolved.size());
+    s.cation_max = dock_param.cation_max;
+    std::copy(dock_param.cation_resolved.begin(), dock_param.cation_resolved.end(), s.cations);
     return s;
 }
 
+inline TermSettings refinement_term_settings(const DockParam& dock_param) {
+    const Real k = dock_param.bias_stages.refinement_k(dock_param.bias_k);
+    auto settings = term_settings_of(dock_param, k != Real(0));
+    settings.bias_k = k;
+    return settings;
+}
+
 struct TermSet {
+    ReceptorHBondTerm receptor;       // ligand acceptor IDs
+    ReceptorHBondTerm ligand_donors;  // ligand D,H or D,-1-X pairs
     PositionBiasTerm bias;          // ext/bias: ud2align position bias (ud2_bias table)
     RingBiasTerm ring;              // ext/bias: ud2align aromatic-ring bias (ud2_ring_bias tables), scored under BT_ALIGN
     TermSettings settings;          // the CPU path's copy of the run's settings
@@ -47,12 +89,71 @@ struct TermSet {
     /// True when some term contributes under the settings s: the CUDA kernel's guard around accumulate_as and
     /// its tile.sync (a term with no rows for this ligand contributes nothing).
     SCOPE_INLINE bool active_as(const TermSettings& s) const {
+        if (s.bias_type == BT_RECEPTOR_CATION_PI)
+            return ring.n > 0 && s.cation_count > 0 && s.bias_k > 0;
+        if (s.bias_type == BT_RECEPTOR_HBOND)
+            return (receptor.n > 0 || ligand_donors.n > 0) && s.bias_k > 0;
         return bias_active_as(s) || ring_active_as(s);
     }
     /// The position bias contributes: a bias type and the ligand's row table (all atoms, possibly without rows).
-    SCOPE_INLINE bool bias_active_as(const TermSettings& s) const { return s.bias_type != BT_NO && bias.inds != nullptr; }
+    SCOPE_INLINE bool bias_active_as(const TermSettings& s) const {
+        return (s.bias_type == BT_POS || s.bias_type == BT_ALIGN) && bias.inds != nullptr;
+    }
     /// The ring bias contributes: Z-align bias and ring rows for this ligand (the October gate).
     SCOPE_INLINE bool ring_active_as(const TermSettings& s) const { return s.bias_type == BT_ALIGN && ring.n > 0; }
+
+    void bind_receptor_rows(const UDFlexMol& m) {
+        receptor = {m.hbond_acceptors.data(), static_cast<int>(m.hbond_acceptors.size())};
+        ligand_donors = {m.hbond_donor_pairs.data(), static_cast<int>(m.hbond_donor_pairs.size())};
+    }
+
+    // The sum uses one optimum per receptor atom. For max, first select
+    // winning sites, then average their subgradients at exact ties. Within
+    // each site the single-site calculation still shares tied triplets.
+    SCOPE_INLINE void accumulate_sites(const TermSettings& s, int lane, int stride,
+                                       const Real* coords, Real& energy, Real* aux_f) const {
+        unsigned winners = 0;
+        int tied_sites = 0;
+        if (s.hbond_max) {
+            Real best = 0;
+            for (int i = 0; i < s.site_count; ++i) {
+                const auto& site = s.sites[i];
+                const auto& rows = site.nh ? receptor : ligand_donors;
+                if (!rows.n) continue;
+                int ties;
+                const Real w = site.cone
+                    ? rows.maximum<true>(site.dh, 1, lane, stride, coords, ties)
+                    : rows.maximum(site.dh, site.nh, lane, stride, coords, ties);
+                if (w > best) {
+                    best = w;
+                    winners = 1u << i;
+                    tied_sites = 1;
+                } else if (w == best && w > 0) {
+                    winners |= 1u << i;
+                    ++tied_sites;
+                }
+            }
+            if (!tied_sites) return;
+            if (lane == 0) energy -= Real(120) * s.bias_k * best;
+            if (best == 1) return;
+        }
+        const Real k = s.hbond_max ? s.bias_k / tied_sites : s.bias_k;
+        for (int i = 0; i < s.site_count; ++i) {
+            if (s.hbond_max && !(winners & (1u << i))) continue;
+            const auto& site = s.sites[i];
+            const auto& rows = site.nh ? receptor : ligand_donors;
+            Real e = 0;
+            if (site.cone)
+                rows.accumulate<true>(site.dh, 1, k, lane, stride, coords, e, aux_f);
+            else
+                rows.accumulate(site.dh, site.nh, k, lane, stride, coords, e, aux_f);
+            if (!s.hbond_max) energy += e;
+#ifdef __CUDA_ARCH__
+            // Different winners can write a common atom (including D or X).
+            __syncwarp();
+#endif
+        }
+    }
 
     /// Energy and +dE/dx of every term, in order, under the settings s: the position bias on atoms lane,
     /// lane + stride, ... below natom (one lane per atom, so aux_f is written without atomics), then the ring bias
@@ -62,6 +163,26 @@ struct TermSet {
     /// between blocks 3b and 3c; the caller's tile.sync follows the last term.
     SCOPE_INLINE void accumulate_as(const TermSettings& s, int lane, int stride, int natom, const Real* coords,
                                     const int* types, Real& energy, Real* aux_f) const {
+        if (s.bias_type == BT_RECEPTOR_CATION_PI) {
+            CationPiTerm::accumulate(ring, s.cations, s.cation_count, s.cation_max, s.bias_k,
+                                     lane, stride, coords, energy, aux_f);
+            return;
+        }
+        if (s.bias_type == BT_RECEPTOR_HBOND) {
+            if (s.site_count) {
+                accumulate_sites(s, lane, stride, coords, energy, aux_f);
+                return;
+            }
+            // Specialize once per site so the existing explicit-H calculation
+            // stays independent of the cone branch inside the candidate loop.
+            if (s.hbond_receptor_cone)
+                receptor.accumulate<true>(s.hbond_dh, 1, s.bias_k, lane, stride, coords, energy, aux_f);
+            else if (s.hbond_nh)
+                receptor.accumulate(s.hbond_dh, s.hbond_nh, s.bias_k, lane, stride, coords, energy, aux_f);
+            else
+                ligand_donors.accumulate(s.hbond_dh, 0, s.bias_k, lane, stride, coords, energy, aux_f);
+            return;
+        }
         const bool bias_on = bias_active_as(s);
         if (bias_on){
             bias.accumulate_as(s.bias_type, s.bias_k, lane, stride, natom, coords, types, energy, aux_f);
@@ -104,8 +225,10 @@ struct HostTermSet {
         flatten_bias_rows(m, bias_inds.data(), bias_params.data());
         terms.bias.inds = bias_inds.data();
         terms.bias.params = bias_params.data();   // read only through an atom's row range, so never when empty
-        terms.ring.n = static_cast<int>(m.ring.rows.size());
-        terms.ring.rows = m.ring.rows.empty() ? nullptr : m.ring.rows.data();
+        const auto& rows = m.search_rings(s.bias_type);
+        terms.ring.n = static_cast<int>(rows.size());
+        terms.ring.rows = rows.empty() ? nullptr : rows.data();
+        terms.bind_receptor_rows(m);
         terms.settings = s;
     }
     HostTermSet(const HostTermSet&) = delete;

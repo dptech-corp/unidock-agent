@@ -5,6 +5,7 @@
 #include "model/model.h"
 #include "myutils/myio.h"
 #include "task/DockTask.h"
+#include <limits>
 #include <stdexcept>
 #include <unistd.h>
 #include "screening.h"
@@ -187,6 +188,16 @@ void validate_atom_selections(const DockParam& params, const UDFlexMolList& liga
     validate(params.constrained_atom_indices_per_flex, "constrained_atom_indices");
 }
 
+void validate_population_bias(const DockParam& params, const UDFlexMolList& ligands) {
+    if (!params.population_search || params.bias_type != BT_ALIGN) return;
+    // Ring rows activate under BT_ALIGN even when bias.ring is absent in YAML.
+    // Empty atom ranges are valid for library members with no matching feature.
+    for (const auto& ligand : ligands) {
+        if (!ligand.ring.rows.empty())
+            throw std::invalid_argument("population_search does not support ring bias rows for ligand " + ligand.name);
+    }
+}
+
 DockParam batch_parameters(const DockParam& params, const std::vector<int>& group,
                            int offset, int count) {
     const auto gather = [&](const std::vector<std::vector<int>>& rows) {
@@ -204,6 +215,13 @@ DockParam batch_parameters(const DockParam& params, const std::vector<int>& grou
     return batch;
 }
 
+// The clustering pair table and CUDA launch use signed int counts. The memory
+// budget alone may permit a wider batch than the two indices per pair allow.
+static constexpr bool population_batch_fits(int count, int width) {
+    return 1LL * count * width * (width - 1) <= std::numeric_limits<int>::max();
+}
+static_assert(population_batch_fits(512, 2048) && !population_batch_fits(513, 2048));
+
 /**
  * @brief The main entrance of docking process. Apply cross-device or multi-threads strategies here.
  *          Avoiding further penetration.
@@ -220,6 +238,7 @@ void run_screening(UDFixMol & dpfix_mol, UDFlexMolList &dpflex_mols, const std::
                    const std::vector<FFMinData>& ff_data_list, const std::vector<SDFMolData>& sdf_data_list){
 
     // Check every row before moving any ligand or writing the first batch.
+    validate_population_bias(dock_param, dpflex_mols);
     validate_atom_selections(dock_param, dpflex_mols);
     dock_param.show();
 
@@ -256,6 +275,8 @@ void run_screening(UDFixMol & dpfix_mol, UDFlexMolList &dpflex_mols, const std::
             int natom_noH = 0;
             FlexBatchTotals batch_totals;   // sums over batch_flex_mol_list, the input of predict_gpu_flex
             while (num_flex_processed + batch_size < group.size()) {
+                if (dock_param.population_search && !population_batch_fits(batch_size + 1, dock_param.exhaustiveness))
+                    break;
                 int imol = num_flex_processed + batch_size;
                 int global_idx = group[imol];
                 auto& m = dpflex_mols[global_idx];

@@ -210,9 +210,11 @@ void DockTask::alloc_device() {
         for (int i = 0; i < nflex; i++) {
             const auto& m = udflex_mols[i];
             flex_param_list_cu[i].terms.settings = term_settings_of(dock_param);
+            flex_param_list_cu[i].terms.bind_receptor_rows(m);
             RingBiasTerm& ring = flex_param_list_cu[i].terms.ring;
-            ring.n = static_cast<int>(m.ring.rows.size());
-            ring.rows = m.ring.rows.empty() ? nullptr : m.ring.rows.data();
+            const auto& rows = m.search_rings(dock_param.bias_type);
+            ring.n = static_cast<int>(rows.size());
+            ring.rows = rows.empty() ? nullptr : rows.data();
             PositionBiasTerm& bias = flex_param_list_cu[i].terms.bias;
             bias.inds = p_bias_int;
             bias.params = p_bias_real;

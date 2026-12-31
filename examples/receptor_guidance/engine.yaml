@@ -1,0 +1,45 @@
+# Native ud2 example. Supply the enriched DMS files and replace the synthetic sites.
+Inputs:
+  receptor_dms_full: receptor.dms
+  ligand_dms_full: ligands.dms
+Outputs:
+  dir: poses
+Hardware:
+  gpu_device_id: 0
+Settings:
+  task: screen
+  search_mode: free
+  population_search: diverse
+  constraint_docking: false
+  center_x: 0.0
+  center_y: 0.0
+  center_z: 0.0
+  size_x: 24.0
+  size_y: 24.0
+  size_z: 24.0
+Advanced:
+  seed: 42
+  exhaustiveness: 512
+  randomize: true
+  mc_steps: 2
+  opt_steps: 40
+  population_evaluations: 50
+  use_grid: true
+  tor_lib: false
+  refine_steps: 5
+  refine_top_k: 32
+  num_pose: 10
+  rescore_pool: 10
+  energy_range: 20.0
+bias:
+  type: receptor_hbond
+  sites:
+    - donor: "A:12:SER:OG"
+    - acceptor: "A:14:ASN:OD1"
+  aggregation: sum
+  k: 0.04
+  search: true
+  rescore: true
+  refinement: true
+  refinement_bias_k: 0.01
+  ranking: false

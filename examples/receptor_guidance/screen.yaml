@@ -1,0 +1,24 @@
+# Python launcher job. Replace the inputs and center with the prepared system.
+Required:
+  receptor: receptor.dms
+  ligand: library.sdf
+  center: [0.0, 0.0, 0.0]
+Settings:
+  task: screen
+  search_mode: free
+  population_search: diverse
+  box_size: [24.0, 24.0, 24.0]
+  cnn_rescore: false
+Advanced:
+  seed: 42
+  exhaustiveness: 512
+  randomize: true
+  mc_steps: 2
+  opt_steps: 40
+  population_evaluations: 50
+  refine_steps: 5
+  refine_top_k: 32
+  num_pose: 10
+  rescore_pool: 10
+  energy_range: 20.0
+  use_tor_lib: false

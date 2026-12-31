@@ -56,6 +56,10 @@ void fill_vdw_radii(Real* out, const std::vector<Real>& vdw_radii){
 }
 
 
+void upload_term_settings(const TermSettings& settings){
+    checkCUDA(cudaMemcpyToSymbol(g_term_settings, &settings, sizeof(settings), 0, cudaMemcpyHostToDevice));
+}
+
 void init_constants(const DockParam& dock_param, const AtomTypeProps& type_props,
                     const std::vector<Real>& vdw_radii){
     //======================= constants ======================
@@ -81,8 +85,7 @@ void init_constants(const DockParam& dock_param, const AtomTypeProps& type_props
     checkCUDA(cudaMemcpyToSymbol(USE_ANGULAR_HBOND, &dock_param.angular_hbond, sizeof(bool)));
     // Device-side mirror of the term settings (every ligand's FlexParamVina::terms.settings is filled from the same
     // DockParam in task.cu); one struct in constant memory so the kernel's term guard is a constant operand.
-    const TermSettings term_settings = term_settings_of(dock_param);
-    checkCUDA(cudaMemcpyToSymbol(g_term_settings, &term_settings, sizeof(TermSettings), 0, cudaMemcpyHostToDevice));
+    upload_term_settings(term_settings_of(dock_param));
     {
         Vina host_score;
         host_score.set_weights(dock_param.weights);

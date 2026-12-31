@@ -96,6 +96,8 @@ class UnidockProtocolRunner(object):
         cnn_ranking: Optional[str] = None,
         ff_minimize_mode: str | int = "internal",
         refine_top_k: int = 32,
+        population_search: str = "off",
+        population_evaluations: int = 61,
     ) -> None:
         """*plugins*: configured plugin instances for this run (``Plugin.from_config`` builds them from the YAML
         blocks), each taking the place of the registry's instance of the same name. The template and covalent
@@ -137,6 +139,18 @@ class UnidockProtocolRunner(object):
         self.randomize = randomize
         self.mc_steps = mc_steps
         self.opt_steps = opt_steps
+        if population_search not in ("off", "diverse", "score", "random"):
+            raise ValueError("population_search must be off, diverse, score or random")
+        if type(population_evaluations) is not int or not 2 <= population_evaluations <= 512:
+            raise ValueError("population_evaluations must be an integer from 2 to 512")
+        if population_search != "off":
+            if task != "screen" or search_mode != "free" or not randomize or use_tor_lib:
+                raise ValueError("population_search requires randomized free screening without a torsion library")
+            if (exhaustiveness not in (512, 1024, 2048) or not 1 <= mc_steps <= 20 or opt_steps <= 0):
+                raise ValueError("population_search requires exhaustiveness=512/1024/2048, "
+                                 "mc_steps=1..20 and opt_steps>0")
+        self.population_search = population_search
+        self.population_evaluations = population_evaluations
         self.refine_steps = refine_steps
         if type(refine_top_k) is not int or not -1 <= refine_top_k <= 2**31 - 1:
             raise ValueError("refine_top_k must be an integer from -1 to 2147483647 "
@@ -770,6 +784,8 @@ with open(sys.argv[2], "w") as output:
             randomize=self.randomize,
             mc_steps=self.mc_steps,
             opt_steps=self.opt_steps,
+            population_search=self.population_search,
+            population_evaluations=self.population_evaluations,
             refine_steps=self.refine_steps,
             refine_top_k=self.refine_top_k,
             rmsd_limit=self._engine_rmsd_limit(),
@@ -810,6 +826,7 @@ with open(sys.argv[2], "w") as output:
         if selected_poses:
             cfg.inputs["selected_poses"] = selected_poses
             cfg.task = "score"
+            cfg.population_search = "off"
             cfg.num_pose = self.num_pose
             cfg.working_dir = output_dir
         run_engine(cfg, extra_blocks)

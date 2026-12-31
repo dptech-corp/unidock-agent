@@ -39,6 +39,16 @@ FlexParamVina* alloccp_FlexParamVina_gpu(const FlexParamVina& flex_param_vina, i
         if (nreal > 0) cudaMemcpy(flex_param_vina_tmp.terms.bias.params, flex_param_vina.terms.bias.params, sizeof(Real) * nreal, cudaMemcpyHostToDevice);
     }
     flex_param_vina_tmp.terms.ring.rows = nullptr;
+    auto copy_partners = [](ReceptorHBondTerm& term) {
+        if (!term.n) { term.atoms = nullptr; return; }
+        const size_t bytes = term.n * sizeof(int);
+        int* ids = nullptr;
+        checkCUDA(cudaMalloc(&ids, bytes));
+        checkCUDA(cudaMemcpy(ids, term.atoms, bytes, cudaMemcpyHostToDevice));
+        term.atoms = ids;
+    };
+    copy_partners(flex_param_vina_tmp.terms.receptor);
+    copy_partners(flex_param_vina_tmp.terms.ligand_donors);
     if (flex_param_vina.terms.ring.n > 0 && flex_param_vina.terms.ring.rows != nullptr){
         RingBiasRow* rb = nullptr;
         cudaMalloc(&rb, sizeof(RingBiasRow) * flex_param_vina.terms.ring.n);
@@ -128,6 +138,8 @@ void free_FlexParamVina_gpu(FlexParamVina* flex_param_vina_cu){
     if (flex_param_vina_tmp.terms.bias.inds != nullptr) cudaFree(flex_param_vina_tmp.terms.bias.inds);
     if (flex_param_vina_tmp.terms.bias.params != nullptr) cudaFree(flex_param_vina_tmp.terms.bias.params);
     if (flex_param_vina_tmp.terms.ring.rows != nullptr) cudaFree(const_cast<RingBiasRow*>(flex_param_vina_tmp.terms.ring.rows));
+    if (flex_param_vina_tmp.terms.receptor.atoms) cudaFree(const_cast<int*>(flex_param_vina_tmp.terms.receptor.atoms));
+    if (flex_param_vina_tmp.terms.ligand_donors.atoms) cudaFree(const_cast<int*>(flex_param_vina_tmp.terms.ligand_donors.atoms));
     cudaFree(flex_param_vina_cu);
 }
 

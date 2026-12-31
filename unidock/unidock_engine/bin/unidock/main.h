@@ -57,7 +57,25 @@ Outputs:
   dir: !!str ./res2         # output directory, default is `./res`
 
 Inputs:
-  json: !!str ./5S8I.json   # Input json file containing receptor & ligands info.
+  receptor_dms_full: !!str ./receptor_enriched.dms
+  ligand_dms_full: !!str ./ligand_merged.dms
+
+# Optional engine bias. Use the box and prepared DMS for your receptor.
+# This example requires receptor_hbond_multi and both ligand candidate tables.
+# For a single site replace sites with donor or acceptor. A fifth donor field pins H.
+# Keep min_contacts in the selector job only.
+# bias:
+#   type: receptor_hbond
+#   sites:
+#     - donor: "A:12:SER:OG"
+#     - acceptor: "A:14:ASN:OD1"
+#   # aggregation: sum     # default, one best contact per site. Use max for alternatives.
+#   k: 0.05
+#   search: true
+#   rescore: true
+#   refinement: true
+#   refinement_bias_k: 0.015  # absolute, inherits k if omitted in engine YAML
+#   ranking: false            # Vina only, raw engine default is true
 
 )";
 

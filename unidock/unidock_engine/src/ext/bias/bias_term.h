@@ -74,6 +74,9 @@ struct PositionBiasTerm {
 
         Real e_item = std::exp(s_a * (c_a - r));
         Real e_bias = a_qt * k_a / (1 + e_item);
+        // At the radial cusp there is no preferred direction. Choose the
+        // symmetric zero subgradient and preserve any earlier rows' gradients.
+        if (r == Real(0)) return e_bias;
         Real f = - e_bias * e_item / (1 + e_item) * s_a;
 
         out_f[0] += f * r_[0] / r;

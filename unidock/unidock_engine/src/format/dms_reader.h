@@ -198,6 +198,15 @@ void read_receptor_dms_full(const std::string& dms_path,
                             FFMinData& out_ff,
                             const AtomTypeProps& type_props);
 
+/// Resolve receptor sites and load each required ligand partner table once.
+/// Call after the typed input reads, before screening reorders the ligands.
+void read_receptor_hbond_bias(const std::string& receptor_path, const std::string& ligand_path,
+                              DockParam& params, UDFlexMolList& ligands, const AtomTypeProps& types);
+
+/// Resolve side-chain cations and rebase global cyclic atom IDs before batch reordering.
+void read_receptor_cation_pi_bias(const std::string& receptor_path, const std::string& ligand_path,
+                                  DockParam& params, UDFlexMolList& ligands);
+
 
 // ===================== SDF output data from DMS =====================
 

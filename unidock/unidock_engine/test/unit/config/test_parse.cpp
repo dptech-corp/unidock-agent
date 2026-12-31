@@ -95,6 +95,7 @@ void require_same_param(const DockParam& a, const DockParam& b){
     REQUIRE(a.seed == b.seed); REQUIRE(a.rng_period == b.rng_period);
     REQUIRE(a.constraint_docking == b.constraint_docking); REQUIRE(a.exhaustiveness == b.exhaustiveness);
     REQUIRE(a.randomize == b.randomize); REQUIRE(a.mc_steps == b.mc_steps); REQUIRE(a.opt_steps == b.opt_steps);
+    REQUIRE(a.population_search == b.population_search); REQUIRE(a.population_evaluations == b.population_evaluations);
     REQUIRE(a.refine_steps == b.refine_steps); REQUIRE(a.num_pose == b.num_pose); REQUIRE(a.rescore_pool == b.rescore_pool);
     REQUIRE(a.refine_top_k == b.refine_top_k);
     REQUIRE(a.energy_range == b.energy_range); REQUIRE(a.rmsd_limit == b.rmsd_limit);
@@ -106,6 +107,11 @@ void require_same_param(const DockParam& a, const DockParam& b){
     REQUIRE(a.search_score == b.search_score); REQUIRE(a.opt_score == b.opt_score);
     require_same_box(a.box, b.box); require_same_box(a.inner_box, b.inner_box); REQUIRE(a.use_inner_box == b.use_inner_box);
     REQUIRE(a.bias_type == b.bias_type); REQUIRE(a.bias_k == b.bias_k); REQUIRE(a.angular_hbond == b.angular_hbond);
+    REQUIRE(a.bias_stages.search == b.bias_stages.search);
+    REQUIRE(a.bias_stages.rescore == b.bias_stages.rescore);
+    REQUIRE(a.bias_stages.refinement == b.bias_stages.refinement);
+    REQUIRE(a.bias_stages.ranking == b.bias_stages.ranking);
+    REQUIRE(a.bias_stages.refinement_bias_k == b.bias_stages.refinement_bias_k);
     REQUIRE(a.ring_bias.k == b.ring_bias.k); REQUIRE(a.ring_bias.s == b.ring_bias.s); REQUIRE(a.ring_bias.d0 == b.ring_bias.d0);
     REQUIRE(a.use_grid == b.use_grid); REQUIRE(a.grid_spacing == b.grid_spacing); REQUIRE(a.grid_margin == b.grid_margin);
     require_same_weights(a.weights, b.weights); require_same_weights(a.rescore_weights, b.rescore_weights);
@@ -153,6 +159,114 @@ TEST_CASE("parse_config: the plain YAML, its defaults and the run items", "[conf
     REQUIRE(parse(tor_default).policy.use_torsion_ranges);        // Advanced.tor_lib defaults to true
 }
 
+
+TEST_CASE("Population search is opt-in and limited to the CUDA grid CLI", "[config][population]") {
+    RunConfig run;
+    auto config = YAML::Load(BASE_YAML);
+    const auto baseline = parse_config(config, run);
+    REQUIRE(baseline.population_search == 0);
+    REQUIRE(baseline.population_evaluations == 61);
+    REQUIRE(param_from_args(pipeline_args()).population_search == 0);
+    config["Settings"]["population_search"] = "off";
+    require_same_param(baseline, parse_config(config, run));
+
+    int mode = 0;
+    for (const char* name : {"diverse", "score", "random"}) {
+        config["Settings"]["population_search"] = name;
+        ++mode;
+        for (int width : {512, 1024, 2048}) {
+            config["Advanced"]["exhaustiveness"] = width;
+            for (int evaluations : {2, 61, 121, 512}) {
+                config["Advanced"]["mc_steps"] = evaluations == 2 ? 1 : 20;
+                config["Advanced"]["population_evaluations"] = evaluations;
+#if USE_CUDA
+                const auto dp = parse_config(config, run);
+                REQUIRE(dp.population_search == mode);
+                REQUIRE(dp.exhaustiveness == width);
+                REQUIRE(dp.population_evaluations == evaluations);
+#else
+                REQUIRE_THROWS_WITH(parse_config(config, run), "population_search requires a CUDA build");
+#endif
+            }
+        }
+    }
+}
+
+TEST_CASE("Population search accepts atom align, including the zero-strength control", "[config][population][bias]") {
+    RunConfig run;
+    auto config = YAML::Load(BASE_YAML);
+    config["Settings"]["population_search"] = "diverse";
+    config["Advanced"]["mc_steps"] = 3;
+    config["bias"]["type"] = "align";
+    for (Real k : {Real(0), Real(0.05)}) {
+        config["bias"]["k"] = k;
+#if USE_CUDA
+        const auto dp = parse_config(config, run);
+        REQUIRE(dp.population_search == 1);
+        REQUIRE(dp.bias_type == BT_ALIGN);
+        REQUIRE(dp.bias_k == k);
+        REQUIRE(dp.policy.keep_template_hydrogens);
+#else
+        REQUIRE_THROWS_WITH(parse_config(config, run), "population_search requires a CUDA build");
+#endif
+    }
+}
+
+TEST_CASE("Population align rejects ring rows before batching but permits unmapped ligands", "[population][bias]") {
+    DockParam dp;
+    dp.population_search = 1;
+    set_bias(dp, BT_ALIGN, Real(0.05));
+    UDFlexMolList ligands(2);
+    ligands[0].natom = 1;
+    ligands[0].bias.rows.push_back(Bias{0, {1, 2, 3, 4, 0}});
+    ligands[1].name = "last";
+    REQUIRE_NOTHROW(validate_population_bias(dp, ligands));
+    ligands[1].ring.rows.emplace_back();
+    REQUIRE_THROWS_WITH(validate_population_bias(dp, ligands),
+                        Catch::Matchers::ContainsSubstring("ring bias rows for ligand last"));
+    dp.population_search = 0;
+    REQUIRE_NOTHROW(validate_population_bias(dp, ligands));
+}
+
+TEST_CASE("Population search rejects unsupported settings before dispatch", "[config][population]") {
+    RunConfig run;
+    auto config = YAML::Load(BASE_YAML);
+    auto settings = config["Settings"];
+    auto advanced = config["Advanced"];
+    settings["population_search"] = "diverse";
+    advanced["mc_steps"] = 4;
+    SECTION("bad mode") { settings["population_search"] = "unknown"; }
+    SECTION("fixed pose") { settings["task"] = "score"; }
+    SECTION("selected poses") { config["Inputs"]["selected_poses"] = "poses"; }
+    SECTION("preset") { settings["search_mode"] = "fast"; }
+    SECTION("constraints") { settings["constraint_docking"] = true; }
+    SECTION("position bias") { config["bias"]["type"] = "pos"; }
+    SECTION("legacy position bias") { advanced["bias"] = "pos"; }
+    SECTION("ring alignment") {
+        config["bias"]["type"] = "align";
+        config["bias"]["ring"]["k"] = 30;
+    }
+    SECTION("nonfinite alignment") {
+        config["bias"]["type"] = "align";
+        config["bias"]["k"] = ".nan";
+    }
+    SECTION("supplied starts") { advanced["randomize"] = false; }
+    SECTION("torsion ranges") { advanced["tor_lib"] = true; }
+    SECTION("no grid") { advanced["use_grid"] = false; }
+    SECTION("wrong population") { advanced["exhaustiveness"] = 256; }
+    SECTION("intermediate population") { advanced["exhaustiveness"] = 1536; }
+    SECTION("oversized population") { advanced["exhaustiveness"] = 4096; }
+    SECTION("no extra rounds") { advanced["mc_steps"] = 0; }
+    SECTION("too many rounds") { advanced["mc_steps"] = 21; }
+    SECTION("no local optimization") { advanced["opt_steps"] = 0; }
+    SECTION("implicit step budget") { advanced.remove("opt_steps"); }
+    SECTION("too few evaluations") { advanced["population_evaluations"] = 1; }
+    SECTION("too many evaluations") { advanced["population_evaluations"] = 513; }
+    SECTION("fractional evaluations") { advanced["population_evaluations"] = 3.5; }
+    REQUIRE_THROWS_AS(parse_config(config, run), std::invalid_argument);
+    REQUIRE_THROWS_WITH(parse_config(config, run),
+                        !Catch::Matchers::ContainsSubstring("requires a CUDA build"));
+}
 
 TEST_CASE("Search boxes must have finite, representable positive widths on both routes", "[config][sampling]") {
     RunConfig run;
@@ -239,6 +353,92 @@ TEST_CASE("parse_config: the bias block, the Advanced aliases and both give the 
     REQUIRE(!off.policy.keep_template_hydrogens);
 }
 
+
+TEST_CASE("Bias stages default on and omitted rescore follows search", "[config][parse][bias_stages]") {
+    RunConfig run;
+    auto config = YAML::Load(BASE_YAML);
+    config["Advanced"]["bias"] = "align";
+    config["Advanced"]["bias_k"] = 0.05;
+    const auto baseline = parse_config(config, run);
+    REQUIRE(baseline.bias_stages.search);
+    REQUIRE(baseline.bias_stages.rescore);
+    REQUIRE(baseline.bias_stages.refinement);
+    REQUIRE(baseline.bias_stages.ranking);
+
+    config["bias"]["search"] = false;
+    const auto late = parse_config(config, run);
+    REQUIRE_FALSE(late.bias_stages.search);
+    REQUIRE_FALSE(late.bias_stages.rescore);
+    REQUIRE(late.bias_stages.refinement);
+    REQUIRE(late.bias_stages.ranking);
+    REQUIRE(late.bias_type == BT_ALIGN);
+    REQUIRE(late.bias_k == Real(0.05));
+    REQUIRE(late.policy.keep_template_hydrogens);
+    REQUIRE(late.angular_hbond);
+}
+
+TEST_CASE("Bias stages are independent of one another and hydrogen policy", "[config][parse][bias_stages]") {
+    RunConfig run;
+    auto config = YAML::Load(BASE_YAML);
+    config["bias"]["type"] = "align";
+    config["Settings"]["angular_hbond"] = false;
+    for (int mask = 0; mask < 16; ++mask) {
+        CAPTURE(mask);
+        config["bias"]["search"] = bool(mask & 1);
+        config["bias"]["rescore"] = bool(mask & 2);
+        config["bias"]["refinement"] = bool(mask & 4);
+        config["bias"]["ranking"] = bool(mask & 8);
+        const auto dp = parse_config(config, run);
+        REQUIRE(dp.bias_stages.search == bool(mask & 1));
+        REQUIRE(dp.bias_stages.rescore == bool(mask & 2));
+        REQUIRE(dp.bias_stages.refinement == bool(mask & 4));
+        REQUIRE(dp.bias_stages.ranking == bool(mask & 8));
+        REQUIRE(dp.bias_type == BT_ALIGN);
+        REQUIRE(dp.policy.keep_template_hydrogens);
+        REQUIRE_FALSE(dp.angular_hbond);
+    }
+}
+
+TEST_CASE("Bias stages reject malformed booleans", "[config][parse][bias_stages]") {
+    RunConfig run;
+    for (const char* stage : {"search", "rescore", "refinement", "ranking"}) {
+        CAPTURE(stage);
+        auto config = YAML::Load(BASE_YAML);
+        config["bias"]["type"] = "align";
+        config["bias"][stage] = "maybe";
+        REQUIRE_THROWS_AS(parse_config(config, run), std::invalid_argument);
+    }
+}
+
+TEST_CASE("Refinement bias inherits k unless explicitly changed or disabled", "[config][parse][bias_stages]") {
+    RunConfig run;
+    auto config = YAML::Load(BASE_YAML);
+    config["bias"]["type"] = "align";
+    config["bias"]["k"] = 0.05;
+    const auto baseline = parse_config(config, run);
+    REQUIRE_FALSE(baseline.bias_stages.refinement_bias_k.has_value());
+    REQUIRE(baseline.bias_stages.refinement_k(baseline.bias_k) == Real(0.05));
+    for (double value : {0., 0.005, 0.01, 0.015, 0.05, 0.10}) {
+        CAPTURE(value);
+        config["bias"]["refinement_bias_k"] = value;
+        const auto dp = parse_config(config, run);
+        REQUIRE(dp.bias_k == Real(0.05));
+        REQUIRE(dp.bias_stages.refinement_bias_k.has_value());
+        REQUIRE(dp.bias_stages.refinement_k(dp.bias_k) == Real(value));
+        REQUIRE(dp.bias_stages.search);
+        REQUIRE(dp.bias_stages.rescore);
+        REQUIRE(dp.bias_stages.ranking);
+    }
+    config["bias"]["refinement"] = false;
+    const auto off = parse_config(config, run);
+    REQUIRE(off.bias_stages.refinement_k(off.bias_k) == 0);
+    REQUIRE(off.bias_k == Real(0.05));
+    for (const char* bad : {"-0.01", ".inf", "-.inf", ".nan", "true", "null", "junk", "[]", "1e999"}) {
+        CAPTURE(bad);
+        config["bias"]["refinement_bias_k"] = YAML::Load(bad);
+        REQUIRE_THROWS_AS(parse_config(config, run), std::invalid_argument);
+    }
+}
 
 TEST_CASE("parse_config: the ring sub-block of the bias block sets the ring parameters, each key alone", "[config][parse][bias][ring_bias]"){
     const DockParam plain = parse(BASE_YAML);
@@ -485,4 +685,174 @@ TEST_CASE("Heuristic optimization budgets depend on the batch maximum", "[config
     REQUIRE(heuristic_opt_steps(35) == 20);
     REQUIRE(heuristic_opt_steps(80) == 35);
     REQUIRE(heuristic_opt_steps(36) == 20);
+}
+
+TEST_CASE("Receptor bias requires an explicit donor and valid strength", "[config][receptor_hbond]"){
+    auto cfg = YAML::Load(BASE_YAML);
+    auto bias = cfg["bias"];
+    bias["type"] = "receptor_hbond";
+    RunConfig run;
+    REQUIRE_THROWS_AS(parse_config(cfg,run), std::invalid_argument);
+    bias["donor"] = "X:12:ARG:NE:HE";
+    bias["k"] = 0.05;
+    bias["ranking"] = false;
+    bias["refinement_bias_k"] = 0.015;
+    const auto dp = parse_config(cfg,run);
+    REQUIRE(dp.bias_type == BT_RECEPTOR_HBOND);
+    REQUIRE_FALSE(dp.policy.keep_template_hydrogens);
+    REQUIRE(dp.hbond_donor == "X:12:ARG:NE:HE");
+    REQUIRE(dp.bias_stages.refinement_k(dp.bias_k) == Real(0.015));
+    REQUIRE_FALSE(dp.bias_stages.ranking);
+    bias["k"] = -0.01;
+    REQUIRE_THROWS_AS(parse_config(cfg,run), std::invalid_argument);
+    bias["k"] = 0.05;
+    bias["ring"]["k"] = 1;
+    REQUIRE_THROWS_AS(parse_config(cfg,run), std::invalid_argument);
+}
+
+TEST_CASE("Only template modes retain ligand H after search", "[config][receptor_hbond]"){
+    for (const auto type : {BT_NO, BT_RECEPTOR_HBOND, BT_POS, BT_ALIGN}) {
+        for (const Real k : {Real(0), Real(0.05)}) {
+            CAPTURE(type, k);
+            DockParam dp;
+            const bool templated = type == BT_POS || type == BT_ALIGN;
+            set_bias(dp, type, k);
+            REQUIRE(dp.policy.keep_template_hydrogens == templated);
+            set_constraint_docking(dp, true);
+            REQUIRE(dp.policy.keep_template_hydrogens);
+            set_bias(dp, BT_RECEPTOR_HBOND, k);
+            REQUIRE(dp.policy.keep_template_hydrogens);
+            set_bias(dp, type, k);
+            set_constraint_docking(dp, false);
+            REQUIRE(dp.policy.keep_template_hydrogens == templated);
+            set_bias(dp, BT_RECEPTOR_HBOND, k);
+            REQUIRE_FALSE(dp.policy.keep_template_hydrogens);
+        }
+    }
+}
+
+TEST_CASE("Template-free H-bond bias requires one direction", "[config][receptor_hbond]"){
+    RunConfig run;
+    auto cfg = YAML::Load(BASE_YAML);
+    cfg["bias"] = YAML::Load("{type: receptor_hbond, donor: 'X:12:ARG:NH1', k: 0.05, ranking: false}");
+    const auto forward = parse_config(cfg,run);
+    REQUIRE(forward.hbond_donor == "X:12:ARG:NH1");
+    REQUIRE(forward.hbond_acceptor.empty());
+    cfg["bias"]["acceptor"] = "X:12:ARG:O";
+    REQUIRE_THROWS_AS(parse_config(cfg,run), std::invalid_argument);
+    cfg["bias"].remove("donor");
+    auto reverse = parse_config(cfg,run);
+    REQUIRE(reverse.hbond_donor.empty());
+    REQUIRE(reverse.hbond_acceptor == "X:12:ARG:O");
+    REQUIRE_FALSE(reverse.policy.keep_template_hydrogens);
+    REQUIRE_FALSE(reverse.bias_stages.ranking);
+    for (const char* bad : {"X:12:ARG:O:H", "X::ARG:O", "X:12:ARG:", ""}) {
+        cfg["bias"]["acceptor"] = bad;
+        REQUIRE_THROWS_AS(parse_config(cfg,run), std::invalid_argument);
+    }
+    cfg["bias"]["acceptor"] = "X:12:ARG:O";
+    cfg["bias"]["type"] = "align";
+    REQUIRE_THROWS_AS(parse_config(cfg,run), std::invalid_argument);
+}
+
+TEST_CASE("Receptor H-bond lists preserve roles, order, stages and aggregation", "[config][receptor_hbond]") {
+    RunConfig run;
+    auto cfg = YAML::Load(BASE_YAML);
+    cfg["bias"] = YAML::Load(R"(
+type: receptor_hbond
+sites:
+  - donor: X:17:ASN:ND2
+  - acceptor: X:17:ASN:OD1
+k: 0.05
+refinement_bias_k: 0.015
+ranking: false
+)");
+    const auto dp = parse_config(cfg, run);
+    REQUIRE(dp.hbond_sites.size() == 2);
+    REQUIRE(dp.hbond_sites[0].first == "X:17:ASN:ND2");
+    REQUIRE(dp.hbond_sites[0].second.empty());
+    REQUIRE(dp.hbond_sites[1].second == "X:17:ASN:OD1");
+    REQUIRE(dp.hbond_sites[1].first.empty());
+    REQUIRE(dp.hbond_donor.empty());
+    REQUIRE(dp.hbond_acceptor.empty());
+    REQUIRE_FALSE(dp.hbond_max);
+    REQUIRE_FALSE(dp.policy.keep_template_hydrogens);
+    REQUIRE_FALSE(dp.bias_stages.ranking);
+    REQUIRE(dp.bias_k == Real(0.05));
+    REQUIRE(dp.bias_stages.refinement_k(dp.bias_k) == Real(0.015));
+    cfg["bias"]["aggregation"] = "max";
+    REQUIRE(parse_config(cfg, run).hbond_max);
+    cfg["bias"]["aggregation"] = "sum";
+    REQUIRE_FALSE(parse_config(cfg, run).hbond_max);
+    for (int i=2; i<MAX_HBOND_SITES; ++i) {
+        YAML::Node donor;
+        donor["donor"] = "X:" + std::to_string(i) + ":ARG:NE:HE";
+        cfg["bias"]["sites"].push_back(donor);
+    }
+    REQUIRE(parse_config(cfg, run).hbond_sites.size() == MAX_HBOND_SITES);
+    cfg["bias"]["sites"].push_back(YAML::Load("{acceptor: 'X:12:ARG:O'}"));
+    REQUIRE_THROWS_AS(parse_config(cfg, run), std::invalid_argument);
+}
+
+TEST_CASE("Malformed or ambiguous receptor site blocks fail closed", "[config][receptor_hbond]") {
+    for (const char* bad : {
+        "sites: []", "sites: null", "sites: {donor: 'X:17:ASN:ND2'}",
+        "sites: ['X:17:ASN:OD1']", "sites: [{}]", "sites: [{donor: null}]",
+        "sites: [{donor: 'X:17:ASN:ND2', acceptor: 'X:17:ASN:OD1'}]",
+        "sites: [{donor: 'X:17:ASN:ND2', k: 1}]",
+        "sites: [{donor: 'X:17:ASN:ND2'}, {donor: 'X:17:ASN:ND2:HD21'}]",
+        "sites: [{donor: 'X:17:ASN:ND2'}, {acceptor: 'X:17:ASN:ND2'}]",
+        "sites: [{acceptor: 'X:17:ASN:OD1:H'}]",
+        "sites: [{acceptor: 'X:17:ASN:OD1'}], donor: 'X:17:ASN:ND2'",
+        "sites: [{donor: 'X:17:ASN:ND2'}], acceptor: 'X:17:ASN:OD1'",
+        "sites: [{donor: 'X:17:ASN:ND2'}], aggregation: average",
+        "sites: [{donor: 'X:17:ASN:ND2'}], aggregation: null",
+        "sites: [{donor: 'X:17:ASN:ND2'}], min_contacts: 1",
+        "donor: 'X:17:ASN:ND2', aggregation: max"}) {
+        CAPTURE(bad);
+        RunConfig run;
+        auto cfg = YAML::Load(BASE_YAML);
+        cfg["bias"] = YAML::Load(std::string("{type: receptor_hbond, ") + bad + "}");
+        REQUIRE_THROWS_AS(parse_config(cfg, run), std::invalid_argument);
+    }
+}
+
+TEST_CASE("Template-free cation-pi sites, stages and guards", "[config][receptor_cation_pi]") {
+    RunConfig run;
+    auto cfg = YAML::Load(BASE_YAML);
+    cfg["bias"] = YAML::Load(R"(
+type: receptor_cation_pi
+sites: [{cation: 'X:12:ARG'}, {cation: 'B:-3:LYS'}]
+k: 0.05
+refinement_bias_k: 0.015
+ranking: false
+)");
+    auto dp = parse_config(cfg,run);
+    REQUIRE(dp.bias_type == BT_RECEPTOR_CATION_PI);
+    REQUIRE(dp.cation_sites.size() == 2);
+    REQUIRE(dp.cation_sites.back() == "B:-3:LYS");
+    REQUIRE_FALSE(dp.cation_max);
+    REQUIRE_FALSE(dp.policy.keep_template_hydrogens);
+    REQUIRE_FALSE(dp.bias_stages.ranking);
+    REQUIRE(dp.bias_stages.refinement_k(dp.bias_k) == Real(0.015));
+    cfg["bias"]["aggregation"] = "max";
+    REQUIRE(parse_config(cfg,run).cation_max);
+    for (int i=2;i<MAX_CATION_SITES;++i) {
+        YAML::Node site;
+        site["cation"]="B:"+std::to_string(i)+":LYS";
+        cfg["bias"]["sites"].push_back(site);
+    }
+    REQUIRE(parse_config(cfg,run).cation_sites.size()==MAX_CATION_SITES);
+    cfg["bias"]["sites"].push_back(YAML::Load("{cation: 'X:90:ARG'}"));
+    REQUIRE_THROWS(parse_config(cfg,run));
+    for (const char* bad : {"sites: []","sites: [X:12:ARG]","sites: [{donor: 'X:12:ARG:NE'}]",
+         "sites: [{cation: 'X:3:HIS'}]","sites: [{cation: 'X:three:ARG'}]",
+         "sites: [{cation: 'X:3:ARG'}, {cation: 'X:03:ARG'}]",
+         "sites: [{cation: 'X:3:ARG'}], aggregation: mean",
+         "sites: [{cation: 'X:3:ARG'}], donor: 'X:12:ARG:NE'",
+         "sites: [{cation: 'X:3:ARG'}], k: -1", "sites: [{cation: 'X:3:ARG'}], ring: {}"}) {
+        CAPTURE(bad);
+        cfg["bias"]=YAML::Load(std::string("{type: receptor_cation_pi, ")+bad+"}");
+        REQUIRE_THROWS(parse_config(cfg,run));
+    }
 }

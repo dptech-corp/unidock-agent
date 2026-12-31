@@ -40,6 +40,7 @@ int setup_screening_backend(const DockParam& params, int gpu_device_id);
 
 // Rows in the request follow the original ligand order, even when grouping changes it.
 void validate_atom_selections(const DockParam& params, const UDFlexMolList& ligands);
+void validate_population_bias(const DockParam& params, const UDFlexMolList& ligands);
 DockParam batch_parameters(const DockParam& params, const std::vector<int>& group,
                            int offset, int count);
 

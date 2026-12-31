@@ -11,15 +11,16 @@ class CLICommand:
     Example input YAML configurations:
 
     Required:
-        receptor: 1G9V_protein_water_cleaned.pdb
+        receptor: receptor.dms
         ligand: ligand_prepared.sdf
         ligand_batch: null
-        center: [5.122, 18.327, 37.332]
+        center: [0.0, 0.0, 0.0]  # replace with the pocket center
     Advanced:
         exhaustiveness: 512
         randomize: true
         mc_steps: 20
         opt_steps: -1
+        # population_evaluations: 61
         refine_steps: 5
         refine_top_k: 32        # CUDA grid analytic refinement, 0 to skip, -1 for all representatives
         num_pose: 10
@@ -31,9 +32,10 @@ class CLICommand:
     Hardware:
         gpu_device_id: 0
     Settings:
-        size: [30.0, 30.0, 30.0]
+        box_size: [30.0, 30.0, 30.0]
         task: screen
         search_mode: balance
+        # population_search: diverse  # CUDA free screening with explicit search budgets
     Preprocessing:
         preserve_receptor_hydrogen: false
         temp_dir_name: /tmp
@@ -45,16 +47,45 @@ class CLICommand:
     covalent:
         covalent_ligand: false
         covalent_residue_atom_info_list: null
+    # All null leaves bias disabled. Use a compatible bias provider for receptor sites.
     bias:
         template_sdf: null
-        aligner: null            # null = zalign
-        bias_k: null             # null = 0.05
-        bias_type: null          # null = align
+        aligner: null
+        bias_k: null
+        bias_type: null
+        donor: null
+        acceptor: null
+        sites: null
+        aggregation: null
+        min_contacts: null
+        search: null
+        rescore: null
+        refinement: null
+        refinement_bias_k: null
+        ranking: null
         ref_atom_indices: null
-        translate: null          # null = true
-        ring_bias: null          # null = false
+        translate: null
+        ring_bias: null
         ref_ring_indices: null
-        ring: null               # null = the engine's k 30, s 3, d0 1
+        ring: null
+
+    # Example replacements for the bias block using synthetic site labels
+    # bias:
+    #     bias_type: receptor_hbond
+    #     sites:
+    #       - donor: "A:12:SER:OG"
+    #       - acceptor: "A:14:ASN:OD1"
+    #     aggregation: sum
+    #     bias_k: 0.04
+    #     refinement_bias_k: 0.01
+    #     ranking: false
+    #     min_contacts: 2         # select_poses only
+    #
+    # bias:
+    #     bias_type: receptor_cation_pi
+    #     sites: [{cation: "A:10:LYS"}]
+    #     bias_k: 0.04
+    #     ranking: false
 
     """
 

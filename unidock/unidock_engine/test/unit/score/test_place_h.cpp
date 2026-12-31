@@ -699,3 +699,25 @@ TEST_CASE("place_h: a clashing turn is rejected, a clashing input H is kept", "[
         }
     }
 }
+
+TEST_CASE("Receptor acceptor bias uses a virtual ligand H before explicit placement",
+          "[receptor_hbond][place_h]") {
+    const auto& atp = test_atp();
+    auto mol = hydroxyl();
+    mol.hbond_donor_pairs = {1, -1};  // ligand donor O1 with cone antecedent C0
+    auto fix = make_fix(toward(Real(2.9), Real(70.5), 0), {VN_TYPE_O_A});
+    DockParam dp;
+    dp.bias_type = BT_RECEPTOR_HBOND;
+    dp.bias_k = Real(0.05);
+    dp.hbond_nh = 0;
+    std::copy_n(fix.coords.data(), 3, dp.hbond_dh);
+    HostTermSet guided(mol,term_settings_of(dp));
+    auto pose = mol.coords;
+    REQUIRE(dist(pose.data()+6,fix.coords.data()) > Real(2.5));
+    REQUIRE(guided.energy(pose.data()) == Approx(-6).margin(1e-5));
+    REQUIRE(place(mol,pose,fix,atp) == 1);
+    REQUIRE(std::equal(pose.begin(),pose.begin()+6,mol.coords.begin()));
+    REQUIRE(dist(pose.data()+6,fix.coords.data()) < Real(2.5));
+    REQUIRE(cos_angle(pose.data()+3,pose.data()+6,fix.coords.data()) < Real(-0.99));
+    REQUIRE(guided.energy(pose.data()) == Approx(-6).margin(1e-5));
+}

@@ -3,8 +3,8 @@
 // pipeline both become a DockParam here, so a new block or key is added once. parse_config carries every key,
 // default, range check, warning and log line that bin/unidock/main.cpp read until step 5; param_from_args carries
 // the argument handling of api/python/pipeline.cpp. Both use the same search presets and constraint policy.
-// The bias has its own top-level block `bias: {type: no|pos|align, k: <Real>}`, with the optional sub-block
-// `ring: {k, s, d0}` of the aromatic-ring term (defaults 30, 3, 1; plan step 6); Advanced.bias / Advanced.bias_k
+// The CLI bias block supports no, pos, align, receptor_hbond and receptor_cation_pi.
+// The optional align sub-block `ring: {k, s, d0}` defaults to 30, 3, 1. Advanced.bias / Advanced.bias_k
 // are read as aliases for one release, with a deprecation warning (the block wins when both are given). The pipeline
 // arguments carry no ring parameters: param_from_args keeps their defaults.
 //
@@ -68,9 +68,9 @@ DockParam param_from_args(const PipelineArgs& args);
 
 // ---- shared by both parsers: the fields and the SearchPolicy they mirror are set together ----
 
-/// BT_NO / BT_POS / BT_ALIGN for "no" / "pos" / "align". Other names throw std::invalid_argument.
+/// Parse no, pos, align, receptor_hbond or receptor_cation_pi. Other names throw std::invalid_argument.
 BiasType bias_type_from_name(const std::string& name);
-/// bias_type / bias_k and policy.keep_template_hydrogens (a bias keeps the template hydrogens).
+/// Update bias_type / bias_k and preserve ligand H for static roots and template biases.
 void set_bias(DockParam& dp, BiasType type, Real k);
 /// constraint_docking and policy.static_root / keep_template_hydrogens.
 void set_constraint_docking(DockParam& dp, bool constraint_docking);

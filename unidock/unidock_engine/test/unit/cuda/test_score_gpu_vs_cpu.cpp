@@ -1604,3 +1604,333 @@ TEST_CASE("gpu vs cpu: real system tyk2 with ring bias", "[gpu_vs_cpu][real][bia
     g_cpu_constants.rec_donor_h_topo = {};
     use_device_grid = true;
 }
+
+TEST_CASE("Fixed receptor H-bond CPU and CUDA analytic gradients", "[gpu_vs_cpu][bias][receptor_hbond]"){
+    AtomTypeProps atp; init_default_atom_type_props(atp);
+    std::vector<Real> rc = {20,20,20, 24,20,20, 20,24,20, 20,20,24};
+    std::vector<int> rt(4, VN_TYPE_C_H);
+    FixMol fix; fix.natom = 4; fix.coords = rc.data();
+    FixParamVina fp; fp.atom_types = rt.data();
+    BiasOffGuard guard{large_box_param(true), atp};
+    DockParam dp = large_box_param(true);
+    dp.bias_type = BT_RECEPTOR_HBOND;
+    dp.bias_k = Real(0.05);
+    dp.hbond_dh[3] = 1;
+    sync_backends(dp, atp, fix, rt.data());
+    const int atom = 0;
+    double worst_cpu = 0, worst_gpu = 0;
+    for (const auto& a : std::vector<std::vector<Real>>{
+            {0,0,0}, {1,0,0}, {2.45,0,0}, {3,0,0}, {3.7,0,0}, {5,0,0},
+            {2.1,1.48,0.34}, {2.3,1.8,-0.45}, {1,2.35,0}, {3.12,1.62,0.8}}) {
+        ToyLigand lig;
+        lig.build({VN_TYPE_O_A}, a);
+        lig.param.terms.settings = term_settings_of(dp);
+        lig.param.terms.receptor = {&atom,1};
+        auto eval = [&](bool device) {
+            return device ? eval_gpu(fix,fp,lig.param,lig.pose,lig.topo)
+                          : eval_cpu(fix,fp,lig.param,lig.pose,lig.topo);
+        };
+        const auto c = eval(false), g = eval(true);
+        require_same(c,g,0,Real(2e-4));
+        for (int j=0; j<3; ++j) {
+            const Real step = Real(0.001);
+            for (bool device : {false,true}) {
+                lig.coords[j] = lig.pose.center[j] = a[j] + step;
+                const Real plus = eval(device).e;
+                lig.coords[j] = lig.pose.center[j] = a[j] - step;
+                const Real minus = eval(device).e;
+                lig.coords[j] = lig.pose.center[j] = a[j];
+                const double diff = std::abs((plus-minus)/(2*step) - (device ? g : c).g.center_g[j]);
+                auto& worst = device ? worst_gpu : worst_cpu;
+                worst = std::max(worst, diff);
+                REQUIRE(diff < 0.006);
+            }
+        }
+    }
+    printf("[receptor_hbond] max absolute central difference error cpu %.8g gpu %.8g\n",worst_cpu,worst_gpu);
+    // A pair of tied candidates is rewarded once, including across warp lanes.
+    ToyLigand lig;
+    lig.build({VN_TYPE_O_A,VN_TYPE_O_A},{2.45,0,0, 2.45,0,0});
+    lig.param.npair_intra = 0;
+    lig.param.terms.settings = term_settings_of(dp);
+    int ids[2] = {1,0};
+    lig.param.terms.receptor = {ids,2};
+    auto cpu = eval_cpu(fix,fp,lig.param,lig.pose,lig.topo);
+    auto gpu = eval_gpu(fix,fp,lig.param,lig.pose,lig.topo);
+    require_same(cpu,gpu,0,Real(2e-4));
+    REQUIRE_THAT(gpu.e, Catch::Matchers::WithinAbs(-1.5, 1e-5));
+    REQUIRE_THAT(gpu.g.center_g[0], Catch::Matchers::WithinAbs(-18, 1e-4));
+    lig.param.terms.receptor = {};
+    REQUIRE(eval_gpu(fix,fp,lig.param,lig.pose,lig.topo).e == 0);
+}
+
+TEST_CASE("Fixed, multi-H and cone bias coordinate derivatives on CUDA", "[gpu_vs_cpu][bias][receptor_hbond]"){
+    AtomTypeProps atp; init_default_atom_type_props(atp);
+    std::vector<Real> rc = {20,20,20, 24,20,20, 20,24,20, 20,20,24};
+    std::vector<int> rt(4,VN_TYPE_C_H);
+    FixMol fix; fix.natom = 4; fix.coords = rc.data();
+    FixParamVina fp; fp.atom_types = rt.data();
+    BiasOffGuard guard{large_box_param(true),atp};
+    DockParam dp = large_box_param(true);
+    dp.bias_type = BT_RECEPTOR_HBOND;
+    dp.bias_k = Real(0.05);
+    for (int mode=0;mode<4;mode++) {
+        CAPTURE(mode);
+        const bool forward = mode==0 || mode==3, cone = mode==2;
+        dp.hbond_receptor_cone = mode==3;
+        dp.hbond_nh = mode==3 ? 1 : (forward ? 2 : 0);
+        dp.hbond_dh[3]=1; dp.hbond_dh[7]=1;
+        dp.hbond_dh[0]=forward ? 0 : Real(2.98);
+        dp.hbond_dh[1]=forward ? 0 : Real(1.34);
+        dp.hbond_dh[2]=forward ? 0 : Real(0.3);
+        if (mode==3) {
+            dp.hbond_dh[3]=-1.35;
+            dp.hbond_dh[4]=0.2;
+            dp.hbond_dh[5]=0.1;
+        }
+        sync_backends(dp,atp,fix,rt.data());
+        ToyLigand lig;
+        if (mode==3) lig.build({VN_TYPE_O_A,VN_TYPE_O_A},{2.98,1.34,0.3, 6,0,0});
+        else if (forward) lig.build({VN_TYPE_O_A,VN_TYPE_O_A},{1.8,2.3,-0.45, 6,0,0});
+        else lig.build({VN_TYPE_N_D,cone ? VN_TYPE_C_H : VN_TYPE_H},
+                       {0,0,0, cone ? Real(-1.35) : Real(1),Real(0.2),Real(0.1)});
+        lig.param.npair_intra=0;
+        lig.param.terms.settings=term_settings_of(dp);
+        int ids[2]={0,cone ? -2 : 1};
+        if (forward) lig.param.terms.receptor={ids,2};
+        else lig.param.terms.ligand_donors={ids,2};
+        auto eval = [&](bool gpu) {
+            return gpu ? eval_gpu(fix,fp,lig.param,lig.pose,lig.topo) :
+                         eval_cpu(fix,fp,lig.param,lig.pose,lig.topo);
+        };
+        const auto c=eval(false),g=eval(true);
+        require_same(c,g,0,Real(0.0004));
+        REQUIRE(g.e < 0);
+        REQUIRE(g.e > -6);
+        const auto orig=lig.coords;
+        double worst[2]={};
+        for (int backend=0;backend<2;backend++) {
+            const auto& gradient=backend ? g.g : c.g;
+            for (int j=0;j<6;j++) {
+                const int axis=j%3, b=(axis+1)%3, f=(axis+2)%3;
+                auto perturbed = [&](Real delta) {
+                    for (int i=0;i<6;i++) lig.coords[i]=orig[i];
+                    for (int p : {0,3}) {
+                        if (j<3) lig.coords[p+axis]+=delta;
+                        else {
+                            const Real u=orig[p+b]-lig.pose.center[b],v=orig[p+f]-lig.pose.center[f];
+                            lig.coords[p+b]=lig.pose.center[b]+u*cos(delta)-v*sin(delta);
+                            lig.coords[p+f]=lig.pose.center[f]+v*cos(delta)+u*sin(delta);
+                        }
+                    }
+                    return eval(backend).e;
+                };
+                const Real h=Real(0.001);
+                const Real plus=perturbed(h),minus=perturbed(-h);
+                const Real deriv=j<3 ? gradient.center_g[axis] : gradient.orientation_g[axis];
+                const double error=std::abs((plus-minus)/(2*h)-deriv);
+                worst[backend]=std::max(worst[backend],error);
+                CAPTURE(backend,j,deriv,plus,minus);
+                CHECK(error<0.008);
+            }
+        }
+        printf("[receptor_hbond_auto] mode %d E %.6g max absolute FD error CPU %.6g GPU %.6g\n",
+               mode,g.e,worst[0],worst[1]);
+        if (mode==0) {
+            Real tied[6]={2.45,0,0, 0,2.45,0};
+            std::copy_n(tied,6,lig.coords.data());
+            const auto tie=eval(true);
+            REQUIRE_THAT(tie.e,Catch::Matchers::WithinAbs(-1.5,2e-5));
+            for (int j : {0,1}) REQUIRE_THAT(tie.g.center_g[j],Catch::Matchers::WithinAbs(-9,5e-5));
+            std::swap(ids[0],ids[1]);
+            require_same(tie,eval(true),0,Real(0.0004));
+        }
+    }
+}
+
+TEST_CASE("Reverse fixed H ties split one reward across lanes with a shared donor",
+          "[gpu_vs_cpu][bias][receptor_hbond]") {
+    AtomTypeProps atp; init_default_atom_type_props(atp);
+    std::vector<Real> rc = {20,20,20, 24,20,20, 20,24,20, 20,20,24};
+    std::vector<int> rt(4,VN_TYPE_C_H);
+    FixMol fix; fix.natom=4; fix.coords=rc.data();
+    FixParamVina fp; fp.atom_types=rt.data();
+    BiasOffGuard guard{large_box_param(true),atp};
+    DockParam dp=large_box_param(true);
+    dp.bias_type=BT_RECEPTOR_HBOND;
+    dp.bias_k=Real(0.05);
+    dp.hbond_nh=0;
+    dp.hbond_dh[0]=Real(2.9);
+    sync_backends(dp,atp,fix,rt.data());
+    ToyLigand lig;
+    lig.build({VN_TYPE_N_D,VN_TYPE_H,VN_TYPE_H},{0,0,0, .8,.6,0, .8,-.6,0});
+    lig.param.npair_intra=0;
+    lig.param.terms.settings=term_settings_of(dp);
+    int pair[]={0,1,0,2};
+    lig.param.terms.ligand_donors={pair,4};
+    const auto c=eval_cpu(fix,fp,lig.param,lig.pose,lig.topo);
+    const auto g=eval_gpu(fix,fp,lig.param,lig.pose,lig.topo);
+    require_same(c,g,0,Real(0.0004));
+    REQUIRE(g.e<0);
+    REQUIRE(g.e>-6);
+    REQUIRE_THAT(g.g.center_g[1],Catch::Matchers::WithinAbs(0,1e-5));
+    std::swap(pair[1],pair[3]);
+    require_same(g,eval_gpu(fix,fp,lig.param,lig.pose,lig.topo),0,Real(0.0004));
+    lig.param.terms.ligand_donors.n=2;
+    const auto single=eval_gpu(fix,fp,lig.param,lig.pose,lig.topo);
+    REQUIRE_THAT(g.e,Catch::Matchers::WithinAbs(single.e,1e-5));
+    REQUIRE(std::abs(single.g.center_g[1]) > Real(0.01));
+}
+
+TEST_CASE("Mixed receptor sites share atoms and cap rewards on CPU and CUDA",
+          "[gpu_vs_cpu][bias][receptor_hbond]") {
+    using Catch::Matchers::WithinAbs;
+    AtomTypeProps atp; init_default_atom_type_props(atp);
+    std::vector<Real> rc = {20,20,20, 24,20,20, 20,24,20, 20,20,24};
+    std::vector<int> rt(4,VN_TYPE_C_H);
+    FixMol fix; fix.natom = 4; fix.coords = rc.data();
+    FixParamVina fp; fp.atom_types = rt.data();
+    BiasOffGuard guard{large_box_param(true),atp};
+    DockParam dp = large_box_param(true);
+    dp.bias_type = BT_RECEPTOR_HBOND;
+    dp.bias_k = Real(0.05);
+    dp.hbond_sites = {{"D",""},{"","A"}};
+    ReceptorHBondSite donor, acceptor;
+    donor.nh=2; donor.dh[3]=1; donor.dh[7]=1;
+    int ids[] = {2,0}, pair[] = {0,1};
+    for (bool maximum : {false,true}) {
+        dp.hbond_max = maximum;
+        // At 2.45 both triplets have the same weight and write atom 0 on
+        // different lanes. The 2.51 case is away from the nondifferentiable tie.
+        for (Real r : {Real(2.45), Real(2.51), Real(3)}) {
+            CAPTURE(maximum,r);
+            const Real x = r == 3 ? 3 : Real(2.45);
+            acceptor.dh[0]=x; acceptor.dh[1]=r;
+            dp.hbond_resolved={donor,acceptor};
+            ToyLigand lig;
+            lig.build({VN_TYPE_O_DA,VN_TYPE_H,VN_TYPE_O_A},
+                      {x,0,0, x,1,0, 0,r==3 ? Real(3) : Real(7),0});
+            lig.param.npair_intra=0;
+            lig.param.terms.receptor={ids,2};
+            lig.param.terms.ligand_donors={pair,2};
+            auto sync=[&](){
+                lig.param.terms.settings=term_settings_of(dp);
+                sync_backends(dp,atp,fix,rt.data());
+            };
+            auto eval=[&](bool gpu) {
+                return gpu ? eval_gpu(fix,fp,lig.param,lig.pose,lig.topo)
+                           : eval_cpu(fix,fp,lig.param,lig.pose,lig.topo);
+            };
+            sync();
+            const auto cpu=eval(false), gpu=eval(true);
+            require_same(cpu,gpu,0,Real(0.0005));
+            if (r==3) {
+                REQUIRE_THAT(gpu.e,WithinAbs(maximum ? -6 : -12,1e-5));
+            } else if (r==Real(2.45)) {
+                REQUIRE_THAT(gpu.e,WithinAbs(maximum ? -1.5 : -3,2e-5));
+                REQUIRE_THAT(gpu.g.center_g[0],WithinAbs(maximum ? -9 : -18,0.0002));
+                REQUIRE_THAT(gpu.g.center_g[1],WithinAbs(maximum ? 9 : 18,0.0002));
+            } else {
+                const auto orig=lig.coords;
+                double worst[2]={};
+                for (int b=0;b<2;b++) for (int j=0;j<6;j++) {
+                    const int axis=j%3, u=(axis+1)%3, v=(axis+2)%3;
+                    auto displaced=[&](Real t){
+                        std::copy(orig.begin(),orig.end(),lig.coords.begin());
+                        for (int p : {0,3,6}) {
+                            if (j<3) lig.coords[p+axis]+=t;
+                            else {
+                                const Real a=orig[p+u]-lig.pose.center[u], c=orig[p+v]-lig.pose.center[v];
+                                lig.coords[p+u]=lig.pose.center[u]+a*cos(t)-c*sin(t);
+                                lig.coords[p+v]=lig.pose.center[v]+c*cos(t)+a*sin(t);
+                            }
+                        }
+                        return eval(b).e;
+                    };
+                    const Real h=Real(0.001), plus=displaced(h), minus=displaced(-h);
+                    const auto& g=b ? gpu.g : cpu.g;
+                    const Real analytic=j<3 ? g.center_g[axis] : g.orientation_g[axis];
+                    const double error=std::abs((plus-minus)/(2*h)-analytic);
+                    worst[b]=std::max(worst[b],error);
+                    CAPTURE(b,j,analytic,plus,minus);
+                    CHECK(error<0.015);
+                }
+                std::copy(orig.begin(),orig.end(),lig.coords.begin());
+                printf("[receptor_hbond_multi] max=%d E %.7g max FD error CPU %.7g CUDA %.7g\n",
+                       int(maximum),gpu.e,worst[0],worst[1]);
+            }
+            std::swap(dp.hbond_resolved[0],dp.hbond_resolved[1]);
+            sync();
+            require_same(gpu,eval(true),0,Real(0.0005));
+        }
+    }
+}
+
+TEST_CASE("Cation-pi orientation, translation and maximum agree across CPU and CUDA",
+          "[gpu_vs_cpu][bias][receptor_cation_pi]") {
+    AtomTypeProps atp; init_default_atom_type_props(atp);
+    std::vector<Real> rc = {20,20,20, 24,20,20, 20,24,20, 20,20,24};
+    std::vector<int> rt(4,VN_TYPE_C_H);
+    FixMol fix; fix.natom=4; fix.coords=rc.data();
+    FixParamVina fp; fp.atom_types=rt.data();
+    BiasOffGuard guard{large_box_param(true),atp};
+    DockParam dp=large_box_param(true);
+    dp.bias_type=BT_RECEPTOR_CATION_PI;
+    dp.bias_k=Real(0.05);
+    dp.cation_sites={"X:12:ARG","X:24:LYS"};
+    dp.cation_resolved={CationSite{{Real(.83),Real(.24),Real(3.72)}},
+                        CationSite{{Real(-.71),Real(.42),Real(-4.65)}}};
+    ToyLigand lig;
+    lig.build(std::vector<int>(6,VN_TYPE_C_H),
+              {1,0,.1, .5,.866,0, -.5,.866,0, -1,0,0, -.5,-.866,0, .5,-.866,0});
+    lig.param.npair_intra=0;
+    RingBiasRow ring;
+    ring.n=6;
+    for (int j=0;j<6;++j) ring.atoms[j]=j;
+    const auto orig=lig.coords;
+    for (bool maximum : {false,true}) {
+        dp.cation_max=maximum;
+        sync_backends(dp,atp,fix,rt.data());
+        lig.param.terms.settings=term_settings_of(dp);
+        lig.param.terms.ring={&ring,1};
+        auto eval=[&](bool gpu) {
+            return gpu ? eval_gpu(fix,fp,lig.param,lig.pose,lig.topo)
+                       : eval_cpu(fix,fp,lig.param,lig.pose,lig.topo);
+        };
+        const auto cpu=eval(false), gpu=eval(true);
+        require_same(cpu,gpu,0,Real(0.0005));
+        REQUIRE(gpu.e < (maximum ? -2 : -6));
+        double worst[2]={};
+        for (int b=0;b<2;++b) for (int j=0;j<6;++j) {
+            const int axis=j%3,u=(axis+1)%3,v=(axis+2)%3;
+            auto displaced=[&](Real t) {
+                std::copy(orig.begin(),orig.end(),lig.coords.begin());
+                for (int p=0;p<18;p+=3) {
+                    if (j<3) lig.coords[p+axis]+=t;
+                    else {
+                        const Real a=orig[p+u]-lig.pose.center[u],c=orig[p+v]-lig.pose.center[v];
+                        lig.coords[p+u]=lig.pose.center[u]+a*cos(t)-c*sin(t);
+                        lig.coords[p+v]=lig.pose.center[v]+c*cos(t)+a*sin(t);
+                    }
+                }
+                return eval(b).e;
+            };
+            const Real h=Real(.002),plus=displaced(h),minus=displaced(-h);
+            const auto& g=b?gpu.g:cpu.g;
+            const Real analytical=j<3?g.center_g[axis]:g.orientation_g[axis];
+            const double err=std::abs((plus-minus)/(2*h)-analytical);
+            worst[b]=std::max(worst[b],err);
+            CAPTURE(maximum,b,j,analytical,plus,minus);
+            CHECK(err<0.004);
+        }
+        printf("[cation_pi] max=%d E %.7g max FD error CPU %.7g CUDA %.7g\n",
+               int(maximum),gpu.e,worst[0],worst[1]);
+        std::copy(orig.begin(),orig.end(),lig.coords.begin());
+        // Ties across lanes and a second trip through the warp must not stack.
+        std::vector<RingBiasRow> repeats(35,ring);
+        lig.param.terms.ring={repeats.data(),int(repeats.size())};
+        require_same(cpu,eval(true),0,Real(.0005));
+        lig.param.terms.ring={};
+        REQUIRE(eval(true).e==0);
+    }
+}

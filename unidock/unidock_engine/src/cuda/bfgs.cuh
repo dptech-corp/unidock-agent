@@ -1703,7 +1703,7 @@ __device__ __forceinline__ Real clipped_decrease_warp(const Tile& tile, const Re
  * @return Warp-uniform skip decision for the retained trial, including the
  * last evaluated trial on Armijo exhaustion. Earlier rejections do not count.
  */
-template<bool GRID = false, bool PREFETCH = false, bool TORLIB = false, class Tile>
+template<bool GRID = false, bool PREFETCH = false, bool TORLIB = false, bool BUDGETED = false, class Tile>
 __device__ __forceinline__ bool line_search_warp(const Tile& tile,
                                                  const FixMol& fix_mol, const FixParamVina& fix_param,
                                                  const FlexParamVina& flex_param, const FlexPose* x,
@@ -1713,7 +1713,7 @@ __device__ __forceinline__ bool line_search_warp(const Tile& tile,
                                                  FlexPose* out_x_new, Real* out_g_new, Real* aux_scratch,
                                                  const Real e0, int dim_g, int dim_x, Real* out_e, Real* out_alpha,
                                                  Real v_cap = CURL_V_CU, Real* aux_lim = nullptr,
-                                                 Real initial_alpha = 1){
+                                                 Real initial_alpha = 1, int* remaining = nullptr){
     Real alpha = initial_alpha; // step length, which is the target of BLS
     Real e_new = 0.; // energy of tried step
     constexpr bool check_box = UD2_MC_BOX_BACKTRACK && GRID && !TORLIB;
@@ -1784,6 +1784,7 @@ __device__ __forceinline__ bool line_search_warp(const Tile& tile,
 #endif
 
         // Energy and forces only: the force-to-torque tree runs once, after the loop, for the trial that is kept.
+        if constexpr (BUDGETED) --*remaining;
         e_new = cal_e_f_warp<GRID, PREFETCH>(tile, out_x_new, flex_topo, fix_mol, flex_param, fix_param, aux_f, v_cap);
         bool accept;
         if constexpr (TORLIB){
@@ -1816,6 +1817,14 @@ __device__ __forceinline__ bool line_search_warp(const Tile& tile,
         if (accept){
             // DPrint1("\nLine search SUCCEED!\n", 1);
             break;
+        }
+        if constexpr (BUDGETED){
+            // A truncated backtrack must not commit a rejected trial or a secant pair.
+            if (*remaining == 0){
+                *out_e = e0;
+                *out_alpha = 0;
+                return false;
+            }
         }
         //todo: Wolfe condition
 
@@ -1958,13 +1967,13 @@ SCOPE_INLINE void print_g(const Real* g, int dim){
 }
 
 
-template<bool GRID = false, bool PREFETCH = false, bool TORLIB = false, class Tile>
+template<bool GRID = false, bool PREFETCH = false, bool TORLIB = false, bool BUDGETED = false, class Tile>
 __forceinline__ __device__ void bfgs_warp(const Tile& tile,
                                           FlexPose* out_x, const FlexTopo& flex_topo, const FixMol& fix_mol,
                                           const FlexParamVina& flex_param, const FixParamVina& fix_param,
                                           FlexPose* aux_x_new, FlexPose* aux_x_ori,
                                           Real* aux_v, Real* aux_h, FlexForce* aux_f, int max_steps,
-                                          Real v_cap = CURL_V_CU){
+                                          Real v_cap = CURL_V_CU, int* remaining = nullptr){
     int dim_g = dof_g + flex_topo.ntorsion;
     int dim_x = dof_x + flex_topo.ntorsion; // center, orientation, torsion
     // the six DOF vectors of the flat state (BV_* slots, stride STRIDE_G)
@@ -1976,6 +1985,7 @@ __forceinline__ __device__ void bfgs_warp(const Tile& tile,
     Real* aux_minus_hy = aux_v + BV_MHY;
 
     Real E_ori = cal_e_grad_warp<GRID, PREFETCH>(tile, out_x, aux_g, flex_topo, fix_mol, flex_param, fix_param, aux_f->f, v_cap);
+    if constexpr (BUDGETED) --*remaining; // include the initial energy and force evaluation
     PROF_DECL;
 
     // Record initial energy and gradient. E_ori is energy, aux_g is set as current gradient
@@ -2027,6 +2037,7 @@ __forceinline__ __device__ void bfgs_warp(const Tile& tile,
     const bool limited = TORLIB && has_limited_torsion_warp(tile, out_x, flex_topo);
 
     for (int step = 0; step < max_steps; step++){
+        if constexpr (BUDGETED) if (*remaining == 0) break;
         PROF_COUNT(PROF_N_BFGS_STEP);
         bool stop = false;
         if constexpr (TORLIB){
@@ -2058,10 +2069,11 @@ __forceinline__ __device__ void bfgs_warp(const Tile& tile,
         }
 
         // find the best alpha, and updates x_new & aux_g_new. f1 is the new energy
-        const bool skip_reset_update = line_search_warp<GRID, PREFETCH, TORLIB>(
+        const bool skip_reset_update = line_search_warp<GRID, PREFETCH, TORLIB, BUDGETED>(
             tile, fix_mol, fix_param, flex_param, out_x, aux_g, flex_topo,
             aux_p, aux_f->f, aux_x_new, aux_g_new, aux_y, E, dim_g, dim_x, &E1, &alpha,
-            v_cap, limited ? aux_minus_hy : nullptr, initial_alpha);
+            v_cap, limited ? aux_minus_hy : nullptr, initial_alpha, remaining);
+        if constexpr (BUDGETED) if (alpha == 0) break;
         PROF_RESET();
         DPrint1("Alpha is %f, New Energy is %f\n", alpha, E1);
 

@@ -22,9 +22,9 @@ void print_help(){
 Usage: ud2 [options] [config_path]
 
 Options:
-  --version             Show version information
+  --version             Show version and supported features
   --help                Show this help message
-  --dump_config [path]  Dump default config to file (default: default.yaml)
+  --dump_config [path]  Write engine YAML with a commented receptor_hbond example (default.yaml)
   --log <path>          Specify log file path, only take effects when [config_path] is given
 )";
     std::cout << STR_HELP;
@@ -75,6 +75,15 @@ static int run_cli(int argc, char* argv[])
         std::string arg = argv[i];
         if (arg == "--version"){
             print_version();
+#if USE_CUDA
+            std::cout << "Features: population_search bias_stages refinement_bias_k"
+#ifndef UD2_GPU_BIAS_OFF
+                      << " receptor_hbond receptor_hbond_auto receptor_hbond_multi receptor_cation_pi"
+#endif
+                      << "\n";
+#else
+            std::cout << "Features: bias_stages refinement_bias_k receptor_hbond receptor_hbond_auto receptor_hbond_multi receptor_cation_pi\n";
+#endif
             return 0;
         }
         if (arg == "--help"){
@@ -244,6 +253,10 @@ static int run_cli(int argc, char* argv[])
         spdlog::error("No flexible molecules found");
     }
 
+    if (dock_param.bias_type == BT_RECEPTOR_HBOND)
+        read_receptor_hbond_bias(fp_rec_dms_full, fp_lig_dms_full, dock_param, flex_mol_list, type_props);
+    if (dock_param.bias_type == BT_RECEPTOR_CATION_PI)
+        read_receptor_cation_pi_bias(fp_rec_dms_full, fp_lig_dms_full, dock_param, flex_mol_list);
     if (task == "score") set_score_task(dock_param);
     const int max_memory = setup_screening_backend(dock_param, run.gpu_device_id);
 

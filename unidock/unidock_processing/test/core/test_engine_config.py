@@ -704,6 +704,104 @@ def test_ud2_version_and_require_engine_blocks(tmp_path):
         engine_mod.require_engine_blocks(missing, {'ring': {'k': 0.1}, **bias})
 
 
+@pytest.mark.parametrize("key", ["search", "rescore", "refinement", "ranking"])
+@pytest.mark.parametrize("value", [False, True])
+def test_require_engine_blocks_bias_stages(tmp_path, key, value):
+    assert engine_mod.BIAS_STAGE_KEYS == {'search', 'rescore', 'refinement', 'ranking'}
+    version = 'echo "UD2 C++ Engine Version: 0.4.8"'
+    legacy = _fake_ud2_script(tmp_path / 'legacy', version + '\necho "Features: population_search"')
+    current = _fake_ud2_script(tmp_path / 'current', version + '\necho "Features: population_search bias_stages"')
+    engine_mod.require_engine_blocks(legacy, {'bias': {'type': 'align'}})
+    block = {'bias': {'type': 'align', key: value}}
+    with pytest.raises(RuntimeError, match='bias_stages'):
+        engine_mod.require_engine_blocks(legacy, block)
+    engine_mod.require_engine_blocks(current, block)
+    with pytest.raises(RuntimeError, match=rf'pybind11.*{key}.*bias_stages'):
+        engine_mod.run_engine_pybind11(EngineConfig(**DEFAULTS), block)
+
+
+def test_explicit_false_requires_bias_stages_before_launch(tmp_path):
+    version = 'echo "UD2 C++ Engine Version: 0.4.8"'
+    legacy = _fake_ud2_script(tmp_path / 'legacy', version, 'exit 99')
+    current = _fake_ud2_script(tmp_path / 'current', version + '\necho "Features: bias_stages"', 'exit 0')
+    cfg = EngineConfig(**DEFAULTS, working_dir=str(tmp_path))
+    switches = types.MappingProxyType({'type': 'align', 'refinement': False, 'ranking': False})
+    block = {'bias': switches}
+    config = tmp_path / '_ud2_engine_config.yaml'
+    with pytest.raises(RuntimeError, match='bias_stages'):
+        engine_mod.require_engine_blocks(legacy, block)
+    with pytest.raises(RuntimeError, match='bias_stages'):
+        engine_mod.run_engine_subprocess(cfg, legacy, block)
+    assert not config.exists()
+    engine_mod.run_engine_subprocess(cfg, current, block)
+    assert yaml.safe_load(config.read_text())['bias'] == switches
+
+
+@pytest.mark.parametrize('weight', [0, 0.005, 0.010, 0.015, 0.05])
+def test_refinement_bias_k_needs_its_own_feature(tmp_path, weight):
+    assert engine_mod.BIAS_REFINEMENT_K_KEY == 'refinement_bias_k'
+    version = 'echo "UD2 C++ Engine Version: 0.4.8"\n'
+    stages = _fake_ud2_script(tmp_path / 'stages', version + 'echo "Features: bias_stages"', 'exit 99')
+    current = _fake_ud2_script(tmp_path / 'current', version + 'echo "Features: bias_stages refinement_bias_k"')
+    weight_only = _fake_ud2_script(tmp_path / 'weight', version + 'echo "Features: refinement_bias_k"')
+    block = {'bias': types.MappingProxyType({'type': 'align', 'k': 0.05, 'refinement_bias_k': weight})}
+    cfg = EngineConfig(**DEFAULTS, working_dir=str(tmp_path))
+    config = tmp_path / '_ud2_engine_config.yaml'
+    with pytest.raises(RuntimeError, match='does not advertise refinement_bias_k'):
+        engine_mod.require_engine_blocks(stages, block)
+    with pytest.raises(RuntimeError, match='does not advertise refinement_bias_k'):
+        engine_mod.run_engine_subprocess(cfg, stages, block)
+    with pytest.raises(RuntimeError, match='pybind11.*advertising refinement_bias_k'):
+        engine_mod.run_engine_pybind11(cfg, block)
+    assert not config.exists()
+
+    engine_mod.require_engine_blocks(weight_only, block)
+    both = {'bias': {**block['bias'], 'refinement': False, 'ranking': False}}
+    with pytest.raises(RuntimeError, match='does not advertise bias_stages'):
+        engine_mod.require_engine_blocks(weight_only, both)
+    with pytest.raises(RuntimeError, match='does not advertise refinement_bias_k'):
+        engine_mod.require_engine_blocks(stages, both)
+    engine_mod.run_engine_subprocess(cfg, current, both)
+    assert yaml.safe_load(config.read_text())['bias'] == both['bias']
+
+
+@pytest.mark.parametrize('value', [None, False, True, '0.005', [], -0.01, float('nan'), float('inf'),
+                                  float('-inf'), 10 ** 400])
+def test_invalid_refinement_bias_k_rejected_before_launch(tmp_path, value):
+    block = {'bias': {'type': 'align', 'refinement': False, 'refinement_bias_k': value}}
+    cfg = EngineConfig(**DEFAULTS, working_dir=str(tmp_path))
+    missing = str(tmp_path / 'missing_ud2')
+    message = r'bias\.refinement_bias_k requires a finite nonnegative number'
+    with pytest.raises(ValueError, match=message):
+        render_yaml(cfg, block)
+    with pytest.raises(ValueError, match=message):
+        engine_mod.require_engine_blocks(missing, block)
+    with pytest.raises(ValueError, match=message):
+        engine_mod.run_engine_subprocess(cfg, missing, block)
+    assert not (tmp_path / '_ud2_engine_config.yaml').exists()
+
+
+@pytest.mark.parametrize('block', [
+    {'bias': {'type': 'receptor_hbond'}},
+    {'bias': {'donor': 'X:12:ARG:NE:HE'}},
+    {'Advanced': {'bias': 'receptor_hbond'}},
+    {'bias': types.MappingProxyType({'type': 'receptor_hbond', 'donor': 'X:12:ARG:NE:HE',
+                                     'k': 0.05, 'refinement_bias_k': 0, 'ranking': False})},
+])
+def test_receptor_hbond_guard_before_launch(tmp_path, block):
+    assert engine_mod.RECEPTOR_HBOND_KEY == 'receptor_hbond'
+    legacy = _fake_ud2_script(tmp_path / 'old', 'echo "UD2 C++ Engine Version: 0.4.8"\n'
+                              'echo "Features: population_search bias_stages refinement_bias_k"', 'exit 99')
+    cfg = EngineConfig(**DEFAULTS, working_dir=str(tmp_path))
+    with pytest.raises(RuntimeError, match="does not advertise receptor_hbond"):
+        engine_mod.require_engine_blocks(legacy, block)
+    with pytest.raises(RuntimeError, match="does not advertise receptor_hbond"):
+        engine_mod.run_engine_subprocess(cfg, legacy, block)
+    with pytest.raises(RuntimeError, match="pybind11.*receptor_hbond"):
+        engine_mod.run_engine_pybind11(cfg, block)
+    assert not (tmp_path / '_ud2_engine_config.yaml').exists()
+
+
 def test_require_engine_blocks_ring_bias(tmp_path):
     """The aromatic-ring bias needs ud2 0.4.6 (RING_BIAS_MIN_VERSION): a 0.4.5 binary reads the bias block but ignores
     its ring: sub-block and the ring tables of the ligand DMS, so either is refused against it and accepted against
@@ -1233,3 +1331,144 @@ def test_cartesian_yaml_applies_only_to_selected_cnn_poses(tmp_path, monkeypatch
     assert search.ff_minimize_steps == 0
     assert "ff_minimize_mode" not in search_blocks.get("Advanced", {})
     assert (final.task, final.ff_minimize_steps, final_blocks["Advanced"]["ff_minimize_mode"]) == ("score", 500, 1)
+
+
+@pytest.mark.parametrize('selector', [{'donor': 'X:12:ARG:NH1'}, {'acceptor': 'X:12:ARG:O'}])
+def test_receptor_auto_requires_its_own_capability(tmp_path, selector):
+    assert engine_mod.RECEPTOR_HBOND_AUTO_KEY == 'receptor_hbond_auto'
+    header = 'echo "UD2 C++ Engine Version: 0.4.8"\necho "Features: receptor_hbond bias_stages'
+    legacy = _fake_ud2_script(tmp_path / 'old', header + '"', 'exit 99')
+    current = _fake_ud2_script(tmp_path / 'current', header + ' receptor_hbond_auto"')
+    cfg = EngineConfig(**DEFAULTS, working_dir=str(tmp_path))
+    block = {'bias': {'type': 'receptor_hbond', **selector}}
+    engine_mod.require_engine_blocks(current, block)
+    engine_mod.require_engine_blocks(legacy, {'bias': {'type': 'receptor_hbond', 'donor': 'X:12:ARG:NE:HE'}})
+    with pytest.raises(RuntimeError, match='does not advertise receptor_hbond_auto'):
+        engine_mod.run_engine_subprocess(cfg, legacy, block)
+    with pytest.raises(RuntimeError, match='pybind11.*receptor_hbond'):
+        engine_mod.run_engine_pybind11(cfg, block)
+    with pytest.raises(ValueError, match='exactly one'):
+        engine_mod.require_engine_blocks(current, {'bias': {'type': 'receptor_hbond', 'donor': 'A:1:N:N',
+                                                          'acceptor': 'A:2:S:O'}})
+    assert not (tmp_path / '_ud2_engine_config.yaml').exists()
+
+
+@pytest.mark.parametrize('aggregation', [None, 'sum', 'max'])
+def test_receptor_sites_roundtrip_and_capabilities(tmp_path, aggregation):
+    assert engine_mod.RECEPTOR_HBOND_MULTI_KEY == 'receptor_hbond_multi'
+    header = 'echo "UD2 C++ Engine Version: 0.4.8"\necho "Features: receptor_hbond receptor_hbond_auto'
+    features = ' bias_stages refinement_bias_k'
+    legacy = _fake_ud2_script(tmp_path / 'old', header + features + '"', 'exit 99')
+    current = _fake_ud2_script(tmp_path / 'current', header + features + ' receptor_hbond_multi"')
+    cfg = EngineConfig(**DEFAULTS, working_dir=str(tmp_path))
+    sites = [types.MappingProxyType({'donor': 'Y:17:ASN:ND2'}), {'acceptor': 'Y:17:ASN:OD1'}]
+    bias = {'type': 'receptor_hbond', 'sites': sites, 'k': 0.05, 'refinement_bias_k': 0.015,
+            'ranking': False, 'min_contacts': 2}
+    if aggregation:
+        bias['aggregation'] = aggregation
+    block = {'bias': types.MappingProxyType(bias)}
+    with pytest.raises(RuntimeError, match='does not advertise receptor_hbond_multi'):
+        engine_mod.require_engine_blocks(legacy, block)
+    with pytest.raises(RuntimeError, match='does not advertise receptor_hbond_multi'):
+        engine_mod.run_engine_subprocess(cfg, legacy, block)
+    with pytest.raises(RuntimeError, match='pybind11.*receptor_hbond_multi'):
+        engine_mod.run_engine_pybind11(cfg, block)
+    path = tmp_path / '_ud2_engine_config.yaml'
+    assert not path.exists()
+    engine_mod.run_engine_subprocess(cfg, current, block)
+    assert yaml.safe_load(path.read_text())['bias'] == {k: v for k, v in bias.items() if k != 'min_contacts'}
+    assert bias['min_contacts'] == 2
+    for unsupported in ('bias_stages', 'refinement_bias_k'):
+        partial = _fake_ud2_script(tmp_path / 'partial', header + features.replace(unsupported, '')
+                                   + ' receptor_hbond_multi"')
+        with pytest.raises(RuntimeError, match=f'does not advertise {unsupported}'):
+            engine_mod.require_engine_blocks(partial, block)
+
+
+@pytest.mark.parametrize('invalid', [
+    {'type': 'align'}, {'donor': 'X:12:ARG:NE:HE'}, {'acceptor': 'X:12:ARG:O'},
+    {'sites': None}, {'sites': []}, {'sites': 'X:12:ARG:NH1'}, {'sites': [{}]},
+    {'sites': [{'unknown': 'X:12:ARG:NH1'}]},
+    {'sites': [{'donor': 'X:12:ARG:NH1', 'acceptor': 'X:12:ARG:O'}]},
+    {'sites': [{'donor': 'X:12:ARG:NE:HE'}, {'donor': 'X:0012:ARG:NE'}]},
+    {'sites': [{'donor': 'R:1:SER:OG'}, {'acceptor': 'R:1:SER:OG'}]},
+    {'sites': [{'acceptor': 'X:12:ARG:O:H'}]}, {'sites': [{'donor': None}]},
+    {'sites': [{'donor': 'R:1:SER:OG:OG'}]}, {'sites': [{'donor': 'R:2147483648:SER:OG'}]},
+    {'sites': [{'donor': f'R:{i}:SER:OG'} for i in range(9)]},
+    {'aggregation': 'mean'}, {'min_contacts': True}, {'min_contacts': 0}, {'min_contacts': 2},
+    {'ring': {}}, {'k': -1}, {'k': float('inf')}, {'refinement_bias_k': 1e40},
+])
+def test_invalid_receptor_sites_fail_before_launch(tmp_path, invalid):
+    block = {'bias': {'type': 'receptor_hbond', 'sites': [{'donor': 'X:12:ARG:NH1'}], **invalid}}
+    with pytest.raises(ValueError):
+        engine_mod.require_engine_blocks('missing', block)
+    with pytest.raises(ValueError):
+        engine_mod.run_engine_subprocess(EngineConfig(**DEFAULTS, working_dir=str(tmp_path)), 'missing', block)
+    assert not (tmp_path / '_ud2_engine_config.yaml').exists()
+
+
+def test_receptor_sites_reward_bound_depends_on_aggregation():
+    sites = [{'donor': f'R:{i}:SER:OG'} for i in range(8)]
+    block = {'bias': {'type': 'receptor_hbond', 'sites': sites, 'k': 1e36}}
+    cfg = EngineConfig(**DEFAULTS)
+    with pytest.raises(ValueError, match='reward range'):
+        render_yaml(cfg, block)  # sum is the default
+    block['bias']['aggregation'] = 'max'
+    assert yaml.safe_load(render_yaml(cfg, block))['bias']['sites'] == sites
+
+
+@pytest.mark.parametrize('aggregation', [None, 'sum', 'max'])
+def test_receptor_cation_pi_render_and_features(tmp_path, aggregation):
+    assert engine_mod.RECEPTOR_CATION_PI_KEY == 'receptor_cation_pi'
+    header = 'echo "UD2 C++ Engine Version: 0.4.8"\necho "Features: population_search bias_stages refinement_bias_k'
+    old = _fake_ud2_script(tmp_path / 'old', header + ' receptor_hbond_multi"', 'exit 99')
+    current = _fake_ud2_script(tmp_path / 'current', header + ' receptor_cation_pi"')
+    cfg = EngineConfig(**DEFAULTS, working_dir=str(tmp_path), population_search='diverse')
+    sites = [types.MappingProxyType({'cation': 'X:12:ARG'}), {'cation': 'B:-3:LYS'}]
+    bias = {'type': 'receptor_cation_pi', 'sites': sites, 'k': 0.05, 'refinement_bias_k': 0.015,
+            'ranking': False, 'search': True, 'rescore': True, 'refinement': True}
+    if aggregation:
+        bias['aggregation'] = aggregation
+    block = {'bias': types.MappingProxyType(bias)}
+    with pytest.raises(RuntimeError, match='does not advertise receptor_cation_pi'):
+        engine_mod.require_engine_blocks(old, block)
+    with pytest.raises(RuntimeError, match='does not advertise receptor_cation_pi'):
+        engine_mod.run_engine_subprocess(cfg, old, block)
+    with pytest.raises(RuntimeError, match='pybind11.*receptor_cation_pi'):
+        engine_mod.run_engine_pybind11(cfg, block)
+    path = tmp_path / '_ud2_engine_config.yaml'
+    assert not path.exists()
+    engine_mod.run_engine_subprocess(cfg, current, block)
+    assert yaml.safe_load(path.read_text())['bias'] == bias
+    for feature in ('bias_stages', 'refinement_bias_k', 'population_search'):
+        partial = _fake_ud2_script(tmp_path / 'partial', header.replace(feature, '') + ' receptor_cation_pi"')
+        with pytest.raises(RuntimeError, match=f'does not advertise {feature}'):
+            engine_mod.run_engine_subprocess(cfg, partial, block)
+
+
+@pytest.mark.parametrize('invalid', [
+    {'sites': []}, {'sites': [{}]}, {'sites': [{'donor': 'X:12:ARG:NH1'}]},
+    {'sites': [{'cation': 'X:12:ARG', 'acceptor': 'X:12:ARG:O'}]},
+    {'sites': [{'cation': 'X:12:ARG'}, {'cation': 'X:0012:ARG'}]},
+    {'sites': [{'cation': f'R:{i}:LYS'} for i in range(9)]},
+    *({'sites': [{'cation': value}]} for value in
+      (None, 'X:12:ARG:NE', 'X:12:HIS', 'R:+1:ARG', ':1:LYS', 'A :1:LYS', 'A:2147483648:LYS')),
+    {'aggregation': 'avg'}, {'k': True}, {'k': -1}, {'refinement_bias_k': float('nan')},
+    {'min_contacts': 1}, {'donor': 'X:12:ARG:NE'}, {'ring': {}}, {'template_sdf': 'ref.sdf'},
+    {'ring_bias': False}, {'bias_k': 0.05}, {'ranking': 'false'}, {'refinement': 1},
+])
+def test_invalid_cation_pi_fails_before_launch(invalid):
+    block = {'bias': {'type': 'receptor_cation_pi', 'sites': [{'cation': 'X:12:ARG'}], **invalid}}
+    with pytest.raises(ValueError):
+        engine_mod.require_engine_blocks('missing', block)
+    with pytest.raises(ValueError):
+        render_yaml(EngineConfig(**DEFAULTS), block)
+
+
+def test_cation_pi_requires_site_list():
+    for block in [{'bias': {'type': 'receptor_cation_pi'}}, {'bias': {'cation': 'X:12:ARG'}},
+                  {'Advanced': {'bias': 'receptor_cation_pi'}}]:
+        with pytest.raises(ValueError, match='bias.sites'):
+            engine_mod.require_engine_blocks('missing', block)
+        with pytest.raises(ValueError, match='bias.sites'):
+            render_yaml(EngineConfig(**DEFAULTS), block)

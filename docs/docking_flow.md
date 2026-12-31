@@ -609,7 +609,7 @@ DockTask::run()
  ├── prepare_vina()      Pre-compute r1+r2 radius sums for all atom pairs
  ├── alloc_device()      Allocate memory (GPU buffers or CPU arrays)
  │
- ├── run_search()        Monte Carlo + BFGS  ← main compute
+ ├── run_search()        Monte Carlo + BFGS or optional CUDA population search
  ├── run_rescore()       CUDA with receptor maps only: re-score the search poses pairwise
  ├── run_cluster()       RMSD clustering and selection for CUDA grid refinement
  ├── run_refine()        Optional: BFGS on selected cluster representatives
@@ -622,6 +622,11 @@ DockTask::run()
  │
  └── dump_poses()        Write SDF output
 ```
+
+[Population search](population_search.md) changes the CUDA grid search step.
+The same analytic rescoring, clustering and refinement stages follow. An
+external site reward can influence these stages even when final ranking uses
+the Vina pose score alone.
 
 ### 6.3 Monte Carlo Search (`mc_cpu.cpp`)
 
@@ -768,6 +773,8 @@ when atoms clash heavily.
 | **Torsion library penalty** | `tor_lib: true` (C++ YAML) / `use_tor_lib: true` (Python YAML) | CPU: soft harmonic penalty E = k × dist², k = 5.0. CUDA: dihedrals are clamped to the allowed ranges |
 | **Position bias** | `bias: {type: pos}` | Attractive spring to reference atom positions |
 | **Alignment bias** | `bias: {type: align}` | Similarity-matrix-weighted alignment potential |
+| **Receptor hydrogen bonds** | `bias.type: receptor_hbond` | Best directional donor–hydrogen–acceptor match per site |
+| **Receptor cation–π** | `bias.type: receptor_cation_pi` | Best ring geometry per receptor cation |
 | **FF scoring** | When DMS with FF loaded | LJ 12-6 + Coulomb + GAFF2 torsions, plus harmonic bonds and angles when the DMS has them |
 
 ### 7.4 Spatial Grid for Receptor
@@ -874,7 +881,9 @@ steps inside Monte Carlo search unchanged.
 1. Sort representatives by search energy, using the updated energies if refinement ran.
 2. With `inner_box`, drop poses whose heavy-atom centroid left it (all are kept if none is inside).
 3. Keep up to `max(rescore_pool, num_pose)` poses within `energy_range` kcal/mol of the best remaining pose.
-4. `run_score()` ranks this pool by `vina_pose_score` (plus bias energy in a biased run).
+4. `run_score()` ranks this pool by `vina_pose_score`. A configured bias
+   contributes to the ordering when `bias.ranking` is true (the engine
+   default). The reported Vina score excludes the external reward.
 5. The engine writes up to `num_pose` poses. With [CNN rescoring](cnn_rescore.md) enabled,
    the runner requests the entire pool from the engine and applies the final `num_pose` limit after CNN ranking.
 

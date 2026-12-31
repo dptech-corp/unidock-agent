@@ -12,7 +12,9 @@
 #include <catch2/catch_amalgamated.hpp>
 #include "cpu/common_cpu.h"
 #include "cpu/score_cpu.h"
+#include "ext/bias/bias_term.h"
 #include "model/model.h"
+#include "score/terms.h"
 #include "constants/constants.h"
 #include <vector>
 #include <cstring>
@@ -197,6 +199,60 @@ TEST_CASE("bias: BT_ALIGN single atom at reference gives low energy", "[cpu][bia
     INFO("e_on_target=" << e_on << "  e_far=" << e_far);
     // Far atom has higher energy (sigmoid penalty)
     REQUIRE(e_far > e_on);
+}
+
+
+TEST_CASE("bias: BT_ALIGN exact overlap preserves the accumulated gradient", "[cpu][bias]") {
+    const Real weight = Real(4) * Real(0.05);
+    Real delta[3] = {0, 0, 0};
+    Real gradient[3] = {1, -2, 3};
+    const Real energy = PositionBiasTerm::eval_zalign(delta, weight, VN_TYPE_O_A, gradient);
+    REQUIRE(std::isfinite(energy));
+    REQUIRE_THAT(energy, WithinAbs(6.0 / (1.0 + std::exp(3.0)), 1e-6));
+    REQUIRE(gradient[0] == 1);
+    REQUIRE(gradient[1] == -2);
+    REQUIRE(gradient[2] == 3);
+
+    // At 1 Å along +x the sigmoid adds dE/dx = 6 * 3 / 4.
+    delta[0] = -1;  // reference minus query
+    const Real displaced = PositionBiasTerm::eval_zalign(delta, weight, VN_TYPE_O_A, gradient);
+    REQUIRE_THAT(displaced, WithinAbs(3.0, 1e-6));
+    REQUIRE_THAT(gradient[0], WithinAbs(5.5, 1e-6));
+    REQUIRE(gradient[1] == -2);
+    REQUIRE(gradient[2] == 3);
+}
+
+
+TEST_CASE("A disabled stage drops bias energy and gradient without losing the diagnostic", "[cpu][bias_stages]") {
+    DockParam dp;
+    dp.bias_type = BT_ALIGN;
+    dp.bias_k = Real(0.05);
+    dp.bias_stages.refinement = false;
+    dp.bias_stages.ranking = false;
+    UDFlexMol mol;
+    mol.natom = 1;
+    mol.vina_types = {VN_TYPE_O_A};
+    mol.bias.rows.push_back(Bias{0, {0, 0, 0, 4, 0}});
+    const Real xyz[] = {1, 0, 0};
+    HostTermSet host(mol, term_settings_of(dp, dp.bias_stages.search));
+    REQUIRE_THAT(host.energy(xyz), WithinAbs(3.0, 1e-6));
+    REQUIRE_THAT(host.scratch_f[0], WithinAbs(4.5, 1e-6));
+    dp.bias_stages.refinement_bias_k = Real(0.01);
+    host.terms.settings = refinement_term_settings(dp);
+    REQUIRE(host.energy(xyz) == 0);
+    REQUIRE(host.scratch_f[0] == 0);
+    dp.bias_stages.refinement = true;
+    host.terms.settings = refinement_term_settings(dp);
+    REQUIRE_THAT(host.energy(xyz), WithinAbs(0.6, 1e-6));
+    REQUIRE_THAT(host.scratch_f[0], WithinAbs(0.9, 1e-6));
+    dp.bias_stages.refinement_bias_k = 0;
+    host.terms.settings = refinement_term_settings(dp);
+    REQUIRE_FALSE(host.terms.active());
+    REQUIRE(host.energy(xyz) == 0);
+    REQUIRE(host.scratch_f[0] == 0);
+    HostTermSet diagnostic(mol, term_settings_of(dp));
+    REQUIRE_THAT(diagnostic.energy(xyz), WithinAbs(3.0, 1e-6));
+    REQUIRE_THAT(diagnostic.scratch_f[0], WithinAbs(4.5, 1e-6));
 }
 
 
