@@ -31,8 +31,10 @@ BiasType bias_type_from_name(const std::string& bias){
         return BT_RECEPTOR_HBOND;
     } else if (bias == "receptor_cation_pi") {
         return BT_RECEPTOR_CATION_PI;
+    } else if (bias == "receptor_pi_pi") {
+        return BT_RECEPTOR_PI_PI;
     }
-    throw std::invalid_argument("Unsupported bias '" + bias + "' (expected no, pos, align, receptor_hbond or receptor_cation_pi)");
+    throw std::invalid_argument("Unsupported bias '" + bias + "' (expected no, pos, align, receptor_hbond, receptor_cation_pi or receptor_pi_pi)");
 }
 
 static void update_template_hydrogen_policy(DockParam& dp){
@@ -103,6 +105,8 @@ static void log_weights(const char* label, const VinaWeights& w){
 }
 
 static const char* bias_name(BiasType type){
+    if (type == BT_RECEPTOR_COMBINED) return "receptor_combined";
+    if (type == BT_RECEPTOR_PI_PI) return "receptor_pi_pi";
     if (type == BT_RECEPTOR_CATION_PI) return "receptor_cation_pi";
     if (type == BT_RECEPTOR_HBOND) return "receptor_hbond";
     return type == BT_ALIGN ? "align" : (type == BT_POS ? "pos" : "no");
@@ -116,6 +120,13 @@ static void log_bias(const DockParam& dp){
         const auto& s = dp.bias_stages;
         spdlog::info("Bias stages: search={} rescore={} refinement={} ranking={}",
                      s.search, s.rescore, s.refinement, s.ranking);
+        if (dp.bias_type == BT_RECEPTOR_COMBINED) {
+            spdlog::info("Bias weights: receptor_hbond k={} refinement_bias_k={} {} k={} refinement_bias_k={}",
+                         dp.bias_k, s.refinement_k(dp.bias_k),
+                         dp.aromatic_sites.empty() ? "receptor_cation_pi" : "receptor_pi_pi",
+                         dp.pi_k, dp.pi_refine_weight());
+            return;
+        }
         spdlog::info("Bias weights: base_k={} refinement_bias_k={} source={}", dp.bias_k,
                      s.refinement_k(dp.bias_k), !s.refinement ? "disabled" :
                      (s.refinement_bias_k ? "explicit" : "inherited"));
@@ -162,7 +173,7 @@ static std::pair<std::string,std::string> read_hbond_site(const YAML::Node& site
     return {donor ? spec : "", donor ? "" : spec};
 }
 
-static void read_cation_pi_bias(const YAML::Node& block, DockParam& dp) {
+static void read_cation_pi_bias(const YAML::Node& block, DockParam& dp, Real k, Real refine_k) {
     if (!block || !block["sites"].IsSequence() || !block["sites"].size() ||
         block["sites"].size() > MAX_CATION_SITES)
         throw std::invalid_argument("receptor_cation_pi requires 1 to 8 cation sites");
@@ -194,9 +205,54 @@ static void read_cation_pi_bias(const YAML::Node& block, DockParam& dp) {
     }
     const size_t rewards = dp.cation_max ? 1 : dp.cation_sites.size();
     const Real limit = std::numeric_limits<Real>::max() / (Real(120)*rewards);
-    if (!std::isfinite(dp.bias_k) || dp.bias_k < 0 || dp.bias_k > limit ||
-        dp.bias_stages.refinement_bias_k.value_or(0) > limit)
+    if (!std::isfinite(k) || k < 0 || k > limit || refine_k > limit)
         throw std::invalid_argument("receptor_cation_pi requires finite nonnegative weights in range");
+}
+
+static void read_pi_pi_bias(const YAML::Node& block, DockParam& dp, Real k, Real refine_k) {
+    if (!block || !block["sites"].IsSequence() || !block["sites"].size() ||
+        block["sites"].size() > MAX_AROMATIC_SITES)
+        throw std::invalid_argument("receptor_pi_pi requires 1 to 8 aromatic sites");
+    static const std::set<std::string> keys = {"type", "sites", "aggregation", "k", "refinement_bias_k",
+                                               "search", "rescore", "refinement", "ranking"};
+    for (const auto& item : block)
+        if (!item.first.IsScalar() || !keys.count(item.first.Scalar()))
+            throw std::invalid_argument("Unsupported option in receptor_pi_pi bias");
+    const auto mode = block["aggregation"];
+    if (mode && (!mode.IsScalar() || (mode.Scalar() != "sum" && mode.Scalar() != "max")))
+        throw std::invalid_argument("bias.aggregation must be sum or max");
+    dp.aromatic_max = mode && mode.Scalar() == "max";
+    std::set<std::string> seen;
+    for (const auto& entry : block["sites"]) {
+        if (!entry.IsMap() || entry.size() > 2 || !entry["aromatic"].IsScalar() ||
+            (entry.size() == 2 && !entry["geometry"]))
+            throw std::invalid_argument("Expected one aromatic selector per site");
+        const auto spec = entry["aromatic"].Scalar();
+        const size_t a = spec.find(':'), b = spec.rfind(':');
+        if (!a || a == b || spec.find_first_of(" \t\n\r") != std::string::npos ||
+            (spec.substr(b+1) != "PHE" && spec.substr(b+1) != "TYR" &&
+             spec.substr(b+1) != "TRP" && spec.substr(b+1) != "HIS"))
+            throw std::invalid_argument("Expected CHAIN:RESID:RESNAME for PHE, TYR, TRP or neutral HIS");
+        int resid;
+        const auto value = std::from_chars(spec.data()+a+1, spec.data()+b, resid);
+        if (value.ec != std::errc{} || value.ptr != spec.data()+b)
+            throw std::invalid_argument("Invalid aromatic selector: " + spec);
+        if (!seen.insert(spec.substr(0,a+1) + std::to_string(resid) + spec.substr(b)).second)
+            throw std::invalid_argument("Duplicate receptor aromatic: " + spec);
+        PiGeometry geometry = PI_AUTO;
+        if (const auto option = entry["geometry"]) {
+            if (!option.IsScalar()) throw std::invalid_argument("Expected a geometry name");
+            if (option.Scalar() == "parallel") geometry = PI_PARALLEL;
+            else if (option.Scalar() == "t_shaped") geometry = PI_T_SHAPED;
+            else if (option.Scalar() != "auto")
+                throw std::invalid_argument("Expected geometry auto, parallel or t_shaped");
+        }
+        dp.aromatic_sites.emplace_back(spec, geometry);
+    }
+    const size_t rewards = dp.aromatic_max ? 1 : dp.aromatic_sites.size();
+    const Real limit = std::numeric_limits<Real>::max() / (Real(120)*rewards);
+    if (!std::isfinite(k) || k < 0 || k > limit || refine_k > limit)
+        throw std::invalid_argument("receptor_pi_pi requires finite nonnegative weights in range");
 }
 
 static void read_hbond_bias(const YAML::Node& block, DockParam& dp) {
@@ -238,6 +294,78 @@ static void read_hbond_bias(const YAML::Node& block, DockParam& dp) {
     if (!std::isfinite(dp.bias_k) || dp.bias_k < 0 || dp.bias_k > limit ||
         dp.bias_stages.refinement_bias_k.value_or(0) > limit)
         throw std::invalid_argument("receptor_hbond requires finite nonnegative weights in range for all sites");
+}
+
+// yaml-cpp lookup otherwise takes the first occurrence, while some launchers
+// silently keep the last. Check the original mappings before looking up a key.
+static void check_bias_keys(const YAML::Node& node, int depth = 0) {
+    if (depth > 8) throw std::invalid_argument("Invalid nesting in bias block");
+    if (node.IsSequence()) {
+        for (const auto& child : node) check_bias_keys(child, depth+1);
+    } else if (node.IsMap()) {
+        std::set<std::string> seen;
+        for (const auto& item : node) {
+            if (!item.first.IsScalar()) throw std::invalid_argument("Expected a string key in bias");
+            const auto key = item.first.Scalar();
+            const bool inside = depth > 0 || key == "bias";
+            if ((inside || key == "bias_k") && !seen.insert(key).second)
+                throw std::invalid_argument("Duplicate bias key: " + key);
+            if (inside) check_bias_keys(item.second, depth+1);
+        }
+    }
+}
+
+static void read_combined_bias(const YAML::Node& block, DockParam& dp) {
+    static const std::set<std::string> global = {"terms", "search", "rescore", "refinement", "ranking"};
+    static const std::set<std::string> fields = {"type", "sites", "aggregation", "k", "refinement_bias_k"};
+    for (const auto& item : block)
+        if (!global.count(item.first.Scalar()))
+            throw std::invalid_argument("Only stage flags can accompany bias.terms");
+    const auto terms = block["terms"];
+    if (!terms.IsSequence() || terms.size() != 2)
+        throw std::invalid_argument("bias.terms requires one receptor_hbond and one receptor_cation_pi or receptor_pi_pi term");
+    dp.bias_stages = read_bias_stages(block);
+    std::set<std::string> seen;
+    for (const auto& term : terms) {
+        if (!term.IsMap() || !term["type"] || !term["type"].IsScalar() || !term["sites"] || !term["k"])
+            throw std::invalid_argument("Each bias term requires type, sites and k");
+        for (const auto& item : term)
+            if (!fields.count(item.first.Scalar()))
+                throw std::invalid_argument("Invalid bias term option: " + item.first.Scalar());
+        const auto name = term["type"].Scalar();
+        if (!seen.insert(name).second) throw std::invalid_argument("Duplicate bias term: " + name);
+        const double k = term["k"].as<double>(-1);
+        if (!std::isfinite(k) || k < 0 || k > std::numeric_limits<Real>::max() ||
+            (k > 0 && static_cast<Real>(k) == 0))
+            throw std::invalid_argument("Each bias term requires finite nonnegative k in range");
+        const auto refine = read_bias_stages(term).refinement_bias_k;
+        if (name == "receptor_hbond") {
+            dp.bias_k = static_cast<Real>(k);
+            dp.bias_stages.refinement_bias_k = refine;
+            read_hbond_bias(term, dp);
+        } else if (name == "receptor_cation_pi" || name == "receptor_pi_pi") {
+            dp.pi_k = static_cast<Real>(k);
+            dp.pi_refinement_k = refine;
+            if (name == "receptor_pi_pi") read_pi_pi_bias(term, dp, dp.pi_k, refine.value_or(0));
+            else read_cation_pi_bias(term, dp, dp.pi_k, refine.value_or(0));
+        } else {
+            throw std::invalid_argument("Unsupported receptor bias term: " + name);
+        }
+    }
+    if (!seen.count("receptor_hbond"))
+        throw std::invalid_argument("Combined receptor terms require receptor_hbond");
+    // Separate range checks do not guarantee that the sum fits in Real.
+    const auto check_total = [&](Real hb, Real pi) {
+        const double h = dp.hbond_max ? 1 : dp.hbond_sites.size();
+        const double p = dp.aromatic_sites.empty() ? (dp.cation_max ? 1 : dp.cation_sites.size())
+                                                   : (dp.aromatic_max ? 1 : dp.aromatic_sites.size());
+        if (120.0 * (h * hb + p * pi) > std::numeric_limits<Real>::max())
+            throw std::invalid_argument("Combined bias reward exceeds the numeric range");
+    };
+    check_total(dp.bias_k, dp.pi_k);
+    check_total(dp.bias_stages.refinement_bias_k.value_or(dp.bias_k),
+                dp.pi_refinement_k.value_or(dp.pi_k));
+    set_bias(dp, BT_RECEPTOR_COMBINED, dp.bias_k);
 }
 
 /// The optional sub-block `bias: {ring: {k, s, d0}}` of the aromatic-ring bias (ext/bias/ring_term.h): each key given
@@ -305,8 +433,9 @@ static void parse_population(const YAML::Node& config, const std::string& task,
     if (dp.constraint_docking || !dp.randomize || dp.policy.use_torsion_ranges)
         throw std::invalid_argument("population_search requires randomized unconstrained docking and tor_lib=false");
     if (dp.bias_type != BT_NO && dp.bias_type != BT_ALIGN && dp.bias_type != BT_RECEPTOR_HBOND &&
-        dp.bias_type != BT_RECEPTOR_CATION_PI)
-        throw std::invalid_argument("population_search supports only no bias, atom-only align, receptor_hbond or receptor_cation_pi");
+        dp.bias_type != BT_RECEPTOR_CATION_PI && dp.bias_type != BT_RECEPTOR_PI_PI &&
+        dp.bias_type != BT_RECEPTOR_COMBINED)
+        throw std::invalid_argument("population_search supports only no bias, atom-only align or receptor guidance");
     if (dp.bias_type == BT_ALIGN) {
         if (!std::isfinite(dp.bias_k))
             throw std::invalid_argument("population_search requires a finite align bias strength");
@@ -407,6 +536,8 @@ static void log_search_preset(const char* route, const std::string& mode, const 
 }
 
 DockParam parse_config(const YAML::Node& config, RunConfig& run){
+    check_bias_keys(config);
+    if (config["Advanced"]) check_bias_keys(config["Advanced"]);
     int mc_steps = 0;
     DockParam dock_param;
     int ncpu = std::thread::hardware_concurrency();
@@ -493,42 +624,52 @@ DockParam parse_config(const YAML::Node& config, RunConfig& run){
                      dock_param.rng_period, dock_param.rng_period);
     }
 
-    // The top-level bias block supports no, pos, align, receptor_hbond and receptor_cation_pi. The ring block is for align.
+    // The top-level bias block supports no, pos, align, receptor_hbond, receptor_cation_pi and receptor_pi_pi. The ring block is for align.
     // Advanced.bias / Advanced.bias_k are
     // read as aliases for one release (the same reads as before, so a run without them logs what it logged); the
     // block wins when both are given.
     std::string bias = get_config_with_err<std::string>(config, "Advanced", "bias", "no");
     Real bias_k = get_config_with_err<Real>(config, "Advanced", "bias_k", dock_param.bias_k);
     const bool bias_alias_given = config["Advanced"] && (config["Advanced"]["bias"] || config["Advanced"]["bias_k"]);
-    if (bias_alias_given){
-        spdlog::warn("Advanced.bias / Advanced.bias_k are deprecated and read for one more release: "
-                     "use the top-level block `bias: {{type: {}, k: {}}}`", bias, bias_k);
-    }
-    if (config["bias"]){
-        if (!config["bias"].IsMap()){
-            spdlog::critical("The bias block must be a map with type no, pos, align, receptor_hbond or receptor_cation_pi");
-            exit(1);
-        }
+    const auto guidance = config["bias"];
+    if (guidance && guidance.IsMap() && guidance["terms"]) {
+        if (bias_alias_given) throw std::invalid_argument("bias.terms conflicts with legacy bias options");
+        read_combined_bias(guidance, dock_param);
+    } else {
         if (bias_alias_given){
-            spdlog::warn("Both the bias block and Advanced.bias / Advanced.bias_k are given; the bias block wins");
+            spdlog::warn("Advanced.bias / Advanced.bias_k are deprecated and read for one more release: "
+                         "use the top-level block `bias: {{type: {}, k: {}}}`", bias, bias_k);
         }
-        if (config["bias"]["type"]) bias = get_config_with_err<std::string>(config, "bias", "type", bias);
-        if (config["bias"]["k"]) bias_k = get_config_with_err<Real>(config, "bias", "k", bias_k);
-        if (config["bias"]["ring"]) read_ring_bias_params(config["bias"]["ring"], dock_param.ring_bias);
-        dock_param.bias_stages = read_bias_stages(config["bias"]);
-    }
-    set_bias(dock_param, bias_type_from_name(bias), bias_k);
-    const auto block = config["bias"];
-    if (block && block["min_contacts"])
-        throw std::invalid_argument("bias.min_contacts is a postselection option only");
-    if (dock_param.bias_type == BT_RECEPTOR_CATION_PI) {
-        read_cation_pi_bias(block,dock_param);
-    } else if (block && block["cation"]) {
-        throw std::invalid_argument("Cations require receptor_cation_pi bias.sites");
-    } else if (dock_param.bias_type == BT_RECEPTOR_HBOND) {
-        read_hbond_bias(block,dock_param);
-    } else if (block && (block["donor"] || block["acceptor"] || block["sites"] || block["aggregation"])) {
-        throw std::invalid_argument("Receptor site options require type receptor_hbond or receptor_cation_pi");
+        if (config["bias"]){
+            if (!config["bias"].IsMap()){
+                spdlog::critical("The bias block must be a map with type no, pos, align, receptor_hbond, receptor_cation_pi or receptor_pi_pi");
+                exit(1);
+            }
+            if (bias_alias_given){
+                spdlog::warn("Both the bias block and Advanced.bias / Advanced.bias_k are given; the bias block wins");
+            }
+            if (config["bias"]["type"]) bias = get_config_with_err<std::string>(config, "bias", "type", bias);
+            if (config["bias"]["k"]) bias_k = get_config_with_err<Real>(config, "bias", "k", bias_k);
+            if (config["bias"]["ring"]) read_ring_bias_params(config["bias"]["ring"], dock_param.ring_bias);
+            dock_param.bias_stages = read_bias_stages(config["bias"]);
+        }
+        set_bias(dock_param, bias_type_from_name(bias), bias_k);
+        const auto block = config["bias"];
+        if (block && block["min_contacts"])
+            throw std::invalid_argument("bias.min_contacts is a postselection option only");
+        if (block && (block["aromatic"] || block["geometry"]))
+            throw std::invalid_argument("Aromatic selectors and geometry belong in receptor_pi_pi bias.sites");
+        if (dock_param.bias_type == BT_RECEPTOR_PI_PI) {
+            read_pi_pi_bias(block, dock_param, dock_param.bias_k, dock_param.bias_stages.refinement_bias_k.value_or(0));
+        } else if (dock_param.bias_type == BT_RECEPTOR_CATION_PI) {
+            read_cation_pi_bias(block, dock_param, dock_param.bias_k, dock_param.bias_stages.refinement_bias_k.value_or(0));
+        } else if (block && block["cation"]) {
+            throw std::invalid_argument("Cations require receptor_cation_pi bias.sites");
+        } else if (dock_param.bias_type == BT_RECEPTOR_HBOND) {
+            read_hbond_bias(block,dock_param);
+        } else if (block && (block["donor"] || block["acceptor"] || block["sites"] || block["aggregation"])) {
+            throw std::invalid_argument("Receptor site options require type receptor_hbond, receptor_cation_pi or receptor_pi_pi");
+        }
     }
 
     // Per-ligand atom indices for clustering RMSD (optional)
@@ -659,6 +800,8 @@ DockParam param_from_args(const PipelineArgs& args){
     set_tor_lib(dock_param, args.use_tor_lib);
 
     // Bias
+    if (args.bias == "receptor_pi_pi")
+        throw std::invalid_argument("receptor_pi_pi requires the ud2 CLI and bias.sites");
     if (args.bias == "receptor_cation_pi")
         throw std::invalid_argument("receptor_cation_pi requires the ud2 CLI and bias.sites");
     if (args.bias == "receptor_hbond")

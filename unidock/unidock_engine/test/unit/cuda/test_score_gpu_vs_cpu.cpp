@@ -1933,3 +1933,143 @@ TEST_CASE("Cation-pi orientation, translation and maximum agree across CPU and C
         REQUIRE(eval(true).e==0);
     }
 }
+
+TEST_CASE("Additive receptor gradients on a shared ring acceptor and independent refinement weights",
+          "[gpu_vs_cpu][bias][receptor_combined][receptor_pi_pi]") {
+    AtomTypeProps atp; init_default_atom_type_props(atp);
+    // Keep native pairs outside the cutoff so the entire signal is from the two terms.
+    std::vector<Real> rc = {20,20,20, 24,20,20, 20,24,20, 20,20,24};
+    std::vector<int> rt(4,VN_TYPE_C_H);
+    FixMol fix; fix.natom=4; fix.coords=rc.data();
+    FixParamVina fp; fp.atom_types=rt.data();
+    BiasOffGuard guard{large_box_param(true),atp};
+    DockParam dp=large_box_param(true);
+    dp.bias_type=BT_RECEPTOR_COMBINED;
+    dp.bias_k=Real(.04);
+    dp.pi_k=Real(.021);
+    dp.hbond_sites={{"A:12:SER:OG",""}};
+    ReceptorHBondSite donor;
+    donor.nh=1;
+    donor.dh[0]=Real(4.7); donor.dh[3]=Real(3.7);
+    donor.dh[1]=donor.dh[4]=Real(.35);
+    donor.dh[2]=donor.dh[5]=Real(.25);
+    dp.hbond_resolved={donor};
+    auto aromatic = [&](AromaticFrame frame, PiGeometry geometry) {
+        AromaticSite site;
+        site.count=1;
+        site.frames[0]=frame;
+        site.geometry=geometry;
+        dp.aromatic_sites={{"B:25:PHE",geometry}};
+        dp.aromatic_resolved={site};
+    };
+    SECTION("cation-pi") {
+        dp.cation_sites={"B:25:ARG","A:10:LYS"};
+        dp.cation_resolved={CationSite{{Real(.83),Real(.24),Real(3.72)}},
+                            CationSite{{Real(-.71),Real(.42),Real(-4.65)}}};
+    }
+    SECTION("parallel") {
+        aromatic({{Real(.83),Real(.24),Real(3.58)},{Real(.28),0,Real(.96)}},PI_PARALLEL);
+    }
+    SECTION("T with ligand face") {
+        aromatic({{Real(.7),Real(.4),Real(4.6)},{Real(.96),0,Real(.28)}},PI_T_SHAPED);
+    }
+    SECTION("auto with receptor face") {
+        aromatic({{Real(4.5),Real(.4),Real(.7)},{Real(.96),0,Real(.28)}},PI_AUTO);
+    }
+    ToyLigand lig;
+    lig.build({VN_TYPE_N_A,VN_TYPE_C_H,VN_TYPE_C_H,VN_TYPE_N_A,VN_TYPE_C_H,VN_TYPE_C_H},
+              {1.3,0,0, .65,1.126,0, -.65,1.126,0, -1.3,0,0, -.65,-1.126,0, .65,-1.126,0});
+    lig.param.npair_intra=0;
+    RingBiasRow ring{};
+    ring.n=6;
+    for (int i=0;i<6;++i) ring.atoms[i]=i;
+    // The best H-bond writes atom 0 on lane 1, the ring writes it on lane 0.
+    int ids[]={3,0};
+    lig.param.terms.receptor={ids,2};
+    lig.param.terms.ring={&ring,1};
+    sync_backends(dp,atp,fix,rt.data());
+    auto eval=[&](bool gpu) {
+        return gpu ? eval_gpu(fix,fp,lig.param,lig.pose,lig.topo)
+                   : eval_cpu(fix,fp,lig.param,lig.pose,lig.topo);
+    };
+    auto score=[&](const TermSettings& s) {
+        lig.param.terms.settings=s;
+        s_sync_bias_type=s.bias_type;
+        s_sync_bias_k=s.bias_k;
+        upload_term_settings(s);
+        auto cpu=eval(false), gpu=eval(true);
+        require_same(cpu,gpu,0,Real(.0005));
+        return cpu;
+    };
+
+    auto hb=dp, pi=dp;
+    hb.bias_type=BT_RECEPTOR_HBOND;
+    pi.bias_type=dp.aromatic_sites.empty()?BT_RECEPTOR_CATION_PI:BT_RECEPTOR_PI_PI;
+    pi.bias_k=dp.pi_k;
+    const auto h=score(term_settings_of(hb)), p=score(term_settings_of(pi));
+    REQUIRE(h.e<0);
+    REQUIRE(p.e<0);
+    REQUIRE(std::abs(h.g.center_g[0])>Real(.1));
+    REQUIRE(std::abs(p.g.center_g[2])+std::abs(p.g.center_g[0])>Real(.1));
+    auto check_sum=[&](const TermSettings& s, Real wh, Real wp, bool check_fd=false) {
+        CAPTURE(wh,wp);
+        auto actual=score(s);
+        Result expected{};
+        expected.e=wh*h.e+wp*p.e;
+        for (int a=0;a<3;++a) {
+            expected.g.center_g[a]=wh*h.g.center_g[a]+wp*p.g.center_g[a];
+            expected.g.orientation_g[a]=wh*h.g.orientation_g[a]+wp*p.g.orientation_g[a];
+        }
+        require_same(expected,actual,0,Real(.0005));
+        if (!check_fd) return;
+        const auto orig=lig.coords;
+        double worst[2]={};
+        for (int b=0;b<2;++b) {
+            const auto base=eval(b);
+            for (int j=0;j<6;++j) {
+                const int axis=j%3,u=(axis+1)%3,v=(axis+2)%3;
+                auto displaced=[&](Real t) {
+                    std::copy(orig.begin(),orig.end(),lig.coords.begin());
+                    for (int i=0;i<3*lig.topo.natom;i+=3) {
+                        if (j<3) lig.coords[i+axis]+=t;
+                        else {
+                            const Real x=orig[i+u]-lig.pose.center[u],y=orig[i+v]-lig.pose.center[v];
+                            lig.coords[i+u]=lig.pose.center[u]+x*cos(t)-y*sin(t);
+                            lig.coords[i+v]=lig.pose.center[v]+y*cos(t)+x*sin(t);
+                        }
+                    }
+                    return eval(b).e;
+                };
+                const Real step=Real(.002),plus=displaced(step),minus=displaced(-step);
+                const Real grad=j<3?base.g.center_g[axis]:base.g.orientation_g[axis];
+                const double error=std::abs((plus-minus)/(2*step)-grad);
+                worst[b]=std::max(worst[b],error);
+                CAPTURE(b,j,grad,plus,minus);
+                CHECK(error<.004);
+            }
+            std::copy(orig.begin(),orig.end(),lig.coords.begin());
+        }
+        printf("[receptor_combined] E %.7g max FD error CPU %.7g CUDA %.7g\n",
+               actual.e,worst[0],worst[1]);
+    };
+    const auto search=term_settings_of(dp);
+    check_sum(search,1,1,true);
+    check_sum(refinement_term_settings(dp),1,1);
+    dp.bias_stages.refinement_bias_k=dp.bias_k/4;
+    dp.pi_refinement_k=dp.pi_k/2;
+    check_sum(refinement_term_settings(dp),Real(.25),Real(.5),true);
+    dp.pi_refinement_k=0;
+    check_sum(refinement_term_settings(dp),Real(.25),0);
+    dp.bias_stages.refinement_bias_k=0;
+    dp.pi_refinement_k=dp.pi_k/2;
+    check_sum(refinement_term_settings(dp),0,Real(.5));
+    dp.bias_stages.refinement=false;
+    check_sum(refinement_term_settings(dp),0,0);
+    check_sum(search,1,1);
+    lig.param.terms.ring={};
+    check_sum(search,1,0);
+    lig.param.terms.receptor={};
+    check_sum(search,0,0);
+    lig.param.terms.ring={&ring,1};
+    check_sum(search,0,1);
+}

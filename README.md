@@ -199,9 +199,12 @@ OpenBabel is shipped in this repository. Skip the step and the stage keeps worki
 
 Use [population search](docs/population_search.md) for optional CUDA grid
 screening. Ordinary Monte Carlo remains the default. The native engine also
-supports receptor hydrogen-bond and cation–π guidance with annotated DMS
-inputs. Set `bias.ranking: false` for final Vina pose ordering and inspect
-`ud2_bias_energy` separately. Run `ud2 --version` to check support.
+supports receptor hydrogen bonds, cation–π contacts and
+[π–π contacts](docs/population_search.md#receptor-pi-pi) with annotated DMS
+inputs. Use one term or [combine hydrogen bonds with either ring term](docs/population_search.md#combined-receptor-guidance).
+Set `bias.ranking: false` and disable CNN rescoring for final Vina pose
+ordering. Inspect `ud2_bias_energy` separately. Check `ud2 --version` for
+`receptor_pi_pi` and, for paired guidance, `receptor_combined`.
 
 ### Prepare the receptor once
 
@@ -314,7 +317,8 @@ Each ligand's poses are written in rank order.
 | `opt_ff_vina_affinity_score` | Vina affinity of the FF-minimised coordinates written to the SDF, in kcal/mol. Present when FF minimisation ran for that ligand. |
 | `vina_binding_free_energy` | legacy alias of `vina_affinity_score` |
 | `ud2_cnn_pose_score`, `ud2_cnn_blend_score` | the CNN stage, when it ran |
-| `ud2_bias_energy` | the bias energy of a biased run (the bias never enters the scores above) |
+| `ud2_bias_energy` | total external bias energy, excluded from the Vina scores above |
+| `ud2_hbond_bias_energy` and either `ud2_cation_pi_bias_energy` or `ud2_pi_pi_bias_energy` | individual external rewards for combined receptor guidance |
 
 ### Engine-only options
 

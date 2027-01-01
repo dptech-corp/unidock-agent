@@ -37,9 +37,13 @@ struct TermSettings {
     int site_count = 0;
     bool hbond_max = false;
     ReceptorHBondSite sites[MAX_HBOND_SITES]{};
+    Real pi_k = 0;       // independent second weight in combined mode
     int cation_count = 0;
     bool cation_max = false;
     CationSite cations[MAX_CATION_SITES]{};
+    int aromatic_count = 0;
+    bool aromatic_max = false;
+    AromaticSite aromatics[MAX_AROMATIC_SITES]{};
 };
 
 #if USE_CUDA
@@ -52,6 +56,11 @@ inline TermSettings term_settings_of(const DockParam& dock_param, bool bias_enab
     TermSettings s;
     s.bias_type = static_cast<int>(bias_enabled ? dock_param.bias_type : BT_NO);
     s.bias_k = dock_param.bias_k;
+    s.pi_k = dock_param.bias_type == BT_RECEPTOR_COMBINED ? dock_param.pi_k : Real(0);
+    if (dock_param.bias_type == BT_RECEPTOR_COMBINED &&
+        (dock_param.hbond_resolved.empty() ||
+         dock_param.cation_resolved.empty() == dock_param.aromatic_resolved.empty()))
+        throw std::invalid_argument("Both receptor terms must have resolved sites");
     s.ring = dock_param.ring_bias;
     std::copy_n(dock_param.hbond_dh, 12, s.hbond_dh);
     s.hbond_nh = dock_param.hbond_nh;
@@ -69,12 +78,24 @@ inline TermSettings term_settings_of(const DockParam& dock_param, bool bias_enab
     s.cation_count = static_cast<int>(dock_param.cation_resolved.size());
     s.cation_max = dock_param.cation_max;
     std::copy(dock_param.cation_resolved.begin(), dock_param.cation_resolved.end(), s.cations);
+    if (dock_param.aromatic_resolved.size() > MAX_AROMATIC_SITES ||
+        dock_param.aromatic_sites.size() != dock_param.aromatic_resolved.size() ||
+        (dock_param.bias_type == BT_RECEPTOR_PI_PI && dock_param.aromatic_resolved.empty()))
+        throw std::invalid_argument("Invalid or unresolved receptor aromatic sites");
+    for (const auto& site : dock_param.aromatic_resolved)
+        if (site.count < 1 || site.count > 2)
+            throw std::invalid_argument("Invalid receptor aromatic frame count");
+    s.aromatic_count = static_cast<int>(dock_param.aromatic_resolved.size());
+    s.aromatic_max = dock_param.aromatic_max;
+    std::copy(dock_param.aromatic_resolved.begin(), dock_param.aromatic_resolved.end(), s.aromatics);
     return s;
 }
 
 inline TermSettings refinement_term_settings(const DockParam& dock_param) {
     const Real k = dock_param.bias_stages.refinement_k(dock_param.bias_k);
-    auto settings = term_settings_of(dock_param, k != Real(0));
+    const Real pi = dock_param.bias_type == BT_RECEPTOR_COMBINED ? dock_param.pi_refine_weight() : Real(0);
+    auto settings = term_settings_of(dock_param, k != Real(0) || pi != Real(0));
+    settings.pi_k = pi;
     settings.bias_k = k;
     return settings;
 }
@@ -89,6 +110,11 @@ struct TermSet {
     /// True when some term contributes under the settings s: the CUDA kernel's guard around accumulate_as and
     /// its tile.sync (a term with no rows for this ligand contributes nothing).
     SCOPE_INLINE bool active_as(const TermSettings& s) const {
+        if (s.bias_type == BT_RECEPTOR_COMBINED)
+            return ((receptor.n || ligand_donors.n) && s.bias_k > 0) ||
+                   (ring.n && (s.cation_count || s.aromatic_count) && s.pi_k > 0);
+        if (s.bias_type == BT_RECEPTOR_PI_PI)
+            return ring.n > 0 && s.aromatic_count > 0 && s.bias_k > 0;
         if (s.bias_type == BT_RECEPTOR_CATION_PI)
             return ring.n > 0 && s.cation_count > 0 && s.bias_k > 0;
         if (s.bias_type == BT_RECEPTOR_HBOND)
@@ -162,17 +188,33 @@ struct TermSet {
     /// atom must land before another lane's atomic on the same atom), as the October kernel did with its tile.sync
     /// between blocks 3b and 3c; the caller's tile.sync follows the last term.
     SCOPE_INLINE void accumulate_as(const TermSettings& s, int lane, int stride, int natom, const Real* coords,
-                                    const int* types, Real& energy, Real* aux_f) const {
-        if (s.bias_type == BT_RECEPTOR_CATION_PI) {
-            CationPiTerm::accumulate(ring, s.cations, s.cation_count, s.cation_max, s.bias_k,
-                                     lane, stride, coords, energy, aux_f);
+                                    const int* types, Real& energy, Real* aux_f,
+                                    Real* parts = nullptr) const {
+        const bool combined = s.bias_type == BT_RECEPTOR_COMBINED;
+        if (combined || (s.bias_type == BT_RECEPTOR_HBOND && s.site_count)) {
+            if (parts) parts[0] = 0;
+            if (s.bias_k != 0) accumulate_sites(s, lane, stride, coords, parts ? parts[0] : energy, aux_f);
+            if (parts) energy += parts[0];
+            if (!combined) return;
+#ifdef __CUDA_ARCH__
+            // An H-bond partner may also belong to the winning aromatic ring.
+            __syncwarp();
+#endif
+        }
+        if (combined || s.bias_type == BT_RECEPTOR_CATION_PI || s.bias_type == BT_RECEPTOR_PI_PI) {
+            if (parts) parts[1] = 0;
+            const Real k = combined ? s.pi_k : s.bias_k;
+            Real& e = parts ? parts[1] : energy;
+            if (s.aromatic_count)
+                PiPiTerm::accumulate(ring, s.aromatics, s.aromatic_count, s.aromatic_max,
+                                     k, lane, stride, coords, e, aux_f);
+            else
+                CationPiTerm::accumulate(ring, s.cations, s.cation_count, s.cation_max,
+                                         k, lane, stride, coords, e, aux_f);
+            if (parts) energy += parts[1];
             return;
         }
         if (s.bias_type == BT_RECEPTOR_HBOND) {
-            if (s.site_count) {
-                accumulate_sites(s, lane, stride, coords, energy, aux_f);
-                return;
-            }
             // Specialize once per site so the existing explicit-H calculation
             // stays independent of the cone branch inside the candidate loop.
             if (s.hbond_receptor_cone)
@@ -236,10 +278,10 @@ struct HostTermSet {
 
     /// Energy of every term at coords (natom * 3), in the order the search adds them (atom bias, then ring bias);
     /// 0 when every term is off under the settings.
-    Real energy(const Real* coords){
+    Real energy(const Real* coords, Real* parts = nullptr){
         std::fill(scratch_f.begin(), scratch_f.end(), Real(0));
         Real e = 0;
-        terms.accumulate(natom, coords, types, e, scratch_f.data());
+        terms.accumulate_as(terms.settings, 0, 1, natom, coords, types, e, scratch_f.data(), parts);
         return e;
     }
 };

@@ -316,6 +316,11 @@ void write_poses_to_sdf(
                 write_prop_real(f, "ud2_n_heavy", static_cast<Real>(dg.n_heavy));
                 if (dg.n_ring_bias > 0) write_prop_real(f, "ud2_ring_bias_raw", dg.ring_bias);
                 if (dg.has_bias_energy) write_prop_real(f, "ud2_bias_energy", dg.bias_energy);
+                if (dg.has_bias_parts) {
+                    write_prop_real(f, "ud2_hbond_bias_energy", dg.hbond_bias_energy);
+                    write_prop_real(f, dg.aromatic_partner ? "ud2_pi_pi_bias_energy" : "ud2_cation_pi_bias_energy",
+                                    dg.pi_bias_energy);
+                }
                 if (!dg.heavy_type.empty()) {
                     // Heavy atoms of the written molecule only (heavy_atom is ascending)
                     int nh = static_cast<int>(dg.heavy_type.size());

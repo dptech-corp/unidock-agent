@@ -208,6 +208,10 @@ void read_receptor_cation_pi_bias(const std::string& receptor_path, const std::s
                                   DockParam& params, UDFlexMolList& ligands);
 
 
+/// Resolve fixed aromatic frames and rebase the shared ligand ring table.
+void read_receptor_pi_pi_bias(const std::string& receptor_path, const std::string& ligand_path,
+                              DockParam& params, UDFlexMolList& ligands);
+
 // ===================== SDF output data from DMS =====================
 
 /// Bond data for SDF output.

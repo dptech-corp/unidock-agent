@@ -56,6 +56,7 @@ class CLICommand:
         donor: null
         acceptor: null
         sites: null
+        terms: null
         aggregation: null
         min_contacts: null
         search: null
@@ -85,6 +86,12 @@ class CLICommand:
     #     bias_type: receptor_cation_pi
     #     sites: [{cation: "A:10:LYS"}]
     #     bias_k: 0.04
+    #     ranking: false
+    #
+    # bias:
+    #     bias_type: receptor_pi_pi
+    #     sites: [{aromatic: "A:11:PHE", geometry: auto}]
+    #     bias_k: 0.02
     #     ranking: false
 
     """

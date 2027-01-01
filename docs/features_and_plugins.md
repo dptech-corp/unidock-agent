@@ -133,9 +133,13 @@ A Vina-form function with these terms: `gauss1`, `gauss2`, `repulsion`, `hydroph
 ### Bias terms
 
 The native engine accepts prepared DMS annotations and a top-level `bias`
-block. See [receptor hydrogen bonds](population_search.md#receptor-hydrogen-bonds)
-and [cation–π guidance](population_search.md#receptor-cation-pi) for the
-site definitions, required tables and build capabilities.
+block. Use [`bias.terms`](population_search.md#combined-receptor-guidance)
+to add [receptor hydrogen bonds](population_search.md#receptor-hydrogen-bonds)
+to either [cation–π](population_search.md#receptor-cation-pi) or
+[π–π](population_search.md#receptor-pi-pi) guidance with independent strengths.
+The receptor ring terms share the ligand table `ud2_cation_pi_atoms` and
+require no template. Check `ud2 --version` for `receptor_pi_pi` when guiding
+aromatic stacking and `receptor_combined` when combining two terms.
 
 - **Template block:** `bias: {type: no | pos | align, k: <weight>, ring: {k, s, d0}}`. `Advanced.bias` and `Advanced.bias_k`
   are still read as aliases, with a deprecation warning.
@@ -143,7 +147,7 @@ site definitions, required tables and build capabilities.
   silently, so the Python side refuses to run a biased job on it.
 - **Atom position bias:** Gaussian (`pos`) or alignment (`align`) wells at template positions, read from the
   `ud2_bias` table.
-- **Aromatic-ring bias:** parallel stacking of query rings on template rings, from the `ud2_ring_bias` and
+- **Template ring bias:** parallel stacking of query rings on template rings, from the `ud2_ring_bias` and
   `ud2_ring_bias_atoms` tables. It applies under `align` only. Defaults are k 30, s 3, d0 1.
 - **Stages and ranking.** The engine accepts separate search, analytic rescore,
   refinement and ranking controls. With `ranking: false` it sorts by
@@ -159,15 +163,23 @@ site definitions, required tables and build capabilities.
   - Core tables: `particle`, `bond`, `nonbonded_param`, `ud2_atom_props`, `ud2_molecules`, `ud2_atom_aromatic`,
     `ud2_torsions`, `ud2_root_atoms`, `ud2_torsion_ranges`, `ud2_torsion_penalties`, `ud2_formal_charges`, `ud2_bond_stereo`, `ud2_sdf_properties`,
     `ud2_metadata`, and the FF tables.
-  - Extension tables come through a table-reader registry: `ud2_bias`, `ud2_ring_bias`. An extension table that is
-    missing switches its feature off.
+  - Template guidance uses `ud2_bias` for atoms and `ud2_ring_bias` with
+    `ud2_ring_bias_atoms` for rings.
+  - Receptor guidance requires the selected [ligand candidate tables](population_search.md#receptor-hydrogen-bonds)
+    even when they have no rows. A receptor donor uses `ud2_hbond_acceptor`,
+    a receptor acceptor uses `ud2_hbond_donor`, and both receptor ring modes
+    use `ud2_cation_pi_atoms`. Supply all tables required by either term
+    in the same ligand DMS for [combined guidance](population_search.md#combined-receptor-guidance).
 - **Outputs:** one SDF per batch. The main tags are:
   - scores: `vina_pose_score`, `vina_affinity_score`, `vina_binding_free_energy`, `vina_inter`, `vina_intra`
   - diagnostics: `ud2_pose_index`, `ud2_torsion_strain_raw`, `ud2_polar_env_*`, `ud2_arom_contact_raw`
   - with `decomp`: the `atom_*` and `residue_*` decomposition tags, `vina_pose_inter` / `vina_pose_intra` /
     `vina_pose_penalty` and, with FF parameters, `atom_ff_*`
   - with FF parameters: the `ff_*` energies
-  - biased runs: `ud2_bias_energy` and `ud2_ring_bias_raw`
+  - Biased runs report the total `ud2_bias_energy` at the base weights.
+    Combined runs also report `ud2_hbond_bias_energy` and either
+    `ud2_cation_pi_bias_energy` or `ud2_pi_pi_bias_energy`. The diagnostic
+    `ud2_ring_bias_raw` applies to template ring bias.
 
 ## 3. The core package (`unidock2`)
 

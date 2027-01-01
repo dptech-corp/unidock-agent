@@ -856,3 +856,189 @@ ranking: false
         REQUIRE_THROWS(parse_config(cfg,run));
     }
 }
+
+TEST_CASE("Combined receptor terms share switches and keep separate weights", "[config][receptor_combined]") {
+    const std::string h = "{type: receptor_hbond, sites: [{donor: 'A:12:SER:OG'}], k: 0.04}";
+    const std::string p = "{type: receptor_cation_pi, sites: [{cation: 'B:25:ARG'}], "
+                          "aggregation: max, k: 0.02, refinement_bias_k: 0.003}";
+    for (const auto& pair : {h+", "+p, p+", "+h}) {
+        auto dp = parse(std::string(BASE_YAML)+"bias: {search: false, ranking: false, terms: ["+pair+"]}\n");
+        CHECK(dp.bias_type == BT_RECEPTOR_COMBINED);
+        CHECK_FALSE(dp.policy.keep_template_hydrogens);
+        CHECK_FALSE(dp.bias_stages.search);
+        CHECK_FALSE(dp.bias_stages.rescore);
+        CHECK_FALSE(dp.bias_stages.ranking);
+        CHECK(dp.bias_stages.refinement);
+        CHECK(dp.bias_k == Real(0.04));
+        CHECK(dp.pi_k == Real(0.02));
+        CHECK(dp.bias_stages.refinement_k(dp.bias_k) == dp.bias_k);
+        CHECK(dp.pi_refine_weight() == Real(0.003));
+        CHECK(dp.cation_max);
+        CHECK_FALSE(dp.hbond_max);
+        CHECK(dp.hbond_sites.at(0).first == "A:12:SER:OG");
+        CHECK(dp.cation_sites.at(0) == "B:25:ARG");
+    }
+    auto cfg = YAML::Load(std::string(BASE_YAML)+"bias: {terms: ["+h+", "+p+"]}\n");
+    RunConfig run;
+    SECTION("an explicit zero affects only one family") {
+        cfg["bias"]["terms"][0]["refinement_bias_k"]=0;
+        auto dp=parse_config(cfg,run);
+        CHECK(dp.bias_stages.refinement_k(dp.bias_k)==0);
+        CHECK(dp.pi_refine_weight()==Real(0.003));
+        cfg["bias"]["refinement"]=false;
+        dp=parse_config(cfg,run);
+        CHECK(dp.pi_refine_weight()==0);
+    }
+    SECTION("global fields cannot be attached to individual terms") {
+        cfg["bias"]["terms"][1]["search"]=true;
+        CHECK_THROWS_AS(parse_config(cfg,run),std::invalid_argument);
+    }
+    SECTION("require both annotated site lists and explicit base weights") {
+        for (const char* key : {"type","sites","k"}) {
+            auto bad=YAML::Clone(cfg);
+            bad["bias"]["terms"][0].remove(key);
+            CHECK_THROWS_AS(parse_config(bad,run),std::invalid_argument);
+        }
+    }
+    SECTION("mixed requests and nonfinite or overflowing sums are rejected") {
+        for (const char* key : {"type","k","refinement_bias_k","sites","aggregation","min_contacts","donor","ring"}) {
+            auto bad=YAML::Clone(cfg);
+            bad["bias"][key]=1;
+            CHECK_THROWS_AS(parse_config(bad,run),std::invalid_argument);
+        }
+        cfg["Advanced"]["bias_k"]=0;
+        CHECK_THROWS_AS(parse_config(cfg,run),std::invalid_argument);
+        cfg["Advanced"].remove("bias_k");
+        cfg["bias"]["terms"][0]["k"]=-1;
+        CHECK_THROWS_AS(parse_config(cfg,run),std::invalid_argument);
+        for (int i : {0,1}) cfg["bias"]["terms"][i]["k"]=std::numeric_limits<Real>::max()/180;
+        CHECK_THROWS_AS(parse_config(cfg,run),std::invalid_argument);
+    }
+    SECTION("reject duplicate YAML keys before lookup and duplicate families") {
+        for (const auto& bad : std::vector<std::string>{
+                "bias: "+h+"\nbias: "+p, "bias: {type: align, k: 0, k: 1}",
+                "bias: {terms: ["+h+", "+h+"]}", "bias: {terms: ["+h+"]}",
+                "bias: {terms: ["+h+", "+p+"], ranking: true, ranking: false}",
+                "bias: {terms: ["+h+", {type: receptor_cation_pi, sites: [{cation: 'B:25:ARG'}], k: 0, k: 1}]}",
+                "bias: {terms: ["+h+", {type: pos, sites: [], k: 1}]}"}) {
+            CAPTURE(bad);
+            CHECK_THROWS_AS(parse(std::string(BASE_YAML)+bad+"\n"),std::invalid_argument);
+        }
+    }
+}
+
+TEST_CASE("Receptor pi-pi selectors, geometry and stages are explicit", "[config][receptor_pi_pi]") {
+    RunConfig run;
+    auto cfg = YAML::Load(BASE_YAML);
+    cfg["bias"] = YAML::Load(R"(
+type: receptor_pi_pi
+k: 0.02
+sites:
+  - {aromatic: 'A:11:PHE'}
+  - {aromatic: 'B:-2:TYR', geometry: auto}
+  - {aromatic: 'A:21:TRP', geometry: parallel}
+  - {aromatic: 'A:22:HIS', geometry: t_shaped}
+)");
+    auto dp = parse_config(cfg,run);
+    REQUIRE(dp.bias_type == BT_RECEPTOR_PI_PI);
+    REQUIRE_FALSE(dp.policy.keep_template_hydrogens);
+    REQUIRE(dp.cation_sites.empty());
+    REQUIRE(dp.aromatic_sites.size() == 4);
+    CHECK(dp.aromatic_sites[0].second == PI_AUTO);
+    CHECK(dp.aromatic_sites[1].first == "B:-2:TYR");
+    CHECK(dp.aromatic_sites[1].second == PI_AUTO);
+    CHECK(dp.aromatic_sites[2].second == PI_PARALLEL);
+    CHECK(dp.aromatic_sites[3].second == PI_T_SHAPED);
+    CHECK_FALSE(dp.aromatic_max);
+    CHECK(dp.bias_k == Real(0.02));
+    CHECK(dp.bias_stages.refinement_k(dp.bias_k) == dp.bias_k);
+    CHECK(dp.bias_stages.search);
+    CHECK(dp.bias_stages.rescore);
+    CHECK(dp.bias_stages.refinement);
+    CHECK(dp.bias_stages.ranking);
+
+    cfg["bias"]["aggregation"] = "max";
+    cfg["bias"]["search"] = false;
+    cfg["bias"]["ranking"] = false;
+    cfg["bias"]["refinement_bias_k"] = 0;
+    dp = parse_config(cfg,run);
+    CHECK(dp.aromatic_max);
+    CHECK_FALSE(dp.bias_stages.search);
+    CHECK_FALSE(dp.bias_stages.rescore);
+    CHECK_FALSE(dp.bias_stages.ranking);
+    CHECK(dp.bias_stages.refinement_k(dp.bias_k) == 0);
+    for (int i=4; i<MAX_AROMATIC_SITES; ++i) {
+        YAML::Node site;
+        site["aromatic"] = "B:"+std::to_string(i)+":TRP";
+        cfg["bias"]["sites"].push_back(site);
+    }
+    REQUIRE(parse_config(cfg,run).aromatic_sites.size() == MAX_AROMATIC_SITES);
+    cfg["bias"]["sites"].push_back(YAML::Load("{aromatic: 'X:9:PHE'}"));
+    REQUIRE_THROWS_AS(parse_config(cfg,run),std::invalid_argument);
+    auto args = pipeline_args();
+    args.bias = "receptor_pi_pi";
+    REQUIRE_THROWS_AS(param_from_args(args),std::invalid_argument);
+}
+
+TEST_CASE("Pi-pi invalid selectors and incompatible options fail closed", "[config][receptor_pi_pi]") {
+    for (const char* bad : {
+            "sites: []", "sites: ['A:1:PHE']", "sites: [{cation: 'A:1:ARG'}]",
+            "sites: [{aromatic: 'A:1:HIP'}]", "sites: [{aromatic: 'A:1:PHE:CG'}]",
+            "sites: [{aromatic: 'A:1a:TYR'}]", "sites: [{aromatic: ':1:PHE'}]",
+            "sites: [{aromatic: 'A:1:PHE'}, {aromatic: 'A:01:PHE', geometry: parallel}]",
+            "sites: [{aromatic: 'A:1:PHE', geometry: t}]",
+            "sites: [{aromatic: 'A:1:PHE', geometry: [auto]}]",
+            "sites: [{aromatic: 'A:1:PHE', geometry: auto, geometry: parallel}]",
+            "sites: [{aromatic: 'A:1:PHE', cation: 'B:2:LYS'}]",
+            "sites: [{aromatic: 'A:1:PHE'}], geometry: auto",
+            "sites: [{aromatic: 'A:1:PHE'}], aggregation: mean",
+            "sites: [{aromatic: 'A:1:PHE'}], donor: 'B:2:SER:OG'",
+            "sites: [{aromatic: 'A:1:PHE'}], k: -0.1",
+            "sites: [{aromatic: 'A:1:PHE'}], refinement_bias_k: .inf"}) {
+        CAPTURE(bad);
+        CHECK_THROWS(parse(std::string(BASE_YAML)+"bias: {type: receptor_pi_pi, "+bad+"}\n"));
+    }
+}
+
+TEST_CASE("H-bond plus pi-pi shares stages but keeps independent term weights",
+          "[config][receptor_pi_pi][receptor_combined]") {
+    const std::string hb = "{type: receptor_hbond, sites: [{donor: 'B:4:SER:OG'}], k: 0.04, refinement_bias_k: 0.01}";
+    const std::string pi = "{type: receptor_pi_pi, sites: [{aromatic: 'A:11:PHE', geometry: parallel}], "
+                           "aggregation: sum, k: 0.02, refinement_bias_k: 0.003}";
+    const std::string cat = "{type: receptor_cation_pi, sites: [{cation: 'A:8:LYS'}], k: 0.01}";
+    for (const auto& pair : {hb+", "+pi, pi+", "+hb}) {
+        auto dp = parse(std::string(BASE_YAML)+"bias: {search: false, rescore: true, ranking: false, terms: ["+pair+"]}\n");
+        CHECK(dp.bias_type == BT_RECEPTOR_COMBINED);
+        CHECK_FALSE(dp.policy.keep_template_hydrogens);
+        CHECK_FALSE(dp.bias_stages.search);
+        CHECK(dp.bias_stages.rescore);
+        CHECK(dp.bias_stages.refinement);
+        CHECK_FALSE(dp.bias_stages.ranking);
+        CHECK(dp.cation_sites.empty());
+        CHECK(dp.aromatic_sites.at(0).second == PI_PARALLEL);
+        CHECK_FALSE(dp.aromatic_max);
+        CHECK(dp.bias_k == Real(0.04));
+        CHECK(dp.pi_k == Real(0.02));
+        CHECK(dp.bias_stages.refinement_k(dp.bias_k) == Real(0.01));
+        CHECK(dp.pi_refine_weight() == Real(0.003));
+    }
+    RunConfig run;
+    auto cfg = YAML::Load(std::string(BASE_YAML)+"bias: {terms: ["+hb+", "+pi+"]}\n");
+    cfg["bias"]["terms"][1].remove("refinement_bias_k");
+    CHECK(parse_config(cfg,run).pi_refine_weight() == Real(0.02));
+    cfg["bias"]["terms"][1]["refinement_bias_k"] = 0;
+    auto dp = parse_config(cfg,run);
+    CHECK(dp.pi_refine_weight() == 0);
+    CHECK(dp.bias_stages.refinement_k(dp.bias_k) == Real(0.01));
+    cfg["bias"]["terms"][1]["refinement_bias_k"] = 0.003;
+    cfg["bias"]["refinement"] = false;
+    dp = parse_config(cfg,run);
+    CHECK(dp.bias_stages.refinement_k(dp.bias_k) == 0);
+    CHECK(dp.pi_refine_weight() == 0);
+    for (const auto& pair : {pi+", "+pi, pi+", "+cat, hb+", "+pi+", "+cat}) {
+        CAPTURE(pair);
+        CHECK_THROWS_AS(parse(std::string(BASE_YAML)+"bias: {terms: ["+pair+"]}\n"),std::invalid_argument);
+    }
+    cfg["bias"]["terms"][1]["ranking"] = false;
+    CHECK_THROWS_AS(parse_config(cfg,run),std::invalid_argument);
+}

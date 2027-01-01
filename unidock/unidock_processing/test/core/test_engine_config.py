@@ -1472,3 +1472,176 @@ def test_cation_pi_requires_site_list():
             engine_mod.require_engine_blocks('missing', block)
         with pytest.raises(ValueError, match='bias.sites'):
             render_yaml(EngineConfig(**DEFAULTS), block)
+
+
+def _additive_bias():
+    return {'bias': {'search': True, 'rescore': True, 'refinement': True, 'ranking': False, 'terms': [
+        {'type': 'receptor_hbond', 'sites': [{'donor': 'A:12:SER:OG'}], 'k': 0.04},
+        {'type': 'receptor_cation_pi', 'sites': [{'cation': 'B:10:LYS'}, {'cation': 'A:17:ARG'}],
+         'aggregation': 'max', 'k': 0.02, 'refinement_bias_k': 0.0},
+    ]}}
+
+
+def test_combined_yaml_and_capabilities(tmp_path):
+    assert engine_mod.RECEPTOR_COMBINED_KEY == 'receptor_combined'
+    cfg = EngineConfig(**DEFAULTS, working_dir=str(tmp_path))
+    data = _additive_bias()
+    terms = data['bias']['terms']
+    terms[0]['sites'][0] = types.MappingProxyType(terms[0]['sites'][0])
+    terms[0] = types.MappingProxyType(terms[0])
+    data['bias'] = types.MappingProxyType(data['bias'])
+    features = ['receptor_combined', 'bias_stages', 'refinement_bias_k']
+
+    def binary(flags):
+        label = 'echo "UD2 C++ Engine Version: 0.4.8"\necho "Features: ' + ' '.join(flags) + '"'
+        return _fake_ud2_script(tmp_path / 'binary', label)
+
+    path = tmp_path / '_ud2_engine_config.yaml'
+    for flag in features:
+        old = binary([f for f in features if f != flag])
+        with pytest.raises(RuntimeError, match=f'does not advertise {flag}'):
+            engine_mod.require_engine_blocks(old, data)
+        with pytest.raises(RuntimeError, match=f'does not advertise {flag}'):
+            engine_mod.run_engine_subprocess(cfg, old, data)
+    with pytest.raises(RuntimeError, match='pybind11.*receptor_combined'):
+        engine_mod.run_engine_pybind11(cfg, data)
+    assert not path.exists()
+    engine_mod.run_engine_subprocess(cfg, binary(features), data)
+    assert yaml.safe_load(path.read_text())['bias'] == data['bias']
+    assert 'refinement_bias_k' not in terms[0]
+    terms.reverse()
+    assert yaml.safe_load(render_yaml(cfg, data))['bias'] == data['bias']
+
+
+@pytest.mark.parametrize('field,value', [
+    ('type', 'receptor_hbond'), ('type', 'receptor_combined'), ('k', 0), ('refinement_bias_k', 0),
+    ('sites', []), ('aggregation', 'sum'), ('donor', 'A:12:SER:OG'), ('template_sdf', 'ref.sdf'),
+    ('ring', {}), ('ranking', 'false'), ('refinement', 1), ('search', None), ('rescore', 0),
+    ('terms', None), ('terms', []), ('terms', [{}]), ('terms', [{}, {}]), ('terms', ['x', 'y']),
+])
+def test_combined_rejects_invalid_blocks(field, value):
+    block = _additive_bias()
+    block['bias'][field] = value
+    with pytest.raises(ValueError):
+        render_yaml(EngineConfig(**DEFAULTS), block)
+    with pytest.raises(ValueError):
+        engine_mod.require_engine_blocks('missing', block)
+
+
+@pytest.mark.parametrize('changes', [
+    {'type': 'align'}, {'type': 'receptor_cation_pi', 'sites': [{'cation': 'X:12:ARG'}]},
+    {'sites': [{'cation': 'B:10:LYS'}]}, {'sites': []}, {'aggregation': 'avg'}, {'search': True},
+    {'refinement': False}, {'min_contacts': 1}, {'k': -1}, {'k': float('nan')},
+    {'refinement_bias_k': False}, {'refinement_bias_k': float('inf')}, {'donor': 'A:12:SER:OG'},
+])
+def test_combined_rejects_invalid_term(changes):
+    block = _additive_bias()
+    block['bias']['terms'][0].update(changes)
+    with pytest.raises(ValueError):
+        engine_mod.require_engine_blocks('missing', block)
+
+
+def test_combined_requires_individual_weights_and_a_finite_total():
+    cfg = EngineConfig(**DEFAULTS)
+    block = _additive_bias()
+    first, second = block['bias']['terms']
+    del first['k']
+    with pytest.raises(ValueError, match='requires k'):
+        render_yaml(cfg, block)
+    first['k'] = 2e36
+    second['refinement_bias_k'] = 2e36
+    with pytest.raises(ValueError, match='combined reward range'):
+        render_yaml(cfg, block)  # first term inherits its base weight
+    second['refinement_bias_k'] = 0
+    second['k'] = 2e36
+    with pytest.raises(ValueError, match='combined reward range'):
+        render_yaml(cfg, block)
+
+
+@pytest.mark.parametrize('alias', ['bias', 'bias_k'])
+def test_combined_rejects_legacy_aliases(alias):
+    block = _additive_bias()
+    block['Advanced'] = {alias: 'align' if alias == 'bias' else 0}
+    with pytest.raises(ValueError, match='Advanced.bias'):
+        render_yaml(EngineConfig(**DEFAULTS), block)
+
+
+def test_top_level_bias_list_needs_terms_mapping():
+    block = {'bias': _additive_bias()['bias']['terms']}
+    with pytest.raises(ValueError, match='mapping'):
+        engine_mod.require_engine_blocks('missing', block)
+    with pytest.raises(ValueError, match='mapping'):
+        render_yaml(EngineConfig(**DEFAULTS), block)
+
+
+@pytest.mark.parametrize('combined', [False, True])
+def test_receptor_pi_pi_render_and_features(tmp_path, combined):
+    assert engine_mod.RECEPTOR_PI_PI_KEY == 'receptor_pi_pi'
+    cfg = EngineConfig(**DEFAULTS, working_dir=str(tmp_path), population_search='diverse')
+    data = _additive_bias()
+    terms = data['bias']['terms']
+    terms[1].update(type='receptor_pi_pi', sites=[
+        types.MappingProxyType({'aromatic': 'A:11:PHE'}),
+        {'aromatic': 'A:12:TYR', 'geometry': 'auto'},
+        {'aromatic': 'B:-2:TRP', 'geometry': 'parallel'},
+        {'aromatic': 'A:14:HIS', 'geometry': 't_shaped'},
+    ])
+    flags = ['population_search', 'bias_stages', 'refinement_bias_k', 'receptor_pi_pi']
+    if combined:
+        flags.append('receptor_combined')
+        terms.reverse()
+    else:
+        del data['bias']['terms']
+        data['bias'].update(terms[1])
+    data['bias'] = types.MappingProxyType(data['bias'])
+
+    def binary(features):
+        label = 'echo "UD2 C++ Engine Version: 0.4.8"\necho "Features: ' + ' '.join(features) + '"'
+        return _fake_ud2_script(tmp_path / 'binary', label)
+
+    path = tmp_path / '_ud2_engine_config.yaml'
+    for flag in flags[1:]:
+        old = binary([f for f in flags if f != flag])
+        with pytest.raises(RuntimeError, match=f'does not advertise {flag}'):
+            engine_mod.require_engine_blocks(old, data)
+        with pytest.raises(RuntimeError, match=f'does not advertise {flag}'):
+            engine_mod.run_engine_subprocess(cfg, old, data)
+    with pytest.raises(RuntimeError, match='pybind11.*receptor_'):
+        engine_mod.run_engine_pybind11(cfg, data)
+    assert not path.exists()
+    engine_mod.run_engine_subprocess(cfg, binary(flags), data)
+    assert yaml.safe_load(path.read_text())['bias'] == data['bias']
+
+
+@pytest.mark.parametrize('invalid', [
+    {'sites': []}, {'sites': [{'aromatic': f'A:{i}:PHE'} for i in range(9)]},
+    {'sites': [{'aromatic': 'A:11:PHE'}, {'aromatic': 'A:011:PHE', 'geometry': 'parallel'}]},
+    {'sites': [{'aromatic': 'A:11:ARG'}]}, {'sites': [{'aromatic': 'A:2147483648:TRP'}]},
+    {'sites': [{'aromatic': 'A:11:PHE:CG'}]}, {'sites': [{'aromatic': 'A:2:HIS', 'geometry': None}]},
+    {'sites': [{'aromatic': 'A:11:PHE', 'geometry': 'perpendicular'}]},
+    {'sites': [{'aromatic': 'A:11:PHE', 'cation': 'A:10:LYS'}]}, {'sites': [{'donor': 'A:2:SER:OG'}]},
+    {'sites': [{'cation': 'A:10:LYS'}]}, {'geometry': 'auto'}, {'aromatic': 'A:11:PHE'}, {'min_contacts': 1},
+    {'type': 'receptor_cation_pi'}, {'type': 'receptor_hbond'}, {'aggregation': 'average'},
+    {'k': -1}, {'refinement_bias_k': float('inf')}, {'ranking': 1},
+])
+def test_invalid_receptor_pi_pi_fails_before_launch(invalid):
+    block = {'bias': {'type': 'receptor_pi_pi', 'sites': [{'aromatic': 'A:11:PHE'}], **invalid}}
+    with pytest.raises(ValueError):
+        render_yaml(EngineConfig(**DEFAULTS), block)
+    with pytest.raises(ValueError):
+        engine_mod.require_engine_blocks('missing', block)
+
+
+def test_pi_pi_requires_sites_and_only_pairs_with_hbond():
+    pi = {'type': 'receptor_pi_pi', 'sites': [{'aromatic': 'A:11:PHE'}]}
+    cfg = EngineConfig(**DEFAULTS)
+    assert yaml.safe_load(render_yaml(cfg, {'bias': pi}))['bias'] == pi
+    pi = dict(pi, k=0.02)
+    cation = _additive_bias()['bias']['terms'][1]
+    for bad in ({'bias': {'type': 'receptor_pi_pi'}}, {'bias': pi, 'Advanced': {'bias_k': 0.0}},
+                {'Advanced': {'bias': 'receptor_pi_pi'}}, {'bias': {'terms': [pi, cation]}},
+                {'bias': {'terms': [pi, pi]}}):
+        with pytest.raises(ValueError):
+            render_yaml(cfg, bad)
+        with pytest.raises(ValueError):
+            engine_mod.require_engine_blocks('missing', bad)

@@ -208,6 +208,10 @@ struct ScoreDiag {
     // not vina_pose_score; set (and written as ud2_bias_energy) only in a biased run (bias type not BT_NO)
     Real bias_energy = 0;
     bool has_bias_energy = false;
+    bool has_bias_parts = false;
+    Real hbond_bias_energy = 0;
+    bool aromatic_partner = false;
+    Real pi_bias_energy = 0;
 };
 
 
@@ -292,7 +296,9 @@ enum BiasType{
     BT_POS,
     BT_ALIGN,
     BT_RECEPTOR_HBOND,
-    BT_RECEPTOR_CATION_PI
+    BT_RECEPTOR_CATION_PI,
+    BT_RECEPTOR_COMBINED,
+    BT_RECEPTOR_PI_PI
 };
 
 enum FFMinimizeMode {
@@ -366,6 +372,18 @@ struct BiasStages {
 };
 
 // Bounded storage for the run-wide CPU and CUDA score settings.
+constexpr int MAX_AROMATIC_SITES = 8;
+enum PiGeometry { PI_AUTO, PI_PARALLEL, PI_T_SHAPED };
+struct AromaticFrame {
+    Real c[3]{}; // centroid
+    Real n[3]{}; // unit normal
+};
+struct AromaticSite {
+    AromaticFrame frames[2]{}; // the two fused TRP rings compete for one reward
+    int count = 0;
+    PiGeometry geometry = PI_AUTO;
+};
+
 constexpr int MAX_CATION_SITES = 8;
 struct CationSite {
     Real xyz[3]{}; // receptor nitrogen centroid, in the input coordinate frame
@@ -441,6 +459,13 @@ struct DockParam{
     Real bias_k = 0.3;          // strength is independent of the ligand H placement policy
     RingBiasParams ring_bias;   // the ring term's parameters (bias: ring: {k, s, d0}); its rows are per ligand (UDFlexMol::ring)
     BiasStages bias_stages;
+    // Combined mode uses bias_k and bias_stages.refinement_bias_k for the H-bond term.
+    Real pi_k = 0;
+    std::optional<Real> pi_refinement_k;
+
+    Real pi_refine_weight() const {
+        return bias_stages.refinement ? pi_refinement_k.value_or(pi_k) : Real(0);
+    }
     std::string hbond_donor;   // chain:resid:resname:donor[:hydrogen]
     std::string hbond_acceptor; // chain:resid:resname:acceptor
     Real hbond_dh[12]{};      // site followed by up to three H, or the cone antecedent X (angstrom)
@@ -449,6 +474,9 @@ struct DockParam{
     std::vector<std::pair<std::string,std::string>> hbond_sites; // one of donor, acceptor per entry
     std::vector<ReceptorHBondSite> hbond_resolved;
     bool hbond_max = false;
+    std::vector<std::pair<std::string,PiGeometry>> aromatic_sites;
+    std::vector<AromaticSite> aromatic_resolved;
+    bool aromatic_max = false;
     std::vector<std::string> cation_sites;
     std::vector<CationSite> cation_resolved;
     bool cation_max = false;
@@ -600,7 +628,8 @@ struct UDFlexMol{
     std::vector<RingBiasRow> cation_rings; // ligand cycles only, no template parameters
     // Mutually exclusive modes share the compact ring upload and indexing.
     const std::vector<RingBiasRow>& search_rings(int type) const {
-        return type == BT_RECEPTOR_CATION_PI ? cation_rings : ring.rows;
+        return (type == BT_RECEPTOR_CATION_PI || type == BT_RECEPTOR_PI_PI ||
+                type == BT_RECEPTOR_COMBINED) ? cation_rings : ring.rows;
     }
     RingBiasRows ring;     // aromatic-ring bias rows from ud2align (ud2_ring_bias tables), empty without them
 };

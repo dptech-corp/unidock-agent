@@ -1,7 +1,8 @@
 #ifndef UD2_EXT_RECEPTOR_CATION_PI_H
 #define UD2_EXT_RECEPTOR_CATION_PI_H
 
-#include "ext/bias/ring_term.h"
+#include "ext/bias/receptor_pi_pi.h"
+#include <type_traits>
 
 // Undirected ligand ring. w = F(d, offset) (n.v)^2 / d^2, v = cation - centroid.
 // Store the derivative of the positive weight in the same Newell frame used by
@@ -49,16 +50,23 @@ SCOPE_INLINE Real cation_pi_weight(const Real* coords, const RingBiasRow& row,
     return f*cos2;
 }
 
-struct CationPiTerm {
+template<class Site>
+struct ReceptorRingTerm {
+    static SCOPE_INLINE Real weight(const Real* coords, const RingBiasRow& row,
+                                    const Site& site, RingBiasFrame& frame) {
+        if constexpr (std::is_same_v<Site, AromaticSite>) return pi_pi_weight(coords, row, site, frame);
+        else return cation_pi_weight(coords, row, site, frame);
+    }
+
     // One candidate per lane at a time. A tie shares the derivative but never
     // duplicates the energy, including when rings share one or more atoms.
     static SCOPE_INLINE Real maximum(const RingBiasTerm& rings, const Real* coords,
-                                     const CationSite& site, int lane, int stride, int& ties) {
+                                     const Site& site, int lane, int stride, int& ties) {
         Real best = 0;
         ties = 0;
         for (int i = lane; i < rings.n; i += stride) {
             RingBiasFrame frame;
-            const Real w = cation_pi_weight(coords, rings.rows[i], site, frame);
+            const Real w = weight(coords, rings.rows[i], site, frame);
             if (w > best) { best = w; ties = 1; }
             else if (w == best) ++ties;
         }
@@ -73,7 +81,7 @@ struct CationPiTerm {
         return best;
     }
 
-    static SCOPE_INLINE void accumulate(const RingBiasTerm& rings, const CationSite* sites,
+    static SCOPE_INLINE void accumulate(const RingBiasTerm& rings, const Site* sites,
                                         int count, bool use_max, Real k, int lane, int stride,
                                         const Real* coords, Real& energy, Real* aux_f) {
         if (!rings.n || !count || k == 0) return;
@@ -97,7 +105,7 @@ struct CationPiTerm {
             for (int i = lane; i < rings.n; i += stride) {
                 const auto& row = rings.rows[i];
                 RingBiasFrame frame;
-                if (cation_pi_weight(coords, row, sites[j], frame) != best) continue;
+                if (weight(coords, row, sites[j], frame) != best) continue;
                 for (int r = 0; r < row.n; ++r) {
                     Real g[3];
                     ring_bias_atom_grad(coords, row, frame, r, g);
@@ -108,4 +116,7 @@ struct CationPiTerm {
         }
     }
 };
+
+using CationPiTerm = ReceptorRingTerm<CationSite>;
+using PiPiTerm = ReceptorRingTerm<AromaticSite>;
 #endif

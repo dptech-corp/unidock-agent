@@ -1641,11 +1641,148 @@ CationSite resolve_cation_site(sqlite3* db, const std::string& spec, std::set<in
     return result;
 }
 
+struct RingAtom {
+    int id;
+    std::array<double,3> xyz;
+};
+
+// Use the oriented polygon area, not a single atom triplet. The sign of the
+// normal is arbitrary because both ring faces participate in the interaction.
+AromaticFrame aromatic_frame(const std::vector<std::string>& cycle,
+                             const std::map<std::string,RingAtom>& atoms,
+                             const std::string& spec) {
+    std::array<double,3> center{}, normal{};
+    for (const auto& name : cycle) {
+        const auto& xyz = atoms.at(name).xyz;
+        for (int j=0; j<3; ++j) center[j] += xyz[j] / cycle.size();
+    }
+    for (size_t i=0; i<cycle.size(); ++i) {
+        const auto& a = atoms.at(cycle[i]).xyz;
+        const auto& b = atoms.at(cycle[(i+1)%cycle.size()]).xyz;
+        for (int j=0; j<3; ++j) {
+            const int u=(j+1)%3, v=(j+2)%3;
+            normal[j] += (a[u]-center[u])*(b[v]-center[v]) - (a[v]-center[v])*(b[u]-center[u]);
+        }
+    }
+    const double length = std::sqrt(normal[0]*normal[0] + normal[1]*normal[1] + normal[2]*normal[2]);
+    if (!(length > 1e-5) || !std::isfinite(length))
+        throw std::runtime_error("Degenerate aromatic ring in " + spec);
+    AromaticFrame result{};
+    for (int j=0; j<3; ++j) {
+        result.c[j] = static_cast<Real>(center[j]);
+        result.n[j] = static_cast<Real>(normal[j]/length);
+    }
+    for (const auto& name : cycle) {
+        const auto& xyz = atoms.at(name).xyz;
+        double height = 0;
+        for (int j=0; j<3; ++j) height += (xyz[j]-center[j])*result.n[j];
+        if (std::abs(height) > 0.3)
+            throw std::runtime_error("Nonplanar aromatic ring in " + spec);
+    }
+    return result;
+}
+
+AromaticSite resolve_aromatic_site(sqlite3* db, const std::string& spec, PiGeometry geometry,
+                                   std::set<int>& anchors) {
+    std::istringstream input(spec);
+    std::string chain, number, residue;
+    if (!std::getline(input, chain, ':') || chain.empty() || !std::getline(input, number, ':') ||
+        !std::getline(input, residue, ':') || !input.eof())
+        throw std::invalid_argument("Expected CHAIN:RESID:RESNAME for receptor_pi_pi");
+    int resid;
+    const auto parsed = std::from_chars(number.data(), number.data() + number.size(), resid);
+    if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size())
+        throw std::invalid_argument("Invalid aromatic residue: " + spec);
+    std::vector<std::vector<std::string>> cycles;
+    if (residue == "PHE" || residue == "TYR")
+        cycles = {{"CG","CD1","CE1","CZ","CE2","CD2"}};
+    else if (residue == "TRP")
+        cycles = {{"CG","CD1","NE1","CE2","CD2"}, {"CD2","CE2","CZ2","CH2","CZ3","CE3"}};
+    else if (residue == "HIS")
+        cycles = {{"CG","ND1","CE1","NE2","CD2"}};
+    else
+        throw std::invalid_argument("Expected PHE, TYR, TRP or neutral HIS in " + spec);
+    std::set<std::string> names;
+    for (const auto& cycle : cycles) names.insert(cycle.begin(),cycle.end());
+    std::map<std::string,RingAtom> atoms;
+    std::set<int> ids, hydrogens;
+    int donor = -1, acceptor = -1;
+    double charge = 0;
+    SqliteStmt q(db, "SELECT p.name,p.id,p.anum,a.vina_type,p.x,p.y,p.z,p.charge,p.formal_charge "
+                     "FROM particle p LEFT JOIN ud2_atom_props a ON a.atom_id=p.id "
+                     "WHERE p.chain=? AND p.resid=? AND p.resname=?");
+    sqlite3_bind_text(q.stmt, 1, chain.c_str(), -1, SQLITE_STATIC);
+    sqlite3_bind_int(q.stmt, 2, resid);
+    sqlite3_bind_text(q.stmt, 3, residue.c_str(), -1, SQLITE_STATIC);
+    while (q.step()) {
+        const std::string name = q.col_str(0);
+        if (residue == "HIS") {
+            if (!finite_fields(q,7)) throw std::runtime_error("Invalid histidine charge in " + spec);
+            charge += q.col_dbl(7);
+            if (q.col_int(2) == 1) hydrogens.insert(read_index(q,1,"particle.id"));
+        }
+        if (!names.count(name)) continue;
+        const int id = read_index(q,1,"particle.id");
+        const int anum = read_index(q,2,"particle.anum");
+        const int type = read_index(q,3,"ud2_atom_props.vina_type");
+        const bool nitrogen = name[0] == 'N';
+        if (!ids.insert(id).second || !atoms.emplace(name,RingAtom{id,{q.col_dbl(4),q.col_dbl(5),q.col_dbl(6)}}).second ||
+            anum != (nitrogen ? 7 : 6) || type > VN_TYPE_Met_D ||
+            !matches_element(type,anum,AtomSource::receptor) || !finite_fields(q,4) ||
+            (residue == "HIS" && q.col_dbl(8) != 0))
+            throw std::runtime_error("Ambiguous or invalid receptor_pi_pi atom " + spec + ":" + name);
+        if (nitrogen) {
+            if (type == VN_TYPE_N_D) donor = id;
+            else if (residue == "HIS" && type == VN_TYPE_N_A) acceptor = id;
+            else throw std::runtime_error("Invalid aromatic nitrogen in " + spec);
+        }
+    }
+    if (atoms.size() != names.size()) throw std::runtime_error("Incomplete receptor_pi_pi site " + spec);
+    if (!anchors.insert(atoms.at("CG").id).second)
+        throw std::invalid_argument("Duplicate receptor_pi_pi site " + spec);
+
+    std::set<std::pair<int,int>> expected, observed;
+    for (const auto& cycle : cycles) {
+        for (size_t i=0; i<cycle.size(); ++i) {
+            const int a = atoms.at(cycle[i]).id, b = atoms.at(cycle[(i+1)%cycle.size()]).id;
+            expected.insert(std::minmax(a,b));
+        }
+    }
+    int donor_h = 0, other_h = 0;
+    SqliteStmt edges(db, "SELECT p0,p1 FROM bond");
+    while (edges.step()) {
+        const int a = read_index(edges,0,"bond.p0"), b = read_index(edges,1,"bond.p1");
+        if (ids.count(a) && ids.count(b) && !observed.insert(std::minmax(a,b)).second)
+            throw std::runtime_error("Duplicate aromatic bond in " + spec);
+        if ((a == donor && hydrogens.count(b)) || (b == donor && hydrogens.count(a))) ++donor_h;
+        if ((a == acceptor && hydrogens.count(b)) || (b == acceptor && hydrogens.count(a))) ++other_h;
+    }
+    if (observed != expected) throw std::runtime_error("Incorrect aromatic connectivity in " + spec);
+    if (residue == "HIS" && (std::abs(charge) >= 0.01 || donor < 0 || acceptor < 0 || donor_h != 1 || other_h != 0))
+        throw std::runtime_error("Expected a neutral HIS with one ring N-H in " + spec);
+    // Broad geometry sanity checks in angstroms, including the fused TRP rings.
+    for (const auto& a : atoms) for (const auto& b : atoms) {
+        if (a.second.id >= b.second.id) continue;
+        double d2 = 0;
+        for (int j=0; j<3; ++j) {
+            const double diff = a.second.xyz[j] - b.second.xyz[j];
+            d2 += diff*diff;
+        }
+        const bool bonded = observed.count({a.second.id,b.second.id});
+        if (bonded ? (d2 <= 1.1*1.1 || d2 >= 1.7*1.7) : (d2 < 1.7*1.7))
+            throw std::runtime_error("Invalid aromatic atom spacing in " + spec);
+    }
+    AromaticSite site{};
+    site.geometry = geometry;
+    for (const auto& cycle : cycles) site.frames[site.count++] = aromatic_frame(cycle,atoms,spec);
+    return site;
+}
+
 // Ligand preparation perceives aromaticity. Validate the supplied cycles against
 // the enriched graph and atom flags, allowing shared atoms between fused rings.
-std::vector<std::vector<RingBiasRow>> read_cation_rings(sqlite3* db, const UDFlexMolList& ligands) {
+std::vector<std::vector<RingBiasRow>> read_ligand_rings(sqlite3* db, const UDFlexMolList& ligands) {
     if (!table_exists(db, "ud2_cation_pi_atoms"))
-        throw std::runtime_error("receptor_cation_pi requires the ligand ud2_cation_pi_atoms table");
+        throw std::runtime_error("Aromatic bias requires the ligand ud2_cation_pi_atoms table");
     std::vector<MolBoundary> bounds;
     if (table_exists(db, "ud2_molecules")) bounds = read_mol_boundaries(db);
     else if (ligands.size() == 1) bounds.push_back({0, "", 0, ligands.front().natom});
@@ -1697,24 +1834,36 @@ std::vector<std::vector<RingBiasRow>> read_cation_rings(sqlite3* db, const UDFle
             if (read_index(rows, 0, "ring_row") != row || read_index(rows, 1, "pos") != ring.n ||
                 ring.n >= 6 || atom < 0 || atom >= m.natom || charged.count(id) ||
                 m.vina_types.at(atom) == VN_TYPE_H || !m.aromatic.at(atom))
-                throw std::runtime_error("Invalid receptor_cation_pi ring " + std::to_string(row));
+                throw std::runtime_error("Invalid ligand aromatic ring " + std::to_string(row));
             ids.push_back(id);
             ring.atoms[ring.n++] = atom;
             more = rows.step();
         } while (more && read_index(rows, 0, "ring_row") == row);
-        if (ring.n < 5) throw std::runtime_error("Expected five or six atoms in cation-pi ring");
+        if (ring.n < 5) throw std::runtime_error("Expected five or six atoms in ligand aromatic ring");
         for (int k=0; k<ring.n; ++k) {
             const int a = ids[k], b = ids[(k+1) % ring.n];
             if (!edges.count({std::min(a,b), std::max(a,b)}))
-                throw std::runtime_error("Missing cyclic bond in cation-pi ring " + std::to_string(row));
+                throw std::runtime_error("Missing cyclic bond in ligand aromatic ring " + std::to_string(row));
         }
         std::sort(ids.begin(),ids.end());
         if (std::adjacent_find(ids.begin(),ids.end()) != ids.end() || !seen.insert(ids).second)
-            throw std::runtime_error("Repeated atom or duplicate cation-pi ring");
+            throw std::runtime_error("Repeated atom or duplicate ligand aromatic ring");
         result[i].push_back(ring);
         ++row;
     }
     return result;
+}
+
+void load_ligand_rings(sqlite3* db, UDFlexMolList& ligands, const char* term, size_t sites, bool maximum) {
+    auto rings = read_ligand_rings(db, ligands);
+    size_t total = 0, empty = 0;
+    for (size_t i=0; i<ligands.size(); ++i) {
+        total += rings[i].size();
+        if (rings[i].empty()) ++empty;
+        ligands[i].cation_rings = std::move(rings[i]);
+    }
+    spdlog::info("{} sites={} aggregation={} rings={} zero_row_ligands={}",
+                 term, sites, maximum ? "max" : "sum", total, empty);
 }
 
 } // anonymous namespace
@@ -1732,16 +1881,28 @@ void read_receptor_cation_pi_bias(const std::string& receptor_path, const std::s
         spdlog::info("receptor_cation_pi cation={} center=({},{},{})",
                      spec, site.xyz[0], site.xyz[1], site.xyz[2]);
     }
-    auto rings = read_cation_rings(ligand.db, ligands);
-    size_t total = 0, empty = 0;
-    for (size_t i=0; i<ligands.size(); ++i) {
-        total += rings[i].size();
-        if (rings[i].empty()) ++empty;
-        ligands[i].cation_rings = std::move(rings[i]);
-    }
+    load_ligand_rings(ligand.db, ligands, "receptor_cation_pi", resolved.size(), params.cation_max);
     params.cation_resolved = std::move(resolved);
-    spdlog::info("receptor_cation_pi sites={} aggregation={} rings={} zero_row_ligands={}",
-                 params.cation_sites.size(), params.cation_max ? "max" : "sum", total, empty);
+}
+
+void read_receptor_pi_pi_bias(const std::string& receptor_path, const std::string& ligand_path,
+                              DockParam& params, UDFlexMolList& ligands) {
+    if (params.aromatic_sites.empty() || params.aromatic_sites.size() > MAX_AROMATIC_SITES)
+        throw std::invalid_argument("Invalid receptor_pi_pi site count");
+    SqliteDB receptor(receptor_path), ligand(ligand_path);
+    std::set<int> anchors;
+    std::vector<AromaticSite> resolved;
+    for (const auto& spec : params.aromatic_sites) {
+        const auto site = resolve_aromatic_site(receptor.db, spec.first, spec.second, anchors);
+        resolved.push_back(site);
+        for (int i=0; i<site.count; ++i) {
+            const auto& f = site.frames[i];
+            spdlog::info("receptor_pi_pi aromatic={} ring={} center=({},{},{}) normal=({},{},{})",
+                         spec.first, i, f.c[0], f.c[1], f.c[2], f.n[0], f.n[1], f.n[2]);
+        }
+    }
+    load_ligand_rings(ligand.db, ligands, "receptor_pi_pi", resolved.size(), params.aromatic_max);
+    params.aromatic_resolved = std::move(resolved);
 }
 
 /// Rows of one molecule-keyed table (ud2_root_atoms, ud2_torsions, ...) grouped by molecule_id.

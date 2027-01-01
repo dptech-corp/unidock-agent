@@ -502,3 +502,88 @@ TEST_CASE("Cation-pi Cartesian gradients, both faces, best ring, ties and degene
         REQUIRE(HostTermSet(m,term_settings_of(dp)).energy(xyz.data())==0);
     }
 }
+
+TEST_CASE("Aromatic stacking weight, symmetry, contact competition and Cartesian derivatives",
+          "[bias_term][receptor_pi_pi]") {
+    using Catch::Matchers::WithinAbs;
+    for (int n : {5,6}) {
+        UDFlexMol m;
+        m.natom=n;
+        m.vina_types.assign(n,VN_TYPE_C_H);
+        RingBiasRow row{};
+        row.n=n;
+        std::vector<Real> xyz;
+        for (int i=0;i<n;++i) {
+            row.atoms[i]=i;
+            const double a=6.283185307179586*i/n;
+            xyz.insert(xyz.end(),{Real(cos(a)),Real(sin(a)),Real(0)});
+        }
+        m.cation_rings={row};
+        DockParam dp;
+        dp.bias_type=BT_RECEPTOR_PI_PI;
+        dp.bias_k=Real(.025);
+        dp.aromatic_sites={{"A:10:PHE",PI_AUTO}};
+        AromaticSite site;
+        site.count=1;
+        auto evaluate=[&](AromaticFrame r,PiGeometry mode=PI_AUTO) {
+            site.frames[0]=r;
+            site.geometry=mode;
+            dp.aromatic_resolved={site};
+            return HostTermSet(m,term_settings_of(dp)).energy(xyz.data());
+        };
+        const AromaticFrame peak{{1,0,Real(sqrt(3.95*3.95-1))},{0,0,-1}};
+        const AromaticFrame t{{0,0,5},{1,0,0}};
+        REQUIRE_THAT(evaluate(peak),WithinAbs(-3,2e-5));
+        REQUIRE_THAT(evaluate(peak,PI_T_SHAPED),WithinAbs(0,2e-5));
+        REQUIRE_THAT(evaluate(t),WithinAbs(-3,2e-5));
+        REQUIRE_THAT(evaluate(t,PI_PARALLEL),WithinAbs(0,2e-5));
+        REQUIRE_THAT(evaluate({{5,0,0},{1,0,0}}),WithinAbs(-3,2e-5));
+        REQUIRE(evaluate({{0,0,0},{1,0,0}})==0);
+        REQUIRE(evaluate({{4,0,0},{0,0,1}})>Real(-.001));
+        site.count=2;
+        site.frames[1]=t;
+        REQUIRE_THAT(evaluate(peak),WithinAbs(-3,2e-5));
+        dp.aromatic_sites.emplace_back("A:20:TRP",PI_AUTO);
+        dp.aromatic_resolved.push_back(site);
+        REQUIRE_THAT(HostTermSet(m,term_settings_of(dp)).energy(xyz.data()),WithinAbs(-6,2e-5));
+        dp.aromatic_max=true;
+        REQUIRE_THAT(HostTermSet(m,term_settings_of(dp)).energy(xyz.data()),WithinAbs(-3,2e-5));
+        dp.aromatic_sites.resize(1);
+        site.count=1;
+        xyz[2]=Real(.09);
+        double worst=0;
+        for (AromaticFrame r : {
+                AromaticFrame{{Real(.83),Real(.24),Real(3.56)},{Real(.28),0,Real(.96)}},
+                AromaticFrame{{Real(.7),Real(.4),Real(4.6)},{Real(.96),0,Real(.28)}},
+                AromaticFrame{{Real(4.5),Real(.4),Real(.7)},{Real(.96),0,Real(.28)}},
+                AromaticFrame{{Real(.4),Real(.3),Real(2.76)},{0,0,1}}}) {
+            for (auto mode : {PI_AUTO,PI_PARALLEL,PI_T_SHAPED}) {
+                const Real expected=evaluate(r,mode);
+                HostTermSet host(m,term_settings_of(dp));
+                host.energy(xyz.data());
+                const auto g=host.scratch_f;
+                for (size_t j=0;j<xyz.size();++j) {
+                    const Real old=xyz[j],h=Real(.002);
+                    xyz[j]=old+h; const Real plus=host.energy(xyz.data());
+                    xyz[j]=old-h; const Real minus=host.energy(xyz.data());
+                    xyz[j]=old;
+                    const double error=std::abs(double((plus-minus)/(2*h)-g[j]));
+                    REQUIRE(std::isfinite(error));
+                    worst=std::max(worst,error);
+                }
+                auto flipped=r;
+                for (auto& v:flipped.n) v=-v;
+                REQUIRE_THAT(evaluate(flipped,mode),WithinAbs(expected,2e-5));
+                auto& ids=m.cation_rings[0].atoms;
+                std::reverse(ids,ids+n);
+                REQUIRE_THAT(evaluate(r,mode),WithinAbs(expected,2e-5));
+            }
+        }
+        printf("[receptor_pi_pi] ring size %d max Cartesian FD error %.8g\n",n,worst);
+        CHECK(worst<.002);
+        std::fill(xyz.begin(),xyz.end(),0);
+        HostTermSet collapsed(m,term_settings_of(dp));
+        REQUIRE(collapsed.energy(xyz.data())==0);
+        for (Real f : collapsed.scratch_f) REQUIRE(f==0);
+    }
+}

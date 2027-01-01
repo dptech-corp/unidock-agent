@@ -513,18 +513,22 @@ TEST_CASE("Fixed receptor H-bond bias validates the donor and rebases global acc
     }
 }
 
+namespace {
+struct RingTestDms {
+    std::string file = "test_receptor_rings_" + std::to_string(getpid()) + ".dms";
+    ~RingTestDms() { std::remove(file.c_str()); }
+    void exec(const char* sql) {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open(file.c_str(), &db) == SQLITE_OK);
+        const int result = sqlite3_exec(db, sql, nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+        REQUIRE(result == SQLITE_OK);
+    }
+};
+} // namespace
+
 TEST_CASE("Receptor cation-pi centers and ligand cycles are validated before publishing", "[receptor_cation_pi][dms_bias]") {
-    struct TempDms {
-        std::string file = "test_receptor_cation_pi_" + std::to_string(getpid()) + ".dms";
-        ~TempDms() { std::remove(file.c_str()); }
-        void exec(const char* sql) {
-            sqlite3* db = nullptr;
-            REQUIRE(sqlite3_open(file.c_str(), &db) == SQLITE_OK);
-            const int result = sqlite3_exec(db, sql, nullptr, nullptr, nullptr);
-            sqlite3_close(db);
-            REQUIRE(result == SQLITE_OK);
-        }
-    } dms;
+    RingTestDms dms;
     // Use one file with disjoint ligand and protein indices. Ligand 0 has no
     // ring, ligand 1 has a five- and a six-membered ring sharing the 3–4 edge.
     dms.exec("CREATE TABLE particle(id INTEGER PRIMARY KEY,anum,chain,resid,resname,name,x,y,z,formal_charge);"
@@ -631,13 +635,131 @@ TEST_CASE("Receptor cation-pi centers and ligand cycles are validated before pub
                  "INSERT INTO particle VALUES(26,7,'X',12,'ARG','NE',1,2,3,0);"
                  "INSERT INTO ud2_atom_props VALUES(26,5)"}) {
             CAPTURE(bad);
-            TempDms malformed;
+            RingTestDms malformed;
             malformed.file = dms.file + ".invalid";
             REQUIRE(copy_file(dms.file, malformed.file));
             malformed.exec(bad);
             REQUIRE_THROWS(read_receptor_cation_pi_bias(malformed.file, malformed.file, dp, ligands));
             REQUIRE(dp.cation_resolved[0].xyz[0] == Real(2));
             REQUIRE(cycles.size() == 2);
+        }
+    }
+}
+
+TEST_CASE("Aromatic receptor frames and neutral histidine require intact typed rings",
+          "[receptor_pi_pi][dms_bias]") {
+    RingTestDms dms;
+    // Fused pentagon and hexagon share the CD2--CE2 edge. Separate translated
+    // copies exercise the two monocyclic templates and both histidine tautomers.
+    dms.exec(R"SQL(
+        CREATE TABLE particle(id INTEGER PRIMARY KEY,anum,chain,resid,resname,name,x,y,z,charge,formal_charge);
+        INSERT INTO particle VALUES
+            (10,6,'X',1,'TRP','CD2',-0.7,0,0,0,0),
+            (11,6,'X',1,'TRP','CE2',0.7,0,0,0,0),
+            (12,7,'X',1,'TRP','NE1',1.1326,-1.3315,0,0,0),
+            (13,6,'X',1,'TRP','CD1',0,-2.1544,0,0,0),
+            (14,6,'X',1,'TRP','CG',-1.1326,-1.3315,0,0,0),
+            (15,6,'X',1,'TRP','CZ2',1.4,1.2124,0,0,0),
+            (16,6,'X',1,'TRP','CH2',0.7,2.4249,0,0,0),
+            (17,6,'X',1,'TRP','CZ3',-0.7,2.4249,0,0,0),
+            (18,6,'X',1,'TRP','CE3',-1.4,1.2124,0,0,0),
+            (25,1,'X',2,'HIS','HE2',0,-3.15,5,0,0);
+        INSERT INTO particle SELECT id+10,CASE WHEN id IN (11,13) THEN 7 ELSE 6 END,chain,2,'HIS',
+            CASE id WHEN 10 THEN 'CG' WHEN 11 THEN 'ND1' WHEN 12 THEN 'CE1'
+                    WHEN 13 THEN 'NE2' ELSE 'CD2' END,x,y,z+5,0,0 FROM particle WHERE id BETWEEN 10 AND 14;
+        INSERT INTO particle SELECT id+20,6,chain,3,'PHE',
+            CASE id WHEN 10 THEN 'CG' WHEN 11 THEN 'CD1' WHEN 15 THEN 'CE1'
+                    WHEN 16 THEN 'CZ' WHEN 17 THEN 'CE2' ELSE 'CD2' END,x,y,z+10,0,0
+            FROM particle WHERE id IN (10,11,15,16,17,18);
+        INSERT INTO particle SELECT id+10,6,chain,4,'TYR',name,x,y,z+5,0,0 FROM particle WHERE resid=3;
+        CREATE TABLE ud2_atom_props(atom_id,vina_type);
+        INSERT INTO ud2_atom_props SELECT id,
+            CASE WHEN anum=1 THEN 0 WHEN id=21 THEN 6 WHEN anum=7 THEN 5 ELSE 2 END FROM particle;
+        CREATE TABLE bond(p0,p1);
+        INSERT INTO bond VALUES (10,11),(11,12),(12,13),(13,14),(14,10),(11,15),(15,16),(16,17),(17,18),(18,10),
+            (20,21),(21,22),(22,23),(23,24),(24,20),(23,25),(30,31),(31,35),(35,36),(36,37),(37,38),(38,30),
+            (40,41),(41,45),(45,46),(46,47),(47,48),(48,40),(0,1),(1,2),(2,3),(3,4),(4,5),(5,0);
+        CREATE TABLE ud2_cation_pi_atoms(ring_row,pos,atom_id,PRIMARY KEY(ring_row,pos));
+        INSERT INTO ud2_cation_pi_atoms VALUES (0,0,0),(0,1,1),(0,2,2),(0,3,3),(0,4,4),(0,5,5);
+        INSERT INTO particle(id,anum,formal_charge) SELECT atom_id,6,0 FROM ud2_cation_pi_atoms;
+    )SQL");
+    UDFlexMolList ligands(1);
+    ligands[0].natom = 6;
+    ligands[0].vina_types.assign(6,VN_TYPE_C_H);
+    ligands[0].aromatic.assign(6,1);
+    DockParam dp;
+    dp.aromatic_sites = {{"X:1:TRP",PI_AUTO},{"X:2:HIS",PI_PARALLEL},
+                         {"X:3:PHE",PI_T_SHAPED},{"X:4:TYR",PI_AUTO}};
+    auto load = [&]() { read_receptor_pi_pi_bias(dms.file,dms.file,dp,ligands); };
+    REQUIRE_NOTHROW(load());
+    const auto& sites = dp.aromatic_resolved;
+    REQUIRE(sites.size() == 4);
+    REQUIRE(sites[0].count == 2);
+    REQUIRE(sites[1].count == 1);
+    REQUIRE(sites[1].geometry == PI_PARALLEL);
+    REQUIRE(sites[2].geometry == PI_T_SHAPED);
+    REQUIRE(std::abs(sites[0].frames[0].c[1]+0.96348) < 1e-4);
+    REQUIRE(std::abs(sites[0].frames[1].c[1]-1.21243) < 1e-4);
+    for (size_t i=0; i<sites.size(); ++i) {
+        for (int j=0; j<sites[i].count; ++j) {
+            const auto& f = sites[i].frames[j];
+            REQUIRE(std::abs(f.c[0]) < 1e-6);
+            REQUIRE(std::abs(f.c[2]-Real(5*i)) < 1e-6);
+            REQUIRE(std::abs(f.n[2]) == Real(1));
+        }
+    }
+    REQUIRE(ligands[0].cation_rings.size() == 1);
+    REQUIRE(ligands[0].cation_rings[0].n == 6);
+
+    SECTION("the other neutral tautomer is allowed, including with no ligand rings") {
+        dms.exec("UPDATE ud2_atom_props SET vina_type=11-vina_type WHERE atom_id IN (21,23);"
+                 "UPDATE bond SET p0=21 WHERE p1=25; UPDATE particle SET name='HD1',x=1.29,y=0.81 WHERE id=25;"
+                 "DELETE FROM ud2_cation_pi_atoms");
+        REQUIRE_NOTHROW(load());
+        REQUIRE(ligands[0].cation_rings.empty());
+    }
+    SECTION("invalid and repeated sites are rejected") {
+        for (const char* bad : {"X:1", "X:1:TRP:", "X:1:TRP:CD2", "X:1:LYS", "X:2:HIP", "Z:1:TRP", "X:A:HIS"}) {
+            CAPTURE(bad);
+            dp.aromatic_sites = {{bad,PI_AUTO}};
+            REQUIRE_THROWS(load());
+        }
+        dp.aromatic_sites = {{"X:1:TRP",PI_PARALLEL},{"X:01:TRP",PI_T_SHAPED}};
+        REQUIRE_THROWS_AS(load(),std::invalid_argument);
+        dp.aromatic_sites.clear();
+        REQUIRE_THROWS(load());
+        dp.aromatic_sites.assign(MAX_AROMATIC_SITES+1,{"X:1:TRP",PI_AUTO});
+        REQUIRE_THROWS(load());
+    }
+    SECTION("bad frames, incompatible protonation and invalid graphs fail before publishing") {
+        for (const char* bad : {
+            "DELETE FROM particle WHERE id=16",
+            "UPDATE particle SET x=NULL WHERE id=36",
+            "UPDATE particle SET x=0,y=0 WHERE resid=3",
+            "UPDATE particle SET z=11.3 WHERE id=35",
+            "UPDATE particle SET anum=8 WHERE id=13",
+            "UPDATE particle SET formal_charge=1 WHERE id=21",
+            "UPDATE particle SET charge=1 WHERE id=23",
+            "UPDATE ud2_atom_props SET vina_type=5 WHERE atom_id=21",
+            "UPDATE ud2_atom_props SET vina_type=6 WHERE atom_id=12",
+            "DELETE FROM ud2_atom_props WHERE atom_id=16",
+            "INSERT INTO ud2_atom_props VALUES(16,2)",
+            "DELETE FROM bond WHERE p1=25",
+            "INSERT INTO bond VALUES(21,25)",
+            "DELETE FROM bond WHERE p0=10 AND p1=11",
+            "INSERT INTO bond VALUES(12,14)",
+            "INSERT INTO bond VALUES(15,11)",
+            "UPDATE bond SET p0=4294967306 WHERE p0=10 AND p1=11",
+            "DROP TABLE ud2_cation_pi_atoms",
+            "UPDATE ud2_cation_pi_atoms SET pos=7 WHERE pos=3"}) {
+            CAPTURE(bad);
+            RingTestDms malformed;
+            malformed.file = dms.file + ".invalid";
+            REQUIRE(copy_file(dms.file,malformed.file));
+            malformed.exec(bad);
+            REQUIRE_THROWS(read_receptor_pi_pi_bias(malformed.file,malformed.file,dp,ligands));
+            REQUIRE(sites.size() == 4);
+            REQUIRE(ligands[0].cation_rings.size() == 1);
         }
     }
 }

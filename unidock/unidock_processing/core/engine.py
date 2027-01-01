@@ -124,6 +124,8 @@ def _merge_field(block, name, key, value):
 def merge_engine_blocks(target: Dict[str, Dict[str, Any]], incoming: Dict[str, Dict[str, Any]]) -> None:
     """Merge plugin and engine fields by block. Never modify plugin-owned mappings."""
     for name, fields in incoming.items():
+        if name == 'bias' and not isinstance(fields, Mapping):
+            raise ValueError("bias requires a mapping")
         block = target.setdefault(name, {})
         for key, value in fields.items():
             if (name, key) == ('Advanced', 'cluster_atom_indices'):
@@ -176,7 +178,10 @@ def _resolve_blocks(cfg, extra_blocks):
     core_keys = {name: set(block) for name, block in blocks.items()}
     merge_engine_blocks(blocks, extra_blocks or {})
     bias = blocks.get('bias', {})
-    if _uses_cation_pi(blocks) or not _MULTI_SITE_KEYS.isdisjoint(bias):
+    terms = _combined_terms(blocks)
+    if terms is not None:
+        bias['terms'] = terms
+    elif _uses_cation_pi(blocks) or _uses_pi_pi(blocks) or not _MULTI_SITE_KEYS.isdisjoint(bias):
         # Convert read-only mapping rows into plain JSON/YAML flow mappings.
         # Only the pose selector consumes min_contacts. The caller's job stays intact.
         bias['sites'] = _receptor_sites(bias)
@@ -258,10 +263,16 @@ RECEPTOR_HBOND_KEY = 'receptor_hbond'
 RECEPTOR_HBOND_AUTO_KEY = 'receptor_hbond_auto'
 RECEPTOR_HBOND_MULTI_KEY = 'receptor_hbond_multi'
 RECEPTOR_CATION_PI_KEY = 'receptor_cation_pi'
+RECEPTOR_PI_PI_KEY = 'receptor_pi_pi'
+_PI_TYPES = (RECEPTOR_CATION_PI_KEY, RECEPTOR_PI_PI_KEY)
+RECEPTOR_COMBINED_KEY = 'receptor_combined'
 MAX_RECEPTOR_HBOND_SITES = 8
 MAX_RECEPTOR_CATION_PI_SITES = 8
+MAX_RECEPTOR_PI_PI_SITES = 8
 _MULTI_SITE_KEYS = frozenset({'sites', 'aggregation', 'min_contacts'})
-_CATION_PI_KEYS = BIAS_STAGE_KEYS | {'type', 'sites', 'aggregation', 'k', BIAS_REFINEMENT_K_KEY}
+_RECEPTOR_TERM_KEYS = frozenset({'type', 'sites', 'aggregation', 'k', BIAS_REFINEMENT_K_KEY})
+_PI_KEYS = BIAS_STAGE_KEYS | _RECEPTOR_TERM_KEYS
+_MAX_FLOAT32 = float.fromhex('0x1.fffffep+127')
 
 # The ud2 version that reads the aromatic-ring bias: the bias block's `ring:` sub-block and the ligand DMS tables
 # ud2_ring_bias / ud2_ring_bias_atoms (plan step 6). An older binary ignores both, warns about neither and docks
@@ -278,7 +289,8 @@ def ud2_version(ud2_bin: str, *, require_population: bool = False,
                 require_bias_stages: bool = False, require_refinement_bias_k: bool = False,
                 require_receptor_hbond: bool = False, require_receptor_hbond_auto: bool = False,
                 require_receptor_hbond_multi: bool = False,
-                require_receptor_cation_pi: bool = False) -> Tuple[int, ...]:
+                require_receptor_cation_pi: bool = False, require_receptor_pi_pi: bool = False,
+                require_receptor_combined: bool = False) -> Tuple[int, ...]:
     """The version `ud2 --version` prints ("UD2 C++ Engine Version: 0.4.5"), as a tuple of ints; RuntimeError when
     the binary cannot be run or prints no version."""
     try:
@@ -298,6 +310,9 @@ def ud2_version(ud2_bin: str, *, require_population: bool = False,
     if require_population and 'population_search' not in features:
         raise RuntimeError(f"{ud2_bin} does not advertise population_search. "
                            "Put a CUDA ud2 build with population search first on PATH.")
+    if require_receptor_combined and RECEPTOR_COMBINED_KEY not in features:
+        raise RuntimeError(f"{ud2_bin} does not advertise {RECEPTOR_COMBINED_KEY}. "
+                           "Use a ud2 build supporting additive receptor bias terms.")
     if require_receptor_hbond and RECEPTOR_HBOND_KEY not in features:
         raise RuntimeError(f"{ud2_bin} does not advertise {RECEPTOR_HBOND_KEY}. "
                            "Use a ud2 build with receptor H-bond bias support.")
@@ -310,6 +325,9 @@ def ud2_version(ud2_bin: str, *, require_population: bool = False,
     if require_receptor_cation_pi and RECEPTOR_CATION_PI_KEY not in features:
         raise RuntimeError(f"{ud2_bin} does not advertise {RECEPTOR_CATION_PI_KEY}. "
                            "Use a ud2 build supporting receptor cation-pi bias.")
+    if require_receptor_pi_pi and RECEPTOR_PI_PI_KEY not in features:
+        raise RuntimeError(f"{ud2_bin} does not advertise {RECEPTOR_PI_PI_KEY}. "
+                           "Use a ud2 build supporting receptor pi-pi bias.")
     if require_bias_stages and 'bias_stages' not in features:
         raise RuntimeError(f"{ud2_bin} does not advertise bias_stages. "
                            "Use an engine with configurable bias stages to avoid silently applying legacy bias.")
@@ -350,18 +368,19 @@ def _require_ff_version(cfg: EngineConfig, extra_blocks, version: Tuple[int, ...
 def _receptor_sites(bias: Mapping) -> List[Dict[str, str]]:
     """Validate the low-level site list before rendering or checking a binary."""
     kind = bias.get('type')
-    cation_pi = kind == RECEPTOR_CATION_PI_KEY
-    if kind not in (RECEPTOR_HBOND_KEY, RECEPTOR_CATION_PI_KEY) or any(
-            field in bias for field in ('donor', 'acceptor', 'cation')):
-        raise ValueError("bias.sites requires type receptor_hbond or receptor_cation_pi without single-site keys")
-    if cation_pi:
+    if kind not in (RECEPTOR_HBOND_KEY, *_PI_TYPES) or any(
+            field in bias for field in ('donor', 'acceptor', 'cation', 'aromatic', 'geometry')):
+        raise ValueError("bias.sites requires a receptor bias type without single-site keys")
+    if kind in _PI_TYPES:
         for key, value in bias.items():
-            if key not in _CATION_PI_KEYS:
-                raise ValueError(f"Unsupported bias.{key} for receptor_cation_pi")
+            if key not in _PI_KEYS:
+                raise ValueError(f"Unsupported bias.{key} for {kind}")
             if key in BIAS_STAGE_KEYS and not isinstance(value, bool):
                 raise ValueError(f"bias.{key} requires a boolean")
     sites = bias.get('sites')
-    maximum = MAX_RECEPTOR_CATION_PI_SITES if cation_pi else MAX_RECEPTOR_HBOND_SITES
+    maximum = {RECEPTOR_HBOND_KEY: MAX_RECEPTOR_HBOND_SITES,
+               RECEPTOR_CATION_PI_KEY: MAX_RECEPTOR_CATION_PI_SITES,
+               RECEPTOR_PI_PI_KEY: MAX_RECEPTOR_PI_PI_SITES}[kind]
     if not isinstance(sites, (list, tuple)) or not 1 <= len(sites) <= maximum:
         raise ValueError(f"bias.sites requires 1 to {maximum} receptor sites")
     if bias.get('aggregation', 'sum') not in ('sum', 'max'):
@@ -370,22 +389,28 @@ def _receptor_sites(bias: Mapping) -> List[Dict[str, str]]:
         raise ValueError("bias.sites cannot be combined with a ring or template")
     rewards = 1 if bias.get('aggregation') == 'max' else len(sites)
     # A single term is capped at 120*k. Summation must still fit in float32.
-    limit = float.fromhex('0x1.fffffep+127') / (120 * rewards)
+    limit = _MAX_FLOAT32 / (120 * rewards)
     for key in ('k', BIAS_REFINEMENT_K_KEY):
         if key in bias and _bias_weight(bias[key], key) > limit:
             raise ValueError(f"bias.{key} exceeds the {kind} reward range")
-    if cation_pi:
+    if kind in _PI_TYPES:
+        pi_pi = kind == RECEPTOR_PI_PI_KEY
+        field = 'aromatic' if pi_pi else 'cation'
+        allowed = {field, 'geometry'} if pi_pi else {field}
+        names = 'PHE|TYR|TRP|HIS' if pi_pi else 'ARG|LYS'
         residues = set()
         for i, site in enumerate(sites):
-            if not isinstance(site, Mapping) or set(site) != {'cation'}:
-                raise ValueError(f"bias.sites[{i}] requires exactly one cation")
-            spec = site['cation']
-            match = isinstance(spec, str) and re.fullmatch(r'([^:\s\x00]+):(-?[0-9]+):(ARG|LYS)', spec)
+            if not isinstance(site, Mapping) or field not in site or not allowed.issuperset(site):
+                raise ValueError(f"bias.sites[{i}] requires one {field} selector")
+            if pi_pi and site.get('geometry', 'auto') not in ('auto', 'parallel', 't_shaped'):
+                raise ValueError(f"bias.sites[{i}].geometry must be auto, parallel or t_shaped")
+            spec = site[field]
+            match = isinstance(spec, str) and re.fullmatch(rf'([^:\s\x00]+):(-?[0-9]+):({names})', spec)
             if not match or not -(2**31) <= int(match[2]) < 2**31:
-                raise ValueError(f"bias.sites[{i}].cation requires CHAIN:RESID:ARG or CHAIN:RESID:LYS")
+                raise ValueError(f"bias.sites[{i}].{field} requires CHAIN:RESID:RESNAME ({names})")
             residue = (match[1], int(match[2]), match[3])
             if residue in residues:
-                raise ValueError("bias.sites requires distinct receptor cations")
+                raise ValueError("bias.sites requires distinct receptor residues")
             residues.add(residue)
         return [dict(site) for site in sites]
     minimum = bias.get('min_contacts', len(sites))
@@ -411,6 +436,59 @@ def _receptor_sites(bias: Mapping) -> List[Dict[str, str]]:
     return [dict(site) for site in sites]
 
 
+def _combined_terms(blocks: Mapping) -> Optional[List[Dict[str, Any]]]:
+    """Validate additive guidance without mutating the caller's mappings or filling in omitted weights."""
+    bias = blocks.get('bias', {})
+    advanced = blocks.get('Advanced', {})
+    if not isinstance(bias, Mapping):
+        raise ValueError("bias requires a mapping")
+    if bias.get('type') == RECEPTOR_COMBINED_KEY or advanced.get('bias') == RECEPTOR_COMBINED_KEY:
+        raise ValueError("Use bias.terms for combined guidance")
+    if 'terms' not in bias:
+        if _uses_pi_pi(blocks) and ('bias' in advanced or 'bias_k' in advanced):
+            raise ValueError("Use bias.type and bias.k for receptor_pi_pi, not Advanced.bias or Advanced.bias_k")
+        return None
+    if 'bias' in advanced or 'bias_k' in advanced:
+        raise ValueError("bias.terms cannot be combined with Advanced.bias or Advanced.bias_k")
+    for key, value in bias.items():
+        if key == 'terms':
+            continue
+        if key not in BIAS_STAGE_KEYS:
+            raise ValueError(f"bias.terms cannot be combined with bias.{key}")
+        if not isinstance(value, bool):
+            raise ValueError(f"bias.{key} requires a boolean")
+    terms = bias['terms']
+    expected = {RECEPTOR_HBOND_KEY, *_PI_TYPES}
+    if not isinstance(terms, (list, tuple)) or len(terms) != 2:
+        raise ValueError("bias.terms requires receptor_hbond plus receptor_cation_pi or receptor_pi_pi")
+    result = []
+    base_bound = refinement_bound = 0.0
+    for i, term in enumerate(terms):
+        if not isinstance(term, Mapping) or not _RECEPTOR_TERM_KEYS.issuperset(term):
+            raise ValueError(f"Invalid bias.terms[{i}] mapping. Stage controls belong on bias.")
+        kind = term.get('type')
+        if not isinstance(kind, str) or kind not in expected:
+            raise ValueError(f"Unknown or repeated bias.terms[{i}].type")
+        expected.remove(kind)
+        if 'k' not in term:
+            raise ValueError(f"bias.terms[{i}] requires k")
+        item = dict(term)
+        item['sites'] = _receptor_sites(term)
+        for field in ('k', BIAS_REFINEMENT_K_KEY):
+            if field in item:
+                item[field] = _bias_weight(item[field], f"terms[{i}].{field}")
+        # Bound the sum in both stages, including inherited refinement weights.
+        scale = 120 * (1 if item.get('aggregation') == 'max' else len(item['sites']))
+        base_bound += scale * item['k']
+        refinement_bound += scale * item.get(BIAS_REFINEMENT_K_KEY, item['k'])
+        result.append(item)
+    if RECEPTOR_HBOND_KEY in expected:
+        raise ValueError("bias.terms requires one receptor_hbond term")
+    if max(base_bound, refinement_bound) > _MAX_FLOAT32:
+        raise ValueError("bias.terms exceeds the combined reward range")
+    return result
+
+
 def _uses_cation_pi(extra_blocks) -> bool:
     blocks = extra_blocks or {}
     bias = blocks.get('bias', {})
@@ -418,10 +496,17 @@ def _uses_cation_pi(extra_blocks) -> bool:
             or blocks.get('Advanced', {}).get('bias') == RECEPTOR_CATION_PI_KEY)
 
 
+def _uses_pi_pi(extra_blocks) -> bool:
+    blocks = extra_blocks or {}
+    bias = blocks.get('bias', {})
+    return (isinstance(bias, Mapping) and (bias.get('type') == RECEPTOR_PI_PI_KEY or 'aromatic' in bias)
+            or blocks.get('Advanced', {}).get('bias') == RECEPTOR_PI_PI_KEY)
+
+
 def _uses_receptor_hbond(extra_blocks) -> bool:
     blocks = extra_blocks or {}
     bias = blocks.get('bias', {})
-    if isinstance(bias, Mapping) and bias.get('type') == RECEPTOR_CATION_PI_KEY:
+    if isinstance(bias, Mapping) and bias.get('type') in _PI_TYPES:
         return False
     # A site selector on its own must never silently fall back to ordinary atom alignment.
     return (isinstance(bias, Mapping) and ('donor' in bias or 'acceptor' in bias or not _MULTI_SITE_KEYS.isdisjoint(bias)
@@ -448,24 +533,31 @@ def require_engine_blocks(
         ring_items.append("the `ring:` sub-block of `bias:`")
     if dms_has_ring_bias(ligand_dms):
         ring_items.append(f"the ring-bias tables {' / '.join(RING_BIAS_TABLES)} of {ligand_dms}")
+    terms = _combined_terms(extra_blocks or {})
     cation_pi = _uses_cation_pi(extra_blocks)
+    pi_pi = _uses_pi_pi(extra_blocks)
     receptor_hbond = _uses_receptor_hbond(extra_blocks)
-    if not needed and not ring_items and not receptor_hbond and not cation_pi:
+    if not needed and not ring_items and not receptor_hbond and not cation_pi and not pi_pi:
         return
     staged = isinstance(bias, Mapping) and not BIAS_STAGE_KEYS.isdisjoint(bias)
     has_weight = isinstance(bias, Mapping) and BIAS_REFINEMENT_K_KEY in bias
-    if has_weight:
+    if terms is not None:
+        has_weight = any(BIAS_REFINEMENT_K_KEY in term for term in terms)
+    elif has_weight:
         # Standalone plugin callers can check compatibility before rendering YAML.
         _bias_weight(bias[BIAS_REFINEMENT_K_KEY], BIAS_REFINEMENT_K_KEY)
     auto_site = isinstance(bias, Mapping) and (
         'acceptor' in bias or ('donor' in bias and str(bias['donor']).count(':') != 4))
     multi_site = isinstance(bias, Mapping) and not _MULTI_SITE_KEYS.isdisjoint(bias)
-    if multi_site or cation_pi:
+    if multi_site or cation_pi or pi_pi:
         _receptor_sites(bias or {})
+    # Earlier combined builds only support H-bond plus cation-pi guidance.
+    pi_pi = pi_pi or any(t['type'] == RECEPTOR_PI_PI_KEY for t in terms or ())
     version = ud2_version(ud2_bin, require_bias_stages=staged, require_refinement_bias_k=has_weight,
                           require_receptor_hbond=receptor_hbond, require_receptor_hbond_auto=auto_site,
                           require_receptor_hbond_multi=multi_site and receptor_hbond,
-                          require_receptor_cation_pi=cation_pi)
+                          require_receptor_cation_pi=cation_pi, require_receptor_pi_pi=pi_pi,
+                          require_receptor_combined=terms is not None)
     if receptor_hbond and not multi_site and (not isinstance(bias, Mapping) or ('donor' in bias) == ('acceptor' in bias)):
         raise ValueError("receptor_hbond requires exactly one of bias.donor, bias.acceptor or bias.sites")
     too_old = sorted(name for name, minimum in needed.items() if version < minimum)
@@ -529,6 +621,12 @@ def run_engine_pybind11(cfg: EngineConfig, extra_blocks: Optional[Dict[str, Dict
     A ligand DMS with the ring-bias tables is refused against a pipeline module older than RING_BIAS_MIN_VERSION or
     without a version (pipeline_version; such a module ignores the tables and docks without the ring term, no
     warning); a DMS without them runs on any module."""
+    if _combined_terms(extra_blocks or {}) is not None:
+        raise RuntimeError("The pybind11 pipeline does not support receptor_combined. "
+                           "Use a ud2 binary with additive receptor bias support.")
+    if _uses_pi_pi(extra_blocks):
+        raise RuntimeError("The pybind11 pipeline does not support receptor_pi_pi. "
+                           f"Put a ud2 binary advertising {RECEPTOR_PI_PI_KEY} on PATH.")
     if _uses_cation_pi(extra_blocks):
         raise RuntimeError("The pybind11 pipeline does not support receptor_cation_pi. "
                            f"Put a ud2 binary advertising {RECEPTOR_CATION_PI_KEY} on PATH.")

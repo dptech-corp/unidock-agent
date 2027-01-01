@@ -210,11 +210,16 @@ Hardware:
 Outputs:
   dir: ./output
 
-bias:                             # optional top-level block
-  type: no                        # no | pos | align
+bias:                             # optional template example
+  type: "no"                      # "no" disables bias, pos or align selects a template potential
   k: 0.3
-  # ring: {k: 30, s: 3, d0: 1}    # aromatic-ring bias parameters
+  # ring: {k: 30, s: 3, d0: 1}    # template rings under align
 ```
+
+For [receptor guidance](population_search.md#combined-receptor-guidance),
+replace the entire example block. Select `receptor_hbond`,
+`receptor_cation_pi` or `receptor_pi_pi` with `bias.type` for one term.
+Use `bias.terms` for an H-bond term paired with one receptor ring term.
 
 **Key differences between the two YAMLs:**
 
@@ -375,7 +380,7 @@ and read by the C++ engine:
 | `ud2_torsion_penalties` | `(atom_i/j/k/l, kind, tolerance, weight_share, class_name)` — torsional-strain quadruples |
 | `ud2_bias`, `ud2_ring_bias`, `ud2_ring_bias_atoms` | template position and ring annotations |
 | `ud2_hbond_acceptor`, `ud2_hbond_donor` | ligand heavy atoms for receptor hydrogen bonds |
-| `ud2_cation_pi_atoms` | ligand ring atoms for receptor cation–π guidance |
+| `ud2_cation_pi_atoms` | cyclic ligand ring atoms for receptor cation–π and π–π guidance |
 
 In a merged DMS the per-ligand tables carry a `molecule_id` column
 (`ud2_atom_aromatic`, `ud2_torsion_penalties` and the bias tables are keyed by
@@ -776,6 +781,8 @@ when atoms clash heavily.
 | **Alignment bias** | `bias: {type: align}` | Similarity-matrix-weighted alignment potential |
 | **Receptor hydrogen bonds** | `bias.type: receptor_hbond` | Best directional donor–hydrogen–acceptor match per site |
 | **Receptor cation–π** | `bias.type: receptor_cation_pi` | Best ring geometry per receptor cation |
+| **Receptor π–π** | `bias.type: receptor_pi_pi` | Best permitted parallel or T-shaped contact per aromatic residue |
+| **Combined receptor guidance** | `bias.terms` | Sum of H-bond and one ring term, each with its own strengths and site aggregation |
 | **FF scoring** | When DMS with FF loaded | LJ 12-6 + Coulomb + GAFF2 torsions, plus harmonic bonds and angles when the DMS has them |
 
 ### 7.4 Spatial Grid for Receptor
@@ -977,6 +984,7 @@ Each SDF record contains these properties (as `> <tag>` lines):
 | `ud2_polar_env_raw`, `ud2_arom_contact_raw`, `ud2_torsion_strain_raw`, `ud2_elec_neutral`, `ud2_elec_charged`, `ud2_polar_env_burial`, `ud2_polar_env_hbond_sat` | Raw (unweighted) accumulators of the extra terms |
 | `ud2_n_class`, `ud2_n_heavy`, `ud2_heavy_type`, `ud2_heavy_class`, `ud2_heavy_apolar`, `ud2_heavy_polar`, `ud2_heavy_hbond` | Atom counts and per-heavy-atom diagnostics |
 | `ud2_ring_bias_raw`, `ud2_bias_energy` | Ring-bias energy (ligands with ring-bias rows) and bias energy (biased runs) |
+| `ud2_hbond_bias_energy` and either `ud2_cation_pi_bias_energy` or `ud2_pi_pi_bias_energy` | Combined guidance contributions to `ud2_bias_energy` at the base weights |
 | `vina_pose_inter`, `vina_pose_intra`, `vina_pose_penalty` | Components of the pose pass (if `decomp=true`) |
 | `atom_elec`, `atom_arom_contact`, `atom_polar_env` | Per-atom extra terms (if `decomp=true` and the pose weight is non-zero) |
 | `residue_labels`, `residue_inter_energy`, `residue_gauss1`, `residue_gauss2`, `residue_repulsion`, `residue_hydrophobic`, `residue_hbond` (and `residue_elec`, `residue_arom_contact`, `residue_polar_env`) | Per-residue decomposition (if `decomp=true`) |
@@ -1017,9 +1025,12 @@ The native `bias` block selects the potential for prepared ligand DMS annotation
 | `align` | Atom positions and optional ring geometry relative to a template |
 | `receptor_hbond` | Receptor donors or acceptors and compatible ligand atoms |
 | `receptor_cation_pi` | Receptor cations and ligand aromatic rings |
+| `receptor_pi_pi` | Receptor aromatic rings and ligand aromatic rings |
 
 For population search, template alignment supports atom rows only and
-`pos` is unavailable. Both receptor modes support multiple sites.
+`pos` is unavailable. Each receptor term supports up to eight sites.
+Use [`bias.terms`](population_search.md#combined-receptor-guidance) in place
+of `bias.type` to combine H-bond guidance with one of the two ring terms.
 See [the stage settings](population_search.md#engine-input-and-stages)
 to guide sampling while keeping Vina pose ordering.
 

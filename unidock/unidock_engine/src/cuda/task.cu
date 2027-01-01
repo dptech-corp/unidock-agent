@@ -104,6 +104,10 @@ void DockTask::cp_to_cpu(){
 
 void DockTask::alloc_device(){
 #ifdef UD2_GPU_BIAS_OFF
+    if (dock_param.bias_type == BT_RECEPTOR_COMBINED)
+        throw std::invalid_argument("Combined guidance requires a CUDA build with bias enabled");
+    if (dock_param.bias_type == BT_RECEPTOR_PI_PI)
+        throw std::invalid_argument("receptor_pi_pi requires a CUDA build with bias enabled");
     if (dock_param.bias_type == BT_RECEPTOR_CATION_PI)
         throw std::invalid_argument("receptor_cation_pi requires a CUDA build with bias enabled");
     if (dock_param.bias_type == BT_RECEPTOR_HBOND)

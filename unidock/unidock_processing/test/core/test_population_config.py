@@ -88,7 +88,8 @@ def test_population_requires_support(tmp_path, monkeypatch):
                                       {'acceptor':'X:12:ARG:O'},
                                       {'sites': [{'donor': 'Y:17:ASN:ND2'}, {'acceptor': 'Y:17:ASN:OD1'}],
                                        'aggregation': 'max', 'min_contacts': 2},
-                                      {'sites': [{'cation': 'X:12:ARG'}, {'cation': 'B:24:LYS'}]}])
+                                      {'sites': [{'cation': 'X:12:ARG'}, {'cation': 'B:24:LYS'}]},
+                                      {'sites': [{'aromatic': 'A:11:PHE', 'geometry': 'auto'}]}])
 def test_template_free_receptor_bias_from_yaml(tmp_path, monkeypatch, mode, selector):
     """The high-level YAML and CLI honor a receptor site plugin without a template or aligner."""
     from pydantic import BaseModel
@@ -119,7 +120,12 @@ def test_template_free_receptor_bias_from_yaml(tmp_path, monkeypatch, mode, sele
                              'k': 0.05, 'search': True, 'rescore': True, 'refinement': True,
                              'refinement_bias_k': 0.015, 'ranking': False}}
 
-    kind = 'receptor_cation_pi' if 'sites' in selector and 'cation' in selector['sites'][0] else 'receptor_hbond'
+    first = selector.get('sites', [selector])[0]
+    kind = 'receptor_hbond'
+    if 'cation' in first:
+        kind = 'receptor_cation_pi'
+    elif 'aromatic' in first:
+        kind = 'receptor_pi_pi'
     mapping = yaml_mod.build_config_mapping([DonorPlugin])
     config = yaml_mod.build_unidock_model(mapping, {}, [DonorPlugin])
     monkeypatch.setattr(yaml_mod, 'UnidockConfig', config)
@@ -133,7 +139,7 @@ def test_template_free_receptor_bias_from_yaml(tmp_path, monkeypatch, mode, sele
     parser = argparse.ArgumentParser()
     CLICommand.add_arguments(parser)
     calls = _mock_ud2(monkeypatch, features='receptor_hbond receptor_hbond_auto receptor_hbond_multi receptor_cation_pi '
-                                             'population_search bias_stages refinement_bias_k')
+                                             'receptor_pi_pi population_search bias_stages refinement_bias_k')
     monkeypatch.setattr(UnidockProtocolRunner, 'run_unidock_protocol', UnidockProtocolRunner._run_engine)
     CLICommand.run(parser.parse_args(['-cf', str(path), '-r', 'rec.dms', '-l', 'lig.sdf']))
     job, = calls
@@ -155,3 +161,94 @@ def test_template_free_receptor_bias_from_yaml(tmp_path, monkeypatch, mode, sele
 def test_invalid_population(tmp_path, options):
     with pytest.raises(ValueError, match="population_"):
         _runner(tmp_path, **options)
+
+
+@pytest.mark.parametrize("text", [
+    "bias: {}\nbias: {}",
+    "bias: {search: true, search: false}",
+    "bias: {terms: [{type: a, type: b}]}",
+    "bias: {terms: [{sites: [{donor: a, donor: b}]}]}",
+    "bias: {sites: [{aromatic: A:11:PHE, geometry: auto, geometry: parallel}]}",
+    "defaults: &defaults {ranking: true}\nbias: {<<: *defaults, ranking: false}",
+    "Advanced: {bias_k: 1, bias_k: 2}",
+])
+def test_duplicate_bias_yaml_rejected_before_provider_dispatch(tmp_path, text):
+    from unidock_processing.io.yaml import read_unidock_params_from_yaml
+
+    path = tmp_path / "job.yaml"
+    path.write_text(text)
+    with pytest.raises(ValueError, match="Duplicate bias key"):
+        read_unidock_params_from_yaml(path)
+
+
+@pytest.mark.parametrize('aromatic', [False, True])
+def test_combined_provider_to_population(tmp_path, monkeypatch, aromatic):
+    """Exercise the launcher and rendered native guidance with synthetic site labels."""
+    from pydantic import BaseModel
+    from unidock_processing.io import yaml as yaml_mod
+    from unidock_processing.plugins.base import Plugin
+
+    class Guidance(BaseModel):
+        terms: list
+        ranking: bool
+
+    class Provider(Plugin):
+        name = 'bias'
+        config_model = Guidance
+        flatten_config = False
+
+        @classmethod
+        def from_config(cls, block):
+            provider = cls()
+            provider.block = block
+            return provider
+
+        def yaml_block(self):
+            return {'bias': self.block.model_dump()}
+
+    def install():
+        mapping = yaml_mod.build_config_mapping([Provider])
+        config = yaml_mod.build_unidock_model(mapping, {}, [Provider])
+        monkeypatch.setattr(yaml_mod, 'UnidockConfig', config)
+
+    install()
+    with pytest.raises(RuntimeError, match='does not support receptor_pi_pi'):
+        yaml_mod.UnidockConfig.from_dict({'bias': {'bias_type': 'receptor_pi_pi',
+                                                   'sites': [{'aromatic': 'A:11:PHE'}]}})
+    bias = {'terms': [
+        {'type': 'receptor_hbond', 'k': 0.04, 'sites': [{'acceptor': 'A:14:ASN:OD1'}]},
+        {'type': 'receptor_cation_pi', 'k': 0.02, 'sites': [{'cation': 'A:10:LYS'}],
+         'refinement_bias_k': 0.0},
+    ], 'ranking': False}
+    if aromatic:
+        bias['terms'][1].update(type='receptor_pi_pi', sites=[{'aromatic': 'A:11:PHE', 'geometry': 't_shaped'}])
+    path = tmp_path / 'job.yaml'
+    path.write_text(yaml.safe_dump({
+        'Settings': {'search_mode': 'free', 'population_search': 'diverse'},
+        'Advanced': {'exhaustiveness': 512, 'mc_steps': 2, 'opt_steps': 40},
+        'Preprocessing': {'temp_dir_name': str(tmp_path)},
+        'bias': bias,
+    }))
+    parser = argparse.ArgumentParser()
+    CLICommand.add_arguments(parser)
+    features = 'population_search receptor_combined bias_stages refinement_bias_k'
+    if aromatic:
+        features += ' receptor_pi_pi'
+    calls = _mock_ud2(monkeypatch, features)
+    monkeypatch.setattr(UnidockProtocolRunner, 'run_unidock_protocol', UnidockProtocolRunner._run_engine)
+    CLICommand.run(parser.parse_args(['-cf', str(path), '-r', 'rec.dms', '-l', 'lig.sdf']))
+    job, = calls
+    assert job['Settings']['population_search'] == 'diverse'
+    assert job['bias'] == bias
+    for extra in ({'template_sdf': 'ref.sdf'}, {'bias_type': 'align'}, {'bias_k': 0}, {'k': 0}):
+        with pytest.raises(ValueError, match='mixed with single bias'):
+            yaml_mod.UnidockConfig.from_dict({'bias': {**bias, **extra}})
+    with pytest.raises(ValueError, match='Advanced.bias'):
+        yaml_mod.UnidockConfig.from_dict({'bias': bias, 'Advanced': {'bias_k': 0}})
+    monkeypatch.setattr(Provider, 'from_config', staticmethod(lambda block: None))
+    with pytest.raises(RuntimeError, match='declined bias.terms'):
+        yaml_mod.read_unidock_params_from_yaml(path).to_protocol_kwargs()
+    monkeypatch.setattr(Provider, 'config_model', BaseModel)
+    install()
+    with pytest.raises(RuntimeError, match='does not support bias.terms'):
+        yaml_mod.read_unidock_params_from_yaml(path)

@@ -165,7 +165,8 @@ void DockTask::select_search_candidates(){
     auto active = base;
     auto apply_bias = [&](const TermSettings& settings) {
         if (dock_param.bias_type == BT_NO ||
-            (active.bias_type == settings.bias_type && active.bias_k == settings.bias_k)) return;
+            (active.bias_type == settings.bias_type && active.bias_k == settings.bias_k &&
+             active.pi_k == settings.pi_k)) return;
 #if USE_CUDA
         upload_term_settings(settings);
 #else
@@ -527,13 +528,17 @@ void DockTask::run_score(){
         const bool biased = dock_param.bias_type != BT_NO;
         std::unique_ptr<HostTermSet> host_terms;
         if (biased) host_terms = std::make_unique<HostTermSet>(mol, term_settings_of(dock_param));
+        std::map<int, std::array<Real, 2>> bias_parts;
         std::map<int, Real> pose_bias;  // pose -> its bias energy (biased runs)
         std::map<int, std::array<Real, 3>> pose_pass_parts;  // pose -> center[0..2] of this pass (--decomp)
         for (auto& j: filtered_pose_inds_list[i]){
             score(scores + j, flex_pose_list_real_res + list_i_real[j * 2], udfix_mol, mol, dock_param.box, type_props,
                   dock_param.angular_hbond, &h_topo, rh_topo);
             scores[j].rot_vec[2] = scores[j].center[0] + scores[j].center[1] + scores[j].center[2];
-            if (biased) pose_bias[j] = host_terms->energy(flex_pose_list_real_res + list_i_real[j * 2]);
+            if (biased) {
+                Real* parts = dock_param.bias_type == BT_RECEPTOR_COMBINED ? bias_parts[j].data() : nullptr;
+                pose_bias[j] = host_terms->energy(flex_pose_list_real_res + list_i_real[j * 2], parts);
+            }
             if (dock_param.decomp)
                 pose_pass_parts[j] = {scores[j].center[0], scores[j].center[1], scores[j].center[2]};
         }
@@ -574,6 +579,12 @@ void DockTask::run_score(){
                 // the pose pass's bias energy of this pose (same coordinates), reported as ud2_bias_energy
                 dg.bias_energy = pose_bias.at(j);
                 dg.has_bias_energy = true;
+                if (dock_param.bias_type == BT_RECEPTOR_COMBINED) {
+                    dg.has_bias_parts = true;
+                    dg.hbond_bias_energy = bias_parts.at(j)[0];
+                    dg.aromatic_partner = !dock_param.aromatic_sites.empty();
+                    dg.pi_bias_energy = bias_parts.at(j)[1];
+                }
             }
             scores[j].rot_vec[1] = scores[j].center[0] + scores[j].center[1] +
                 scores[j].center[2]; // Total

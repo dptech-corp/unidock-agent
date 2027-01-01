@@ -16,6 +16,33 @@ from unidock_processing.plugins.registry import discover_plugins
 
 logger = logging.getLogger(__name__)
 
+
+class _DockingLoader(yaml.SafeLoader):
+    """Check bias keys before PyYAML converts mappings into last-value-wins dictionaries."""
+    def construct_document(self, node):
+        self._check_keys(node, set())
+        return super().construct_document(node)
+
+    def _check_keys(self, node, visited, in_bias=False):
+        if (node, in_bias) in visited:
+            return
+        visited.add((node, in_bias))
+        if isinstance(node, yaml.MappingNode):
+            self.flatten_mapping(node)
+            seen = set()
+            for key, child in node.value:
+                if not isinstance(key, yaml.ScalarNode):
+                    continue
+                name = key.value
+                if name in seen and (in_bias or name in ('bias', 'bias_k')):
+                    raise ValueError(f"Duplicate bias key {name!r} at line {key.start_mark.line + 1}")
+                seen.add(name)
+                self._check_keys(child, visited, in_bias or name == 'bias')
+        elif isinstance(node, yaml.SequenceNode):
+            for child in node.value:
+                self._check_keys(child, visited, in_bias)
+
+
 class RequiredConfig(BaseModel):
     receptor: Optional[str] = None
     ligand: Optional[str] = None
@@ -193,7 +220,30 @@ def build_unidock_model(mapping: ConfigMapping, missing: Dict[str, str], plugin_
                 if key in data or any(name != block and isinstance(obj, dict) and key in obj
                                       for name, obj in data.items()):
                     raise ValueError(f"Place {key} under {block}")
+            bias = data.get('bias')
+            if bias is not None and not isinstance(bias, dict):
+                raise ValueError("bias requires a mapping")
             check_blocks_without_plugin(data, missing)
+            if isinstance(bias, dict) and bias.get('bias_type') == 'receptor_pi_pi':
+                model = getattr(plugin_of_block.get('bias'), 'config_model', None)
+                if model is None or not {'bias_type', 'sites'}.issubset(model.model_fields):
+                    raise RuntimeError("The installed bias provider does not support receptor_pi_pi")
+                if any(k in data.get('Advanced', {}) for k in ('bias', 'bias_k')):
+                    raise ValueError("receptor_pi_pi cannot be combined with Advanced.bias or Advanced.bias_k")
+            if isinstance(bias, dict) and bias.get('terms') is not None:
+                # A model from an older provider may silently drop unknown fields.
+                model = getattr(plugin_of_block.get('bias'), 'config_model', None)
+                if model is None or 'terms' not in model.model_fields:
+                    raise RuntimeError("The installed bias provider does not support bias.terms")
+                if not isinstance(bias['terms'], list) or len(bias['terms']) != 2:
+                    raise ValueError("bias.terms requires two receptor terms")
+                single = ('type', 'k', 'bias_k', 'refinement_bias_k', 'sites', 'aggregation', 'donor',
+                          'acceptor', 'cation', 'aromatic', 'geometry', 'template_sdf', 'ring')
+                if (any(bias.get(k) is not None for k in single)
+                        or bias.get('bias_type') not in (None, 'receptor_combined')):
+                    raise ValueError("bias.terms cannot be mixed with single bias fields")
+                if any(k in data.get('Advanced', {}) for k in ('bias', 'bias_k')):
+                    raise ValueError("bias.terms cannot be combined with Advanced.bias or Advanced.bias_k")
             processed_data = {}
             for dict_key, attr_name, model_cls, _ in mapping:
                 if dict_key in data:
@@ -216,7 +266,10 @@ def build_unidock_model(mapping: ConfigMapping, missing: Dict[str, str], plugin_
                     continue
                 # Never silently drop an explicit receptor-site request.
                 bias_type = getattr(config, 'bias_type', None)
-                if attr_name == 'bias' and bias_type in ('receptor_hbond', 'receptor_cation_pi'):
+                if attr_name == 'bias' and getattr(config, 'terms', None):
+                    raise RuntimeError("The installed bias provider declined bias.terms")
+                if attr_name == 'bias' and bias_type in (
+                        'receptor_hbond', 'receptor_cation_pi', 'receptor_pi_pi', 'receptor_combined'):
                     raise RuntimeError(f"The installed bias plugin declined {bias_type}. "
                                        "Use a bias provider that supports the requested receptor sites.")
                 for field_name in field_names:
@@ -252,7 +305,7 @@ def read_unidock_params_from_yaml(yaml_file: str) -> UnidockConfig:
         UnidockConfig object
     """
     with open(yaml_file, 'r') as f:
-        params = yaml.safe_load(f)
+        params = yaml.load(f, Loader=_DockingLoader)
 
     try:
         return UnidockConfig.from_dict(params)

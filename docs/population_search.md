@@ -47,9 +47,10 @@ through analytic rescoring, clustering, refinement, filtering and final
 scoring. The engine log reports solve and evaluation counts, selected
 parents, exhausted budgets and nonfinite solutions.
 
-Population mode accepts no bias, atom-only `align`, `receptor_hbond` or
-`receptor_cation_pi`. Position bias and template ring rows are unsupported
-in this search. A CUDA build must have GPU bias enabled for guided runs.
+Population search accepts no bias, atom-only `align`, one receptor term,
+or receptor hydrogen bonds plus one receptor ring term. Position bias and
+template ring rows are unsupported. A CUDA build must have GPU bias enabled
+for guided runs.
 
 ## Engine input and stages
 
@@ -59,7 +60,7 @@ corresponding site labels. The residue labels and coordinates are synthetic.
 Check protonation and explicit hydrogens. No template molecule is required.
 The receptor and ligand annotations must refer to the actual DMS particles.
 
-Use `bias.type` and `bias.k` in native YAML with annotated DMS files.
+For a single term use `bias.type` and `bias.k` in native YAML with annotated DMS files.
 The corresponding optional launcher fields are `bias.bias_type` and
 `bias.bias_k`. Check `unidock2 docking --help` for launcher options and
 `ud2 --version` for engine support.
@@ -72,6 +73,8 @@ The corresponding optional launcher fields are `bias.bias_type` and
 | `receptor_hbond_auto` | Automatic donor hydrogens or a receptor acceptor |
 | `receptor_hbond_multi` | A list of receptor H-bond sites |
 | `receptor_cation_pi` | Receptor cations and ligand rings |
+| `receptor_pi_pi` | Receptor and ligand aromatic rings, including the paired mode |
+| `receptor_combined` | Add receptor H-bond and one ring term in one search |
 
 The stage controls apply to the external potential. Native Vina terms remain active.
 
@@ -90,12 +93,60 @@ reported as `ud2_bias_energy` at the base weight, even with ranking disabled.
 It is excluded from the reported Vina pose score and affinity. The written
 first pose supplies the intramolecular reference for the affinity calculation.
 
-Both receptor modes support 1–8 distinct sites. Each site contributes
+Each receptor term supports 1–8 distinct sites. Each site contributes
 `−120 × k × w`, where `w` is its strongest candidate weight between zero and
 one. The default `aggregation: sum` adds the best reward at each site.
 `aggregation: max` uses only the strongest site. Exact ties share gradients.
 A required candidate table must exist even if empty. Ligands with no eligible
 partners for a site receive zero reward there.
+
+## Combined receptor guidance
+
+Replace the entire `bias` block of the native example with the following
+synthetic example. Check for `receptor_combined` in `ud2 --version` first.
+Use exactly one `receptor_hbond` term and one `receptor_cation_pi` or
+[`receptor_pi_pi`](#receptor-pi-pi) term in either order. The π–π pairing
+also requires the `receptor_pi_pi` feature. Each term requires its own
+`sites` list and finite nonnegative `k`. The launcher accepts the same
+`terms` list with a compatible provider. Omit top-level `type`, `k`, `sites`
+and template settings. Duplicate keys and per-term stage switches are errors.
+
+```yaml
+bias:
+  search: true
+  rescore: true
+  refinement: true
+  ranking: false
+  terms:
+    - type: receptor_hbond
+      sites: [{donor: "A:12:SER:OG"}]
+      aggregation: sum
+      k: 0.04
+      refinement_bias_k: 0.01
+    - type: receptor_cation_pi
+      sites: [{cation: "A:10:LYS"}, {cation: "B:25:ARG"}]
+      aggregation: max
+      k: 0.02
+      refinement_bias_k: 0.006
+```
+
+Each term aggregates its own sites (`sum` by default). The engine always
+adds the two energies and their gradients, including on shared ligand atoms.
+A term with no eligible partners contributes zero. Supply the required
+tables for both terms in the same ligand DMS. The example requires
+`ud2_hbond_acceptor` and `ud2_cation_pi_atoms`.
+
+In native engine YAML an omitted `refinement_bias_k` inherits that term's
+`k`. A launcher provider may fill in different defaults. To replay a
+launcher job, copy its generated engine block including all stage switches
+and weights. A zero refinement weight
+disables just that term in refinement. Global `refinement: false` disables
+both external rewards during refinement. With `ranking: false`, both rewards
+are excluded from the final pose sort. Each output pose reports the base-weight
+`ud2_hbond_bias_energy` and either `ud2_cation_pi_bias_energy` or
+`ud2_pi_pi_bias_energy` along with their sum `ud2_bias_energy`. SDF rounding
+can change the displayed sum by 0.001 kcal/mol.
+A high reward alone does not establish that both contacts meet a geometric cutoff.
 
 ## Receptor hydrogen bonds
 
@@ -177,3 +228,88 @@ and acute angle `θ` to that normal, the weight is
 `exp(−0.5 ((d − 4.3)/0.9)² − 0.5 (b/1.5)²) cos² θ`.
 Both faces count. Coincident centers and degenerate normals give zero reward.
 The H-bond postselector does not evaluate cation–π contacts.
+
+## Receptor pi-pi
+
+Check for `receptor_pi_pi` in `ud2 --version`. To guide π–π contacts alone,
+replace the native example's `bias` block with this synthetic example.
+
+```yaml
+bias:
+  type: receptor_pi_pi
+  sites:
+    - aromatic: "A:11:PHE"
+      geometry: auto
+  aggregation: sum
+  k: 0.02
+  refinement_bias_k: 0.006
+  ranking: false
+```
+
+Each `aromatic` selector names one `CHAIN:RESID:RESNAME` in the enriched
+receptor DMS. Use PHE, TYR, TRP or neutral HIS. HIS requires one explicit
+ring N–H and one acceptor nitrogen. Both fused TRP rings compete for one
+site reward. The engine rejects missing, ambiguous or degenerate sites.
+Supply the same [`ud2_cation_pi_atoms`](#receptor-cation-pi) ligand table
+as for cation–π. Each row identifies one atom in a neutral five- or
+six-membered aromatic cycle. A ligand without a listed ring earns zero
+π–π reward. The table itself is required even when empty.
+
+Set `geometry` separately for each residue. The default `auto` keeps
+the stronger of `parallel` and `t_shaped` for each ring pair. Restricting
+the geometry enables only that component. Both faces are equivalent.
+The best ligand ring wins at each site. `sum` adds those site rewards and
+`max` keeps only the strongest. The H-bond selector does not test π–π
+geometry. Check both contacts on the same exported pose when both matter.
+
+### Contact weight
+
+Let `x` point from the receptor ring centroid to the ligand ring centroid
+and let `n` and `m` be their unit normals. With lengths in Å, define
+`d = |x|`, `L = (x·n)²`, `R = (x·m)²` and `q = (n·m)²`. The parallel
+component favors a 3.95 Å centroid distance with 1 Å of lateral slip.
+The T-shaped component favors 5 Å and allows either ring to present its face.
+
+```text
+B = d² − (L + R)/2
+P = q² exp(−0.5 [((d − 3.95)/0.60)² + ((B − 1)/2.5)²])
+T = (1 − q)² exp(−0.5 [((d − 5)/0.65)² + (d² − max(L,R))/1.35² + min(L,R)/1.60²])
+t = clamp((d − 2)/1.1, 0, 1)
+w = t² (3 − 2t) max(P,T)
+```
+
+A disabled component is zero. The overlap factor suppresses reward at
+distances of 2 Å or less and reaches one at 3.1 Å. A degenerate ligand
+normal gives zero. The engine differentiates both centroid and normal
+changes and averages gradients at exact ties. The external reward
+`−120 × k × w` guides sampling. Evaluate contact geometry independently
+of the energy.
+
+### Pairing with a receptor hydrogen bond
+
+For a joint search use a single `bias` block. This synthetic example
+requires `ud2_hbond_acceptor` and `ud2_cation_pi_atoms` in the same ligand
+DMS. Check for both `receptor_combined` and `receptor_pi_pi` in the build.
+
+```yaml
+bias:
+  search: true
+  rescore: true
+  refinement: true
+  ranking: false
+  terms:
+    - type: receptor_hbond
+      sites: [{donor: "A:12:SER:OG"}]
+      k: 0.04
+      refinement_bias_k: 0.01
+    - type: receptor_pi_pi
+      sites: [{aromatic: "A:11:PHE", geometry: parallel}]
+      k: 0.02
+      refinement_bias_k: 0.006
+```
+
+Search and analytic rescoring use the two base weights. Refinement uses
+the absolute weights set on each term. With CNN disabled the engine orders
+the surviving poses by `vina_pose_score`. Guidance can change that pool.
+The SDF reports `ud2_hbond_bias_energy` and `ud2_pi_pi_bias_energy` at the
+base weights, plus `ud2_bias_energy` for the total.

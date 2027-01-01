@@ -78,11 +78,11 @@ static int run_cli(int argc, char* argv[])
 #if USE_CUDA
             std::cout << "Features: population_search bias_stages refinement_bias_k"
 #ifndef UD2_GPU_BIAS_OFF
-                      << " receptor_hbond receptor_hbond_auto receptor_hbond_multi receptor_cation_pi"
+                      << " receptor_hbond receptor_hbond_auto receptor_hbond_multi receptor_cation_pi receptor_combined receptor_pi_pi"
 #endif
                       << "\n";
 #else
-            std::cout << "Features: bias_stages refinement_bias_k receptor_hbond receptor_hbond_auto receptor_hbond_multi receptor_cation_pi\n";
+            std::cout << "Features: bias_stages refinement_bias_k receptor_hbond receptor_hbond_auto receptor_hbond_multi receptor_cation_pi receptor_combined receptor_pi_pi\n";
 #endif
             return 0;
         }
@@ -253,9 +253,12 @@ static int run_cli(int argc, char* argv[])
         spdlog::error("No flexible molecules found");
     }
 
-    if (dock_param.bias_type == BT_RECEPTOR_HBOND)
+    if (dock_param.bias_type == BT_RECEPTOR_HBOND || dock_param.bias_type == BT_RECEPTOR_COMBINED)
         read_receptor_hbond_bias(fp_rec_dms_full, fp_lig_dms_full, dock_param, flex_mol_list, type_props);
-    if (dock_param.bias_type == BT_RECEPTOR_CATION_PI)
+    if (dock_param.bias_type == BT_RECEPTOR_PI_PI ||
+        (dock_param.bias_type == BT_RECEPTOR_COMBINED && !dock_param.aromatic_sites.empty()))
+        read_receptor_pi_pi_bias(fp_rec_dms_full, fp_lig_dms_full, dock_param, flex_mol_list);
+    else if (dock_param.bias_type == BT_RECEPTOR_CATION_PI || dock_param.bias_type == BT_RECEPTOR_COMBINED)
         read_receptor_cation_pi_bias(fp_rec_dms_full, fp_lig_dms_full, dock_param, flex_mol_list);
     if (task == "score") set_score_task(dock_param);
     const int max_memory = setup_screening_backend(dock_param, run.gpu_device_id);
